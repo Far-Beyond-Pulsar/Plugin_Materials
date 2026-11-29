@@ -154,6 +154,42 @@ pub fn constant_opacity(graph: &psgc::GraphDescription) -> Option<f32> {
     Some((opacity as f32).clamp(0.0, 1.0))
 }
 
+/// Whether `graph` can emit light: its emissive output is fed by a node, or
+/// holds a constant with a non-zero colour times alpha (the strength its
+/// surface is evaluated with). A graph that cannot is no emitter whatever its
+/// textures hold.
+pub fn emits(graph: &psgc::GraphDescription) -> bool {
+    let Some(output) = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")
+    else {
+        return false;
+    };
+    if graph
+        .connections
+        .iter()
+        .any(|c| c.target_node == output.id && c.target_pin == "emissive_color")
+    {
+        return true;
+    }
+    let Some(value) = output.properties.get("emissive_color") else {
+        return false;
+    };
+    let value = match value {
+        serde_json::Value::String(text) => match property_to_psgc_value(text, true) {
+            Some(value) => value,
+            None => return false,
+        },
+        value => value.clone(),
+    };
+    let Some(c) = crate::graph_nodes::numbers(&value) else {
+        return false;
+    };
+    let strength = c.get(3).copied().unwrap_or(1.0);
+    strength > 0.0 && c.iter().take(3).any(|channel| *channel > 0.0)
+}
+
 /// The image file a graph's texture asset names: a texture reference
 /// (`TextureRef`, the asset's id) through the project's file index, else a
 /// path, relative to `project_root`. The one place a graph's textures
@@ -694,6 +730,31 @@ mod usage_tests {
             texture_assets(&graph).unwrap(),
             vec!["a_normal.png".to_string(), "z_leaf.png".to_string()]
         );
+    }
+
+    #[test]
+    fn a_graph_emits_when_its_emissive_output_is_fed_or_lit() {
+        let mut graph = GraphDescription::new("glow");
+        node(&mut graph, "out", "fragment_output", None);
+        assert!(!emits(&graph));
+        let set = |graph: &mut GraphDescription, value: serde_json::Value| {
+            graph
+                .nodes
+                .get_mut("out")
+                .unwrap()
+                .properties
+                .insert("emissive_color".into(), value);
+        };
+        set(&mut graph, serde_json::json!([0.0, 0.0, 0.0, 1.0]));
+        assert!(!emits(&graph), "black emits nothing");
+        set(&mut graph, serde_json::json!([1.0, 0.5, 0.0, 0.0]));
+        assert!(!emits(&graph), "zero strength emits nothing");
+        set(&mut graph, serde_json::json!("[1, 0.5, 0, 2]"));
+        assert!(emits(&graph));
+        set(&mut graph, serde_json::json!([0.0, 0.0, 0.0, 1.0]));
+        node(&mut graph, "tex", "sample_texture", Some("glow.png"));
+        connect(&mut graph, "tex", "out", "emissive_color");
+        assert!(emits(&graph), "a fed output may emit");
     }
 
     #[test]

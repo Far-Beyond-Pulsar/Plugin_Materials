@@ -711,6 +711,20 @@ fn a_normal_map_renders_unit_world_space_normals_on_the_gpu() {
     );
 }
 
+/// The decode reads an OpenGL normal map (green up the image). The probe is a
+/// +Y plane with U along +X and V (down the image) along +Z, so red tilts
+/// toward +X and green toward -Z.
+#[test]
+fn a_normal_map_tilts_toward_the_axes_its_texels_name_on_the_gpu() {
+    let gpu = Gpu::new(false);
+    let pixels = gpu.render(&normal_map_graph(), 1, false);
+    let third = 1.0 / 3.0_f32.sqrt();
+    // Texel (1, 0, 0): x = +1, y = -1, z = -1.
+    close(pixels[8], [third, -third, third, pixels[8][3]]);
+    // Texel (0, 1, 0): x = -1, y = +1, z = -1.
+    close(pixels[11], [-third, -third, -third, pixels[11][3]]);
+}
+
 /// `uv -> texture_transform -> ...`: the node the import companion writes
 /// for a glTF `KHR_texture_transform` slot, its inputs as a `.material`
 /// stores them (`rotation` left unset: the node's default, 0).

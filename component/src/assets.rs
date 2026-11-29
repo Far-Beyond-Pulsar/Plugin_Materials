@@ -64,6 +64,9 @@ pub struct GraphMaterial {
     compiled_snippet: String,
     /// Whether the compiled surface reads the frame clock (a `time` node).
     pub reads_time: bool,
+    /// Whether the graph can emit light (`crate::graph::emits`): its rows
+    /// carry `FLAG_EMITS`.
+    emits: bool,
     /// What drives the graph's cut-out coverage (`crate::graph::opacity_mask`).
     mask: crate::graph::GraphMask,
     /// The graph's authored constant opacity (`crate::graph::constant_opacity`).
@@ -92,6 +95,9 @@ impl MaterialAsset for LoadedMaterial {
                 let (hash, texture_slots) = compiled_graph(id, version, graph, mirror)?;
                 let mut row = fallback.row(texture_slots);
                 let mut texture_data = None;
+                if graph.emits {
+                    row.flags |= helio_mats::FLAG_EMITS;
+                }
                 // A texture-masked graph cuts out in every pass at the same
                 // cutoff: its mask texture is ordinal 0, the row's base colour.
                 if let crate::graph::GraphMask::TextureAlpha { transform, .. } = &graph.mask {
@@ -338,6 +344,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             mask,
             opacity: crate::graph::constant_opacity(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
+            emits: crate::graph::emits(&graph),
             graph,
             textures: Vec::new(),
             compiled_snippet: snippet,

@@ -31,6 +31,9 @@ engine_fs = { workspace = true }
 psgc = { workspace = true }
 # The materials' one compiler and preview program.
 materials_component = { workspace = true }
+# The engine's image decoding (`image_files`), which the import companion
+# reads a base colour's alpha with.
+helio_component = { workspace = true }
 # A texture slot's UV transform (`TextureTransform`), which the import
 # companion writes into the graphs it builds.
 helio-mats = { workspace = true }

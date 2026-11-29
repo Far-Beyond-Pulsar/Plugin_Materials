@@ -132,9 +132,14 @@ fn write_material(
     surface: &SourceSurface,
     project_root: &Path,
 ) -> Result<(), String> {
-    let graph = build_graph(surface, |image| {
+    let mut graph = build_graph(surface, |image| {
         texture_reference(image, folder, project_root)
     })?;
+    for (row, image) in surface.images.iter().enumerate() {
+        if image.role == SourceImageRole::BaseColor && has_cut_out(&image.path) {
+            add_cut_out(&mut graph, row)?;
+        }
+    }
     let asset = ShaderAsset::with_graph(graph);
     let text = serialize_shader_with_header(&asset)?;
     engine_fs::virtual_fs::create_dir_all(material)
@@ -142,6 +147,42 @@ fn write_material(
             engine_fs::virtual_fs::write_file(&material.join(GRAPH_FILE), text.as_bytes())
         })
         .map_err(|error| format!("write {}: {error}", material.display()))
+}
+
+/// A texel below this alpha is a hole rather than a slightly translucent one.
+const CUT_OUT_ALPHA: u8 = 128;
+/// The part of a base colour (1 in this many) that must be holes before the
+/// material cuts out: stray texels of a lossy block format do not count.
+const CUT_OUT_SHARE: usize = 200;
+
+/// Whether the base colour at `image` has holes in its alpha, so that the
+/// material is a cut-out (decals, grilles, foliage). An image that cannot be
+/// read is not one; the material then fails to load it and says why.
+fn has_cut_out(image: &Path) -> bool {
+    let Ok(decoded) = helio_component::image_files::open(image) else {
+        return false;
+    };
+    if !decoded.color().has_alpha() {
+        return false;
+    }
+    let texels = decoded.to_rgba8();
+    let holes = texels.pixels().filter(|p| p[3] < CUT_OUT_ALPHA).count();
+    holes * CUT_OUT_SHARE > texels.pixels().len()
+}
+
+/// Cut the material out by the alpha of the sample in row `row`: its alpha
+/// channel into `opacity_mask`, the one mask shape every pass cuts out with.
+fn add_cut_out(graph: &mut GraphDescription, row: usize) -> Result<(), String> {
+    let alpha = format!("component_a_{row}_opacity_mask");
+    graph.add_node(node(
+        &alpha,
+        "component_a",
+        600.0,
+        row as f64 * 220.0 + 110.0,
+    )?);
+    connect(graph, &format!("sample_{row}"), &alpha, "vec");
+    connect(graph, &alpha, "output", "opacity_mask");
+    Ok(())
 }
 
 /// How the graph names `image`: project-relative when it is in the project,
@@ -236,7 +277,9 @@ fn uv_transform_node(
 
 /// One image sample per image, wired to the output pin its role feeds. A
 /// normal map goes through a `normal_map` node first: the output's normal pin
-/// takes a world-space `vec3`, and the sample is a tangent-space `vec4`.
+/// takes a world-space `vec3`, and the sample is a tangent-space `vec4`. One
+/// whose green points down (DirectX) is flipped by a `flip_green` node ahead
+/// of the decode, which reads OpenGL's.
 ///
 /// An image the source reads through a UV transform (glTF
 /// `KHR_texture_transform`) is sampled through a texture transform node
@@ -291,8 +334,26 @@ fn build_graph(
             SourceImageRole::Occlusion => &[(Some("component_r"), "ambient_occlusion")],
             SourceImageRole::Normal => &[(None, "normal")],
         };
+        let from = if image.green_down {
+            let flip = format!("flip_green_{row}");
+            graph.add_node(node(&flip, "flip_green", 450.0, y)?);
+            connect(&mut graph, &sample, &flip, "texel");
+            flip
+        } else if image.role == SourceImageRole::Emissive && image.strength != 1.0 {
+            // The output emits `rgb * a`: the strength goes in the alpha.
+            let scaled = format!("with_alpha_{row}");
+            let mut instance = node(&scaled, "with_alpha", 450.0, y)?;
+            instance
+                .properties
+                .insert("alpha".into(), serde_json::json!(image.strength));
+            graph.add_node(instance);
+            connect(&mut graph, &sample, &scaled, "color");
+            scaled
+        } else {
+            sample
+        };
         for (channel, pin) in feeds {
-            feed_pin(&mut graph, &sample, *channel, pin, row, y)?;
+            feed_pin(&mut graph, &from, *channel, pin, row, y)?;
         }
     }
     Ok(graph)
@@ -329,9 +390,10 @@ fn conversion_node(from: &str, to: &str) -> Option<(String, String)> {
     })
 }
 
-/// Feed an image sample to the output pin `pin`, adding whatever nodes the
-/// pin's type needs. The sample is a `vec4`; the importer reads the type the
-/// pin declares and builds the path to it:
+/// Feed an image sample (`sample`, the sample node or a node after it) to the
+/// output pin `pin`, adding whatever nodes the pin's type needs. The sample is
+/// a `vec4`; the importer reads the type the pin declares and builds the path
+/// to it:
 ///
 /// - a channel pick when the role names a channel (`vec4` to `f32`);
 /// - a `normal_map` decode for the `normal` pin, which takes a world-space
@@ -605,6 +667,82 @@ mod tests {
         assert!(probe("mesh", &[PathBuf::from("x.png")]));
         assert!(!probe("mesh", &[]));
         assert!(!probe("other", &[PathBuf::from("x.png")]));
+    }
+
+    #[test]
+    fn a_base_colour_with_holes_is_imported_as_a_cut_out() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let image = |name: &str, alpha: fn(u32) -> u8| {
+            let path = root.join(name);
+            image::RgbaImage::from_fn(16, 16, |x, _| image::Rgba([200, 100, 50, alpha(x)]))
+                .save(&path)
+                .unwrap();
+            path
+        };
+        let holes = image("holes.png", |x| if x < 4 { 0 } else { 255 });
+        let nearly_opaque = image("solid.png", |_| 247);
+        assert!(has_cut_out(&holes));
+        assert!(!has_cut_out(&nearly_opaque));
+
+        let surface = SourceSurface {
+            slot: 0,
+            name: "decal".into(),
+            images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
+        };
+        let material = root.join("decal.material");
+        write_material(&material, root, &surface, root).unwrap();
+        let written = std::fs::read_to_string(material.join(GRAPH_FILE)).unwrap();
+        let graph = deserialize_shader(&written).unwrap().main_graph;
+        assert_eq!(
+            materials_component::graph::opacity_mask(&graph),
+            materials_component::graph::GraphMask::TextureAlpha {
+                texture: "holes.png".into(),
+                transform: helio_mats::TextureTransform::IDENTITY,
+            }
+        );
+    }
+
+    #[test]
+    fn an_emissive_strength_scales_the_emission() {
+        let mut surface = surface(&[(SourceImageRole::Emissive, "e.png")]);
+        surface.images[0].strength = 8.0;
+        let graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let feeds = |from: &str, to: &str, pin: &str| {
+            graph
+                .connections
+                .iter()
+                .any(|c| c.source_node == from && c.target_node == to && c.target_pin == pin)
+        };
+        assert!(feeds("sample_0", "with_alpha_0", "color"));
+        assert!(feeds("with_alpha_0", "output", "emissive_color"));
+        assert_eq!(graph.nodes["with_alpha_0"].properties["alpha"], 8.0);
+        let compiled = materials_component::graph::compile_material_graph(
+            &graph,
+            &std::collections::HashMap::from([("e.png".to_string(), 0)]),
+        )
+        .unwrap();
+        assert!(
+            compiled.contains("vec4<f32>((node_sample_0_result).rgb, (8))"),
+            "{compiled}"
+        );
+        assert!(materials_component::graph::emits(&graph));
+    }
+
+    #[test]
+    fn a_directx_normal_map_is_flipped_ahead_of_the_decode() {
+        let mut surface = surface(&[(SourceImageRole::Normal, "n.png")]);
+        surface.images[0].green_down = true;
+        let graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let feeds = |from: &str, to: &str, pin: &str| {
+            graph
+                .connections
+                .iter()
+                .any(|c| c.source_node == from && c.target_node == to && c.target_pin == pin)
+        };
+        assert!(feeds("sample_0", "flip_green_0", "texel"));
+        assert!(feeds("flip_green_0", "normal_map_0", "texel"));
+        assert!(feeds("normal_map_0", "output", "normal"));
     }
 
     /// The Poly Haven tree's branches: base colour, normal and ARM read

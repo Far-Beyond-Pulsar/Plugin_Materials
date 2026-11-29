@@ -180,6 +180,11 @@ pub const FLAG_FORWARD_SHADING: u32 = 1 << 9;
 /// from the row's `tex_*` slots with identity UVs, so a row written by
 /// someone who authors no texture data never reads a stale one.
 pub const FLAG_TEXTURE_DATA: u32 = 1 << 10;
+/// The material may emit light: a surface with a non-zero emission, or a
+/// graph that feeds its emissive output. Which surfaces can light others, for
+/// what lists emitters (the meshes' ray-traced scene). What it emits where is
+/// the material's evaluation, never this bit.
+pub const FLAG_EMITS: u32 = 1 << 11;
 
 /// Material class shader archetypes.
 pub const MATERIAL_CLASS_DEFAULT: u32 = 0;

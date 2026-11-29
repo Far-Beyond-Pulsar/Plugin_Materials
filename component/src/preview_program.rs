@@ -196,7 +196,8 @@ fn load_texture(
     path: &std::path::Path,
 ) -> Result<wgpu::TextureView, String> {
     let rgba = fit_preview_texture(
-        image::open(path).map_err(|error| format!("texture {}: {error}", path.display()))?,
+        helio_component::image_files::open(path)
+            .map_err(|error| format!("texture {}: {error}", path.display()))?,
     )
     .to_rgba8();
     let (width, height) = rgba.dimensions();

@@ -66,6 +66,9 @@ impl SurfaceValues {
         if alpha < 1.0 {
             flags |= FLAG_ALPHA_BLEND | FLAG_TRANSPARENT_ONLY;
         }
+        if self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0) {
+            flags |= crate::FLAG_EMITS;
+        }
         GpuMaterial {
             base_color: [
                 self.base_color[0],
