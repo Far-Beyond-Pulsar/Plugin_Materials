@@ -20,12 +20,26 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         register: materials_component::sampler::register,
     });
 
+    // The project's `specular_aa` settings group.
+    p.add(pulsar_settings::project::rendering::SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &materials_component::SPECULAR_AA_SETTINGS,
+    });
+
+    // The sampler is part of the renderer's config: a change rebuilds it.
+    p.add(
+        pulsar_settings::project::rendering::RendererOwnerRegistration {
+            origin: p.origin(),
+            owner: materials_component::sampler::OWNER,
+        },
+    );
+
     // The material texture table every kind's drawers bind, read with the
     // project's material sampler.
     p.add(RenderFeatureRegistration {
         origin: p.origin(),
         features: materials_component::render_features,
-        configure: materials_component::configure_renderer,
+        configure: configure_renderer,
     });
 
     // ── Assets ──────────────────────────────────────────────────────────
@@ -80,6 +94,17 @@ pub fn material_change(path: &std::path::Path) -> Option<ui_types_common::AssetK
     }
 }
 
+/// The material sampler and specular anti-aliasing from the project's
+/// settings.
+fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
+    use engine_backend::subsystems::render::helio_renderer::project_settings;
+    materials_component::configure_renderer(config).with_feature(
+        materials_component::specular_aa(&project_settings::resolved(
+            &materials_component::SPECULAR_AA_SETTINGS,
+        )),
+    )
+}
+
 #[cfg(test)]
 mod change_tests {
     use super::material_change;
@@ -125,9 +150,10 @@ mod tests {
             .into_iter()
             .filter(|summary| summary.origin == pulsar_plugins::origin!())
             .collect();
-        assert!(ours
-            .iter()
-            .any(|summary| summary.category == "asset.loader"));
+        assert!(
+            ours.iter()
+                .any(|summary| summary.category == "asset.loader")
+        );
         for summary in &ours {
             assert_eq!(
                 pulsar_plugins::plugin_of(summary.origin).map(|plugin| plugin.id.as_str()),

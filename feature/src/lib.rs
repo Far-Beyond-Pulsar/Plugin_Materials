@@ -24,6 +24,8 @@
 //! shader-complexity overlay mode and as a debug view.
 
 pub mod cost;
+mod settings;
+pub use settings::{specular_aa, SPECULAR_AA_SETTINGS};
 
 use std::sync::{Arc, RwLock};
 

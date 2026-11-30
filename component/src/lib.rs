@@ -36,3 +36,7 @@ pub fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfi
         sampler::SamplerSettings::from_project().descriptor(),
     ))
 }
+
+/// The specular anti-aliasing settings, for the plugin root to register and
+/// apply.
+pub use helio_pass_materials::{specular_aa, SPECULAR_AA_SETTINGS};

@@ -31,6 +31,8 @@ materials_editor = { workspace = true, optional = true }
 helio-mats = { workspace = true, features = ["instances"] }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+# The renderer config the materials' settings go into.
+helio = { workspace = true }
 helio_component = { workspace = true }
 plugin_editor_api = { workspace = true }
 pulsar_scenedb = { workspace = true }

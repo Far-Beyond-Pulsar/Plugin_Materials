@@ -7,6 +7,7 @@ license = "MPL-2.0"
 
 [dependencies]
 helio-mats = { workspace = true }
+helio-settings = { workspace = true }
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }

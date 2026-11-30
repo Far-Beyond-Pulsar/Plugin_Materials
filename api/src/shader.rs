@@ -682,3 +682,35 @@ fn sample_decal_texture(texture_index: u32, uv: vec2<f32>) -> vec4<f32> {
         assert_eq!(lowered, "let g = material_duv_dx;");
     }
 }
+
+/// How strongly geometric specular anti-aliasing widens roughness
+/// ([`SPECULAR_AA`]'s overrides): a renderer config's feature setting, which
+/// a pass shading materials gives its pipelines ([`Self::constants`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpecularAa {
+    /// The share of a normal's turn across a pixel that widens roughness
+    /// (0: no geometric anti-aliasing).
+    pub variance: f32,
+    /// The most it adds to the GGX alpha squared.
+    pub clamp: f32,
+}
+
+impl Default for SpecularAa {
+    fn default() -> Self {
+        Self {
+            variance: 0.15,
+            clamp: 0.2,
+        }
+    }
+}
+
+impl SpecularAa {
+    /// The overrides' values, for a fragment stage built from a program that
+    /// includes [`SPECULAR_AA`].
+    pub fn constants(&self) -> [(&'static str, f64); 2] {
+        [
+            ("SPECULAR_AA_VARIANCE", f64::from(self.variance)),
+            ("SPECULAR_AA_CLAMP", f64::from(self.clamp)),
+        ]
+    }
+}

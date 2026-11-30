@@ -19,6 +19,11 @@ fn normal_map_roughness(roughness: f32, mean_length: f32, strength: f32) -> f32 
     return sqrt(sqrt(min(a * a + strength * strength * spread, 1.0)));
 }
 
+// The geometric widening's variance (0: none) and the most it adds to the
+// GGX alpha squared; the host's (`helio_mats::SpecularAa`).
+override SPECULAR_AA_VARIANCE: f32 = 0.15;
+override SPECULAR_AA_CLAMP: f32 = 0.2;
+
 // Perceptual `roughness` widened by how far the geometric normal `n` turns
 // across a pixel (Kaplanyan et al. 2016, with Filament's variance and
 // clamp): curved and finely tessellated surfaces stop sparkling. Screen
@@ -26,7 +31,7 @@ fn normal_map_roughness(roughness: f32, mean_length: f32, strength: f32) -> f32 
 fn geometric_roughness(roughness: f32, n: vec3<f32>) -> f32 {
     let du = dpdx(n);
     let dv = dpdy(n);
-    let kernel = min(2.0 * 0.15 * (dot(du, du) + dot(dv, dv)), 0.2);
+    let kernel = min(2.0 * SPECULAR_AA_VARIANCE * (dot(du, du) + dot(dv, dv)), SPECULAR_AA_CLAMP);
     let a = roughness * roughness;
     return sqrt(sqrt(min(a * a + kernel, 1.0)));
 }
