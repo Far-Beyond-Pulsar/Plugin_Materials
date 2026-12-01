@@ -86,7 +86,13 @@ impl MaterialRow {
             tex_emissive: missing,
             tex_occlusion: missing,
             workflow: 0,
-            flags: 0,
+            // A row that glows says it may emit (what lists emitters reads
+            // the bit, never the emission).
+            flags: if emissive_strength > 0.0 && emissive.iter().any(|c| *c > 0.0) {
+                crate::FLAG_EMITS
+            } else {
+                0
+            },
             material_class: 0,
             class_params: [0.0; 4],
         }
