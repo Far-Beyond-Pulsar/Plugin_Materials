@@ -5,6 +5,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::sampling::SceneSampling;
+
 /// Most material textures a table holds on this platform, whatever the
 /// device offers ([`helio_core::TEXTURE_TABLE_LIMIT`]); a device's own table
 /// is [`MaterialBindingConfig::max_textures`], often smaller.
@@ -60,10 +62,17 @@ impl MaterialBindingConfig {
     /// textures (one binding array, or one binding per texture), then the
     /// entry buffer (`scene_texture_entries`, [`Self::entries_binding`]).
     pub fn binding_count(self) -> u32 {
-        match self.mode {
+        self.binding_count_sampled(&SceneSampling::default())
+    }
+
+    /// [`Self::binding_count`] for a table that also binds `sampling.extra_samplers()` more
+    /// samplers (the `classes` method), right after the first sampler.
+    pub fn binding_count_sampled(self, sampling: &SceneSampling) -> u32 {
+        let base = match self.mode {
             MaterialBindingMode::BindingArray => 3,
             MaterialBindingMode::Expanded => 2 + self.max_textures as u32,
-        }
+        };
+        base + sampling.extra_samplers()
     }
 
     /// The binding of the texture entry buffer: the last of the table's own,
@@ -71,7 +80,18 @@ impl MaterialBindingConfig {
     /// (`pulsar_scenedb::gpu::texture_entry`), visible to every stage that
     /// reads the table.
     pub fn entries_binding(self, first_binding: u32) -> u32 {
-        first_binding + self.binding_count() - 1
+        self.entries_binding_sampled(&SceneSampling::default(), first_binding)
+    }
+
+    /// [`Self::entries_binding`] under `sampling`.
+    pub fn entries_binding_sampled(self, sampling: &SceneSampling, first_binding: u32) -> u32 {
+        first_binding + self.binding_count_sampled(sampling) - 1
+    }
+
+    /// The binding of the first texture (the binding array, or texture 0): after the sampler
+    /// and the extra ones.
+    pub fn textures_binding_sampled(self, sampling: &SceneSampling, first_binding: u32) -> u32 {
+        first_binding + 1 + sampling.extra_samplers()
     }
 
     /// The table's layout from `first_binding`: the material sampler (one,
@@ -85,6 +105,19 @@ impl MaterialBindingConfig {
         first_binding: u32,
         visibility: wgpu::ShaderStages,
     ) {
+        self.append_layout_entries_sampled(&SceneSampling::default(), entries, first_binding, visibility);
+    }
+
+    /// [`Self::append_layout_entries`] for a table with `sampling.extra_samplers()` more
+    /// samplers (the `classes` method), at `first_binding + 1`; the textures follow them.
+    pub fn append_layout_entries_sampled(
+        self,
+        sampling: &SceneSampling,
+        entries: &mut Vec<wgpu::BindGroupLayoutEntry>,
+        first_binding: u32,
+        visibility: wgpu::ShaderStages,
+    ) {
+        let textures = self.textures_binding_sampled(sampling, first_binding);
         let texture_entry = |binding, count| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -101,20 +134,28 @@ impl MaterialBindingConfig {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         });
+        if sampling.extra_samplers() == 1 {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: first_binding + 1,
+                visibility,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
         match self.mode {
             MaterialBindingMode::BindingArray => {
                 let count = std::num::NonZeroU32::new(self.max_textures as u32)
                     .expect("material texture table is non-empty");
-                entries.push(texture_entry(first_binding + 1, Some(count)));
+                entries.push(texture_entry(textures, Some(count)));
             }
             MaterialBindingMode::Expanded => {
                 for index in 0..self.max_textures as u32 {
-                    entries.push(texture_entry(first_binding + 1 + index, None));
+                    entries.push(texture_entry(textures + index, None));
                 }
             }
         }
         entries.push(wgpu::BindGroupLayoutEntry {
-            binding: self.entries_binding(first_binding),
+            binding: self.entries_binding_sampled(sampling, first_binding),
             visibility,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -135,6 +176,34 @@ impl MaterialBindingConfig {
         sampler: &'a wgpu::Sampler,
         texture_entries: &'a wgpu::Buffer,
     ) {
+        self.append_bind_group_entries_sampled(
+            &SceneSampling::default(),
+            entries,
+            first_binding,
+            texture_views,
+            [sampler],
+            texture_entries,
+        );
+    }
+
+    /// [`Self::append_bind_group_entries`] for a table with `sampling.extra_samplers()` more
+    /// samplers: `samplers` holds the first sampler and then the extra ones.
+    pub fn append_bind_group_entries_sampled<'a>(
+        self,
+        sampling: &SceneSampling,
+        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
+        first_binding: u32,
+        texture_views: &'a [&'a wgpu::TextureView],
+        samplers: impl IntoIterator<Item = &'a wgpu::Sampler>,
+        texture_entries: &'a wgpu::Buffer,
+    ) {
+        let textures = self.textures_binding_sampled(sampling, first_binding);
+        let samplers: Vec<&wgpu::Sampler> = samplers.into_iter().collect();
+        assert_eq!(
+            samplers.len() as u32,
+            1 + sampling.extra_samplers(),
+            "the table's samplers: the first and the extra ones"
+        );
         // A binding array may be given only its first slots (a table that
         // binds partially, `MaterialTextureTable::bindings`); one binding
         // per texture needs them all.
@@ -149,28 +218,30 @@ impl MaterialBindingConfig {
             }
             MaterialBindingMode::Expanded => assert_eq!(texture_views.len(), self.max_textures),
         }
-        entries.push(wgpu::BindGroupEntry {
-            binding: first_binding,
-            resource: wgpu::BindingResource::Sampler(sampler),
-        });
+        for (index, sampler) in samplers.into_iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: first_binding + index as u32,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
         match self.mode {
             MaterialBindingMode::BindingArray => {
                 entries.push(wgpu::BindGroupEntry {
-                    binding: first_binding + 1,
+                    binding: textures,
                     resource: wgpu::BindingResource::TextureViewArray(texture_views),
                 });
             }
             MaterialBindingMode::Expanded => {
                 for (index, view) in texture_views.iter().enumerate() {
                     entries.push(wgpu::BindGroupEntry {
-                        binding: first_binding + 1 + index as u32,
+                        binding: textures + index as u32,
                         resource: wgpu::BindingResource::TextureView(view),
                     });
                 }
             }
         }
         entries.push(wgpu::BindGroupEntry {
-            binding: self.entries_binding(first_binding),
+            binding: self.entries_binding_sampled(sampling, first_binding),
             resource: texture_entries.as_entire_binding(),
         });
     }

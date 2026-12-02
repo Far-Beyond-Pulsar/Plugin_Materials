@@ -59,6 +59,10 @@ struct SceneTextureEntry {
     // The entry's own field: only meaningful where `physical` is not 0 (the fallback and
     // a texture without video memory are read plain whatever it says).
     mode: u32,
+    // The sampler class (`TEXTURE_ENTRY_SAMPLER_SHIFT`): 0 the project's own, 1 to 5 the
+    // anisotropy 1, 2, 4, 8, 16 its group asks for. Read only by the `gradient` and `classes`
+    // methods (`scene_texture_anisotropy_*.wgsl`); `global` reads every texture alike.
+    sampler: u32,
 }
 
 // The entry of `handle`.
@@ -75,6 +79,7 @@ fn scene_texture_entry(handle: u32) -> SceneTextureEntry {
         select(0u, words.y & TEXTURE_ENTRY_FIRST_LEVEL_MASK, bound),
         named,
         (words.x >> TEXTURE_ENTRY_MODE_SHIFT) & 7u,
+        select(0u, (words.x >> TEXTURE_ENTRY_SAMPLER_SHIFT) & 7u, bound),
     );
 }
 

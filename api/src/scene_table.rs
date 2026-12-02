@@ -30,6 +30,7 @@
 //! ([`crate::without_texture_demand`]).
 
 use crate::material::{MaterialBindingConfig, MaterialBindingMode};
+use crate::sampling::{AnisotropyMethod, SceneSampling};
 use crate::shader::ShaderPatternError;
 
 /// The table's one read API in WGSL (`//!use scene_texture_table`, with
@@ -51,7 +52,7 @@ pub(crate) const DECLARE: &str = "//!declare ";
 /// The four statements of the snippet that name `scene_textures`, with what each
 /// becomes where the table is one binding per texture: the only text the
 /// lowering rewrites. `{case}` is the texture's own binding name.
-const PRIMITIVES: [Primitive; 4] = [
+const PRIMITIVES: [Primitive; 5] = [
     Primitive {
         function: "fn scene_texture_slot_extent(",
         statement: "return textureDimensions(scene_textures[slot]);",
@@ -81,6 +82,14 @@ const PRIMITIVES: [Primitive; 4] = [
         case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
         fallback: "return vec4<f32>(1.0);",
     },
+    // The `classes` method's second sampler.
+    Primitive {
+        function: "fn scene_texture_slot_read_grad_alt(",
+        statement: "return textureSampleGrad(scene_textures[slot], scene_sampler_alt, uv, dx, dy);",
+        prelude: "",
+        case: "return textureSampleGrad({texture}, scene_sampler_alt, uv, dx, dy);",
+        fallback: "return vec4<f32>(1.0);",
+    },
 ];
 
 struct Primitive {
@@ -102,6 +111,40 @@ impl Primitive {
         switch.push_str(&format!("        default: {{ {} }}\n    }}", self.fallback));
         switch
     }
+}
+
+/// The reads of the shared function under `sampling`: the anisotropy method's functions
+/// appended, and the four calls that read the table by implicit derivatives or explicit
+/// gradients going through them (a read by explicit level has no footprint and is left
+/// alone). Nothing at all for `global`, and nothing where the source does not hold the
+/// table's functions (the many programs that never name them).
+fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<String>) {
+    let source = match sampling.method {
+        AnisotropyMethod::Global => return,
+        AnisotropyMethod::Gradient => include_str!("../shaders/scene_texture_anisotropy_gradient.wgsl"),
+        AnisotropyMethod::Classes => include_str!("../shaders/scene_texture_anisotropy_classes.wgsl"),
+    };
+    if !text.contains("fn scene_texture_entry(") {
+        return;
+    }
+    const CALLS: [(&str, &str); 2] = [
+        ("scene_texture_slot_read(entry.physical, uv)", "scene_texture_aniso_read(entry, uv)"),
+        (
+            "scene_texture_slot_read_grad(entry.physical, uv, dx, dy)",
+            "scene_texture_aniso_read_grad(entry, uv, dx, dy)",
+        ),
+    ];
+    for (call, replacement) in CALLS {
+        if text.contains(call) {
+            *text = text.replace(call, replacement);
+        } else {
+            missing.push(format!("`{call}` (a read of the table the {} method routes)", sampling.method.word()));
+        }
+    }
+    text.push_str("
+");
+    text.push_str(&sampling.constants());
+    text.push_str(source);
 }
 
 impl MaterialBindingConfig {
@@ -130,14 +173,39 @@ impl MaterialBindingConfig {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
+    /// [`Self::lower_scene_texture_table`] for an explicit sampling (a host or test that does
+    /// not follow the project settings).
+    pub fn lower_scene_texture_table_sampled(self, sampling: &SceneSampling, src: &str) -> String {
+        self.try_lower_scene_texture_table_sampled(sampling, src)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
     /// [`Self::lower_scene_texture_table`], an error where the source is not one
     /// it understands.
     pub fn try_lower_scene_texture_table(self, src: &str) -> Result<String, ShaderPatternError> {
+        // Only a source that holds the table's read has a method to follow: the settings are
+        // not read for the many programs that never name it.
+        let sampling = if src.contains(SCENE_TEXTURE_TABLE_SNIPPET.marker) || src.contains("fn scene_texture_entry(") {
+            SceneSampling::current()
+        } else {
+            SceneSampling::default()
+        };
+        self.try_lower_scene_texture_table_sampled(&sampling, src)
+    }
+
+    /// [`Self::try_lower_scene_texture_table`] for an explicit sampling.
+    pub fn try_lower_scene_texture_table_sampled(
+        self,
+        sampling: &SceneSampling,
+        src: &str,
+    ) -> Result<String, ShaderPatternError> {
         let mut missing = Vec::new();
         let marker = SCENE_TEXTURE_TABLE_SNIPPET.marker;
         let expanded = self.mode == MaterialBindingMode::Expanded;
         let mut out = String::with_capacity(src.len() + 64 * self.max_textures);
         let text = src.replace(marker, SCENE_TEXTURE_TABLE_SNIPPET.source);
+        let mut text = text;
+        sampled_reads(sampling, &mut text, &mut missing);
         for line in text.lines() {
             let trimmed = line.trim();
             if expanded && trimmed == "enable wgpu_binding_array;" {
@@ -145,7 +213,7 @@ impl MaterialBindingConfig {
                 continue;
             }
             if let Some(directive) = trimmed.strip_prefix(DECLARE) {
-                match self.declaration(directive) {
+                match self.declaration(sampling, directive) {
                     Ok(declarations) => out.push_str(&declarations),
                     Err(error) => missing.push(error),
                 }
@@ -182,7 +250,7 @@ impl MaterialBindingConfig {
     }
 
     /// The WGSL a directive (`scene_texture_table(1, 2)`) declares.
-    fn declaration(self, directive: &str) -> Result<String, String> {
+    fn declaration(self, sampling: &SceneSampling, directive: &str) -> Result<String, String> {
         let demand = |group: u32, binding: u32| {
             format!(
                 "@group({group}) @binding({binding}) var<storage, read_write> texture_demand: array<atomic<u32>>;\n"
@@ -209,17 +277,21 @@ impl MaterialBindingConfig {
         match name.trim() {
             "scene_texture_table" => {
                 s.push_str(&format!("@group({group}) @binding({first}) var scene_sampler: sampler;\n"));
+                if sampling.extra_samplers() == 1 {
+                    s.push_str(&format!("@group({group}) @binding({}) var scene_sampler_alt: sampler;\n", first + 1));
+                }
+                let textures = self.textures_binding_sampled(sampling, first);
                 match self.mode {
                     MaterialBindingMode::BindingArray => s.push_str(&format!(
                         "@group({group}) @binding({}) var scene_textures: binding_array<texture_2d<f32>, {}>;\n",
-                        first + 1,
+                        textures,
                         self.max_textures
                     )),
                     MaterialBindingMode::Expanded => {
                         for index in 0..self.max_textures as u32 {
                             s.push_str(&format!(
                                 "@group({group}) @binding({}) var scene_texture_{index}: texture_2d<f32>;\n",
-                                first + 1 + index
+                                textures + index
                             ));
                         }
                     }
@@ -227,18 +299,18 @@ impl MaterialBindingConfig {
                 s.push_str(&format!("const SCENE_TEXTURE_CAPACITY: u32 = {}u;\n", self.max_textures));
                 s.push_str(&format!(
                     "@group({group}) @binding({}) var<storage, read> scene_texture_entries: array<vec2<u32>>;\n",
-                    self.entries_binding(first)
+                    self.entries_binding_sampled(sampling, first)
                 ));
                 // The handle and entry layout is SceneDB's: generated, never retyped.
                 s.push_str(&pulsar_scenedb::gpu::texture_entry::wgsl_constants());
             }
-            "texture_demand" => s.push_str(&demand(group, self.demand_binding(first))),
+            "texture_demand" => s.push_str(&demand(group, first + self.binding_count_sampled(sampling))),
             "texture_demand_at" => s.push_str(&demand(group, first)),
             "texture_feedback" => {
-                s.push_str(&params(group, self.feedback_params_binding(first)));
+                s.push_str(&params(group, first + self.binding_count_sampled(sampling) + 2));
                 s.push_str(&format!(
                     "@group({group}) @binding({}) var texture_feedback_depth: texture_depth_2d;\n",
-                    self.feedback_depth_binding(first),
+                    first + self.binding_count_sampled(sampling) + 1,
                 ));
             }
             "texture_feedback_params" => s.push_str(&params(group, first)),
@@ -327,6 +399,50 @@ mod tests {
             )
             .validate(&module)
             .unwrap_or_else(|e| panic!("{:?}: {}", binding.mode, e.emit_to_string(&source)));
+        }
+    }
+
+    /// Every method's composed text validates in both modes, through the implicit and the explicit
+    /// gradient reads; `global` adds nothing; `classes` shifts the textures and the entries by one.
+    #[test]
+    fn every_anisotropy_method_validates_in_both_modes() {
+        use crate::sampling::{AnisotropyMethod, SceneSampling};
+        let program = format!(
+            "{}
+@fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    return scene_texture_read(1u, uv) + scene_texture_read_grad(2u, uv, dpdx(uv), dpdy(uv)) + scene_texture_read_level(2u, uv, 1.0);
+}}
+",
+            "enable wgpu_binding_array;
+//!use texture_demand
+//!use scene_texture_table
+//!declare scene_texture_table(0, 0)
+"
+        );
+        let global = SceneSampling::default();
+        let program = crate::without_texture_demand(&program);
+        for binding in [config(MaterialBindingMode::BindingArray, 4), config(MaterialBindingMode::Expanded, 4)] {
+            let plain = binding.lower_scene_texture_table_sampled(&global, &program);
+            assert!(!plain.contains("fn scene_texture_aniso") && !plain.contains("SCENE_ANISOTROPY"), "global adds nothing");
+            for method in AnisotropyMethod::ALL {
+                let sampling = SceneSampling { method, ..global };
+                let source = binding.lower_scene_texture_table_sampled(&sampling, &program);
+                let module = naga::front::wgsl::parse_str(&source)
+                    .unwrap_or_else(|e| panic!("{:?} {method:?}: {}", binding.mode, e.emit_to_string(&source)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{:?} {method:?}: {}", binding.mode, e.emit_to_string(&source)));
+                if method == AnisotropyMethod::Global {
+                    assert_eq!(source, plain);
+                } else {
+                    assert!(source.contains("scene_texture_aniso_read_grad(entry, uv, dx, dy)"), "{method:?}");
+                }
+                if method == AnisotropyMethod::Classes {
+                    assert!(source.contains("var scene_sampler_alt: sampler;"));
+                    let entries = if binding.mode == MaterialBindingMode::Expanded { 6 } else { 3 };
+                    assert!(source.contains(&format!("@binding({entries}) var<storage, read> scene_texture_entries")), "alt sampler at 1, textures at 2, entries last");
+                }
+            }
         }
     }
 

@@ -25,6 +25,7 @@ pub mod instance;
 pub mod material;
 pub mod radiant;
 pub mod row;
+pub mod sampling;
 pub mod scene_table;
 pub mod shader;
 pub mod table;

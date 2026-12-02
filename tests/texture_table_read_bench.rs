@@ -43,6 +43,7 @@
 
 use std::sync::Mutex;
 
+use helio_mats::sampling::{AnisotropyMethod, SceneSampling};
 use materials_plugin as _;
 
 static DEVICE_CREATION: Mutex<()> = Mutex::new(());
@@ -65,6 +66,14 @@ const GENERATION: u32 = 3;
 /// bindings and the entry buffer.
 const FIRST_EXTRA_SAMPLER: u32 = 3;
 const EXTRA_SAMPLERS: u32 = 5;
+
+/// The hand-written samplers of candidate 4, which the `classes` module leaves out.
+const SAMPLER_DECLARATIONS: &str = "@group(0) @binding(3) var sampler_1: sampler;
+@group(0) @binding(4) var sampler_2: sampler;
+@group(0) @binding(5) var sampler_3: sampler;
+@group(0) @binding(6) var sampler_4: sampler;
+@group(0) @binding(7) var sampler_5: sampler;
+";
 
 const COMMON: &str = r#"
 enable wgpu_binding_array;
@@ -190,6 +199,37 @@ fn mode_read(vid: u32, uv: vec2<f32>) -> vec4<f32> {
     let uv = input.uv;
     return combine(mode_read(VID_0, uv), mode_read(VID_1, uv), mode_read(VID_2, uv), mode_read(VID_3, uv));
 }
+
+// 12. Explicit gradients and nothing else: the cost of `textureSampleGrad` against `textureSample`.
+fn grad_read(vid: u32, uv: vec2<f32>) -> vec4<f32> {
+    let entry = scene_texture_entry(handle_of(vid));
+    return scene_texture_slot_read_grad(entry.physical, uv, dpdx(uv), dpdy(uv));
+}
+
+@fragment fn frag_grad_only(input: Quad) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    return combine(grad_read(VID_0, uv), grad_read(VID_1, uv), grad_read(VID_2, uv), grad_read(VID_3, uv));
+}
+
+// 13. The `gradient` method's arithmetic with no texture query: the footprint taken as if the
+// texture were square (what the method would cost if the entry carried the texture's aspect).
+fn square_read(vid: u32, uv: vec2<f32>) -> vec4<f32> {
+    let entry = scene_texture_entry(handle_of(vid));
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let lx = dot(dx, dx);
+    let ly = dot(dy, dy);
+    let x_is_minor = lx < ly;
+    let ratio = sqrt(max(lx, ly) / max(min(lx, ly), 1.0e-30));
+    let limit = select(8.0, exp2(f32(entry.sampler) - 1.0), entry.sampler != 0u);
+    let stretch = min(max(1.0, ratio / limit), 65536.0);
+    return scene_texture_slot_read_grad(entry.physical, uv, dx * select(1.0, stretch, x_is_minor), dy * select(stretch, 1.0, x_is_minor));
+}
+
+@fragment fn frag_square(input: Quad) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    return combine(square_read(VID_0, uv), square_read(VID_1, uv), square_read(VID_2, uv), square_read(VID_3, uv));
+}
 "#;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -201,10 +241,22 @@ enum Candidate {
     EntryMode,
     SharedPlain,
     SharedNormal,
+    /// 8: the `gradient` method of `helio_mats::sampling`, entries of class 3 (a 4x group).
+    Gradient,
+    /// 9: the same, entries of class 0 (the project's own value: the limit is a constant).
+    GradientInherit,
+    /// 10: the `classes` method, entries of class 0 (the project's sampler).
+    ClassesProject,
+    /// 11: the `classes` method, entries of class 2 (the alternative sampler).
+    ClassesAlternative,
+    /// 12: explicit gradients only.
+    GradOnly,
+    /// 13: the gradient method's arithmetic with a square texture assumed (no texture query).
+    GradientSquare,
 }
 
 impl Candidate {
-    const ALL: [Candidate; 7] = [
+    const ALL: [Candidate; 13] = [
         Self::Today,
         Self::Shared,
         Self::Entry,
@@ -212,6 +264,12 @@ impl Candidate {
         Self::EntryMode,
         Self::SharedPlain,
         Self::SharedNormal,
+        Self::Gradient,
+        Self::GradientInherit,
+        Self::ClassesProject,
+        Self::ClassesAlternative,
+        Self::GradOnly,
+        Self::GradientSquare,
     ];
 
     fn name(self) -> &'static str {
@@ -223,6 +281,12 @@ impl Candidate {
             Self::EntryMode => "5. entry fetch + mode branch (D1)",
             Self::SharedPlain => "6. shared read without mode (before D1b)",
             Self::SharedNormal => "7. shared read, entries say normal-from-RG",
+            Self::Gradient => "8. gradient method, class 3 (D2)",
+            Self::GradientInherit => "9. gradient method, class 0 (D2)",
+            Self::ClassesProject => "10. classes method, project sampler (D2)",
+            Self::ClassesAlternative => "11. classes method, alternative sampler (D2)",
+            Self::GradOnly => "12. explicit gradients only (no conditioning)",
+            Self::GradientSquare => "13. gradient arithmetic, no texture query",
         }
     }
 
@@ -234,7 +298,11 @@ impl Candidate {
             Self::EntrySampler => "frag_entry_sampler",
             Self::EntryMode => "frag_entry_mode",
             Self::SharedPlain => "frag_shared_plain",
-            Self::SharedNormal => "frag_shared",
+            Self::GradOnly => "frag_grad_only",
+            Self::GradientSquare => "frag_square",
+            Self::SharedNormal | Self::Gradient | Self::GradientInherit | Self::ClassesProject | Self::ClassesAlternative => {
+                "frag_shared"
+            }
         }
     }
 }
@@ -259,6 +327,9 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         mode: helio_mats::MaterialBindingMode::BindingArray,
         max_textures: SLOTS,
     };
+    let global = SceneSampling { method: AnisotropyMethod::Global, project: 8, alternative: 2 };
+    let gradient = SceneSampling { method: AnisotropyMethod::Gradient, ..global };
+    let classes = SceneSampling { method: AnisotropyMethod::Classes, ..global };
     let frag = wgpu::ShaderStages::FRAGMENT;
     let mut layout_entries = Vec::new();
     binding.append_layout_entries(&mut layout_entries, 0, frag);
@@ -279,6 +350,18 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         bind_group_layouts: &[Some(&table_layout)],
         immediate_size: 0,
     });
+    // The `classes` method's layout: a second sampler after the first, the textures behind it.
+    let mut classes_entries = Vec::new();
+    binding.append_layout_entries_sampled(&classes, &mut classes_entries, 0, frag);
+    let table_layout_classes = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &classes_entries,
+    });
+    let layout_classes = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&table_layout_classes)],
+        immediate_size: 0,
+    });
 
     // The program as a shading pass builds it: the demand note lowered to nothing,
     // the table declared and lowered for the device.
@@ -288,10 +371,28 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     }
     let program = program.replace("GENERATION_BITS", &format!("{GENERATION}u"));
     let program = binding.lower_scene_texture_table(&helio_mats::without_texture_demand(&program));
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("texture table read bench"),
-        source: wgpu::ShaderSource::Wgsl(program.into()),
-    });
+    let program_of = |sampling: &SceneSampling, text: &str| {
+        let text = text.to_string();
+        let mut text = text;
+        for (index, vid) in VIDS.iter().enumerate() {
+            text = text.replace(&format!("VID_{index}"), &format!("{vid}u"));
+        }
+        let text = text.replace("GENERATION_BITS", &format!("{GENERATION}u"));
+        binding.lower_scene_texture_table_sampled(sampling, &helio_mats::without_texture_demand(&text))
+    };
+    let make_module = |source: String| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("texture table read bench"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    };
+    let module = make_module(program);
+    // The methods' modules: the same text lowered under the method (the classes one without
+    // the hand-written samplers, whose bindings its second sampler takes).
+    let module_gradient = make_module(program_of(&gradient, COMMON));
+    let shared_only = COMMON.replace(SAMPLER_DECLARATIONS, "");
+    let shared_only = shared_only.split("// 3. The entry fetch, then the table read").next().unwrap();
+    let module_classes = make_module(program_of(&classes, shared_only));
     let rgba = wgpu::TextureFormat::Rgba8Unorm;
     let depth_state = |write: bool, compare| {
         Some(wgpu::DepthStencilState {
@@ -326,12 +427,23 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     let shading: Vec<wgpu::RenderPipeline> = Candidate::ALL
         .iter()
         .map(|candidate| {
+            let (module, layout) = match candidate {
+                Candidate::Gradient | Candidate::GradientInherit => (&module_gradient, &layout),
+                Candidate::ClassesProject | Candidate::ClassesAlternative => (&module_classes, &layout_classes),
+                _ => (&module, &layout),
+            };
+            let vertex = || wgpu::VertexState {
+                module,
+                entry_point: Some("quad_vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(candidate.entry_point()),
-                layout: Some(&layout),
+                layout: Some(layout),
                 vertex: vertex(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module,
                     entry_point: Some(candidate.entry_point()),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -481,6 +593,57 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     let group = make_group(&entries);
     let group_normal = make_group(&normal_entries);
 
+    // The methods' groups: the gradient method's one sampler is the highest the hardware has;
+    // the classes method binds the project's and the alternative.
+    let entries_of_class = |class: u32| {
+        let mut words = vec![0u32; (IDS * 2) as usize];
+        for (index, vid) in VIDS.iter().enumerate() {
+            words[(*vid * 2) as usize] = (index as u32 + 1) | (GENERATION << 16) | (class << 24);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("texture entries, one class"),
+            size: u64::from(IDS) * 8,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&words));
+        buffer
+    };
+    let (entries_class0, entries_class2) = (entries_of_class(0), entries_of_class(2));
+    let sixteen = sampler_of(16);
+    let alternative = sampler_of(2);
+    let gradient_group = |entries: &wgpu::Buffer| {
+        let mut bind_entries = Vec::new();
+        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sixteen, entries);
+        for (index, extra) in extra.iter().enumerate() {
+            bind_entries.push(wgpu::BindGroupEntry {
+                binding: FIRST_EXTRA_SAMPLER + index as u32,
+                resource: wgpu::BindingResource::Sampler(extra),
+            });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &table_layout, entries: &bind_entries })
+    };
+    let classes_group = |entries: &wgpu::Buffer| {
+        let mut bind_entries = Vec::new();
+        binding.append_bind_group_entries_sampled(
+            &classes,
+            &mut bind_entries,
+            0,
+            &view_refs,
+            [&sampler, &alternative],
+            entries,
+        );
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &table_layout_classes,
+            entries: &bind_entries,
+        })
+    };
+    let group_gradient = gradient_group(&entries);
+    let group_gradient_inherit = gradient_group(&entries_class0);
+    let group_classes_project = classes_group(&entries_class0);
+    let group_classes_alternative = classes_group(&entries_class2);
+
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
         ty: wgpu::QueryType::Timestamp,
@@ -552,8 +715,15 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
                 multiview_mask: None,
             });
             pass.set_pipeline(&shading[index]);
-            let entries = if Candidate::ALL[index] == Candidate::SharedNormal { &group_normal } else { &group };
-            pass.set_bind_group(0, entries, &[]);
+            let bound = match Candidate::ALL[index] {
+                Candidate::SharedNormal => &group_normal,
+                Candidate::Gradient => &group_gradient,
+                Candidate::GradientInherit => &group_gradient_inherit,
+                Candidate::ClassesProject => &group_classes_project,
+                Candidate::ClassesAlternative => &group_classes_alternative,
+                _ => &group,
+            };
+            pass.set_bind_group(0, bound, &[]);
             pass.draw(0..4, 0..layers);
         }
         encoder.resolve_query_set(&queries, 0..2, &resolve, 0);
@@ -618,6 +788,14 @@ fn table_read_candidates() {
             );
         }
         let (shared_plain, shared_normal) = (results[5].1, results[6].1);
+        for (index, label) in [(7, "gradient, class 3"), (8, "gradient, class 0"), (9, "classes, project sampler"), (10, "classes, alternative sampler"), (11, "explicit gradients only"), (12, "gradient arithmetic without the texture query")] {
+            eprintln!(
+                "  D2 {label}: over the shared read (the default, `global`): {:+.4} ms = {:+.2} % (GATE 5 %{})",
+                results[index].1 - shared,
+                (results[index].1 - shared) / shared * 100.0,
+                if (results[index].1 - shared) / shared * 100.0 > 5.0 { "; OVER THE GATE" } else { "" }
+            );
+        }
         eprintln!(
             "  D1b mode branch: shared read with the branch (mode 0) over without it: {:+.4} ms = {:+.2} % of the shading pass; with the branch taken (mode 1, every read): {:+.4} ms = {:+.2} %",
             shared - shared_plain,
