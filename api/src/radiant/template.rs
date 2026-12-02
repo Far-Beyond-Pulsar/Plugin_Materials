@@ -44,22 +44,33 @@ impl RadiantTemplate {
     /// kind's rows, the lights' functions). A non-empty `graph_wgsl` (a
     /// material graph, `/*RADIANT_GRAPH_DECLARATIONS*/` then
     /// `/*RADIANT_GRAPH_BODY*/`) replaces the template's override section.
+    ///
+    /// The scene texture table is declared for `binding`'s device and, where it
+    /// has no binding arrays, lowered to one binding per texture
+    /// ([`crate::MaterialBindingConfig::lower_scene_texture_table`]): what comes
+    /// back is for that device.
     pub fn compose(
         &self,
         program: &str,
         graph_wgsl: &str,
-        max_textures: usize,
+        binding: crate::material::MaterialBindingConfig,
         snippets: &[helio_core::shader::ShaderSnippet],
     ) -> String {
-        let max_tex_str = max_textures.to_string();
+        binding.lower_scene_texture_table(&self.compose_unlowered(program, graph_wgsl, snippets))
+    }
+
+    /// [`Self::compose`] before the scene texture table is declared for a device.
+    fn compose_unlowered(
+        &self,
+        program: &str,
+        graph_wgsl: &str,
+        snippets: &[helio_core::shader::ShaderSnippet],
+    ) -> String {
         let joined = format!("{program}\n{}\n", self.wgsl_source);
         let mut all = crate::MATERIAL_SNIPPETS.to_vec();
         all.extend_from_slice(snippets);
         #[allow(unused_mut)]
-        let mut src = helio_core::shader::resolve_with(&joined, &all).replace(
-            "binding_array<texture_2d<f32>, 256>",
-            &format!("binding_array<texture_2d<f32>, {max_tex_str}>"),
-        );
+        let mut src = helio_core::shader::resolve_with(&joined, &all).into_owned();
 
         // wgpu's Naga requires `enable wgpu_binding_array;` for binding_array
         // support.  Browser WebGPU (Chrome's Tint) does not recognise this
@@ -122,15 +133,6 @@ impl RadiantTemplate {
                 src
             }
         }
-    }
-
-    /// Replace native binding arrays with baseline-WebGPU individual bindings.
-    ///
-    /// WebGPU does not expose wgpu's `binding_array` WGSL extension. Individual
-    /// texture/sampler bindings plus an explicit switch retain all material slots
-    /// without requiring a native-only feature.
-    pub fn apply_webgpu_fixups(src: &str, max_textures: usize) -> String {
-        crate::shader::apply_webgpu_material_bindings(src, max_textures)
     }
 }
 

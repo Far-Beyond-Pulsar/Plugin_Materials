@@ -9,7 +9,7 @@
 //! test (`base_color.a * texture.a < cutoff` discards).
 //!
 //! The material texture table is bound in either of its two modes
-//! ([`MaterialBindingMode`]); [`bindings_wgsl`] declares the matching WGSL and
+//! ([`crate::MaterialBindingMode`]); [`bindings_wgsl`] declares the matching WGSL and
 //! [`layout_entries`] / [`bind_entries`] the Rust side, so a tier only picks a
 //! group and a first binding:
 //!
@@ -17,10 +17,11 @@
 //! |---|---|
 //! | `first` | `vga_materials`: `GpuMaterial` rows as `array<u32>` (24 words) |
 //! | `first + 1` | `vga_material_textures`: `MaterialTextureData` rows (88 words) |
-//! | `first + 2 ..` | the texture table (`MaterialBindingConfig::append_layout_entries`): `vga_sampler`, then the textures |
+//! | `first + 2 ..` | the texture table (`MaterialBindingConfig::append_layout_entries`): `scene_sampler`, then the textures |
+//! | after them | `texture_demand` (`MaterialBindingConfig::append_demand_layout_entry`): the mip each slot is read at |
 
 use crate::{
-    material::{MaterialBindingConfig, MaterialBindingMode, MaterialTextureBindings},
+    material::{MaterialBindingConfig, MaterialTextureBindings},
     FLAG_ALPHA_TEST,
 };
 
@@ -50,90 +51,25 @@ pub fn module_header(binding: MaterialBindingConfig) -> &'static str {
     }
 }
 
-/// WGSL declaring the alpha bindings in `group` starting at `first_binding`
-/// (see the module table) plus `vga_sample_grad`, `vga_sample_level` and
-/// `vga_tex_size` over the texture table.
+/// WGSL declaring the alpha bindings in `group` starting at `first` (see the
+/// module table), followed by the texture table's read API
+/// ([`crate::SCENE_TEXTURE_TABLE_SNIPPET`], with the demand note it calls): the
+/// evaluator reads the table through the same functions every other reader does,
+/// declared and lowered for `binding`'s device by the one generator
+/// ([`MaterialBindingConfig::lower_scene_texture_table`]).
 pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> String {
-    use std::fmt::Write;
-    let n = binding.max_textures;
-    let mut s = String::new();
-    let _ = writeln!(
-        s,
+    binding.lower_scene_texture_table(&format!(
         "@group({group}) @binding({first}) var<storage, read> vga_materials: array<u32>;\n\
-         @group({group}) @binding({}) var<storage, read> vga_material_textures: array<u32>;",
-        first + 1
-    );
-    let _ = writeln!(
-        s,
-        "@group({group}) @binding({}) var vga_sampler: sampler;",
-        first + 2
-    );
-    match binding.mode {
-        MaterialBindingMode::BindingArray => {
-            let _ = writeln!(
-                s,
-                "@group({group}) @binding({}) var vga_textures: binding_array<texture_2d<f32>, {n}>;\n\
-                 fn vga_sample_grad(i: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    \
-                     let k = min(i, {}u);\n    \
-                     return textureSampleGrad(vga_textures[k], vga_sampler, uv, dx, dy);\n}}\n\
-                 fn vga_sample_level(i: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {{\n    \
-                     let k = min(i, {}u);\n    \
-                     return textureSampleLevel(vga_textures[k], vga_sampler, uv, lod);\n}}\n\
-                 fn vga_tex_size(i: u32) -> vec2<f32> {{\n    \
-                     return vec2<f32>(textureDimensions(vga_textures[min(i, {}u)], 0));\n}}",
-                first + 3,
-                n - 1,
-                n - 1,
-                n - 1
-            );
-        }
-        MaterialBindingMode::Expanded => {
-            for i in 0..n {
-                let _ = writeln!(
-                    s,
-                    "@group({group}) @binding({}) var vga_texture_{i}: texture_2d<f32>;",
-                    first + 3 + i as u32,
-                );
-            }
-            let _ = writeln!(s, "fn vga_sample_grad(i: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    switch i {{");
-            for i in 0..n {
-                let _ = writeln!(
-                    s,
-                    "        case {i}u: {{ return textureSampleGrad(vga_texture_{i}, vga_sampler, uv, dx, dy); }}"
-                );
-            }
-            let _ = writeln!(
-                s,
-                "        default: {{ return vec4<f32>(1.0); }}\n    }}\n}}"
-            );
-            let _ = writeln!(s, "fn vga_sample_level(i: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {{\n    switch i {{");
-            for i in 0..n {
-                let _ = writeln!(
-                    s,
-                    "        case {i}u: {{ return textureSampleLevel(vga_texture_{i}, vga_sampler, uv, lod); }}"
-                );
-            }
-            let _ = writeln!(
-                s,
-                "        default: {{ return vec4<f32>(1.0); }}\n    }}\n}}"
-            );
-            let _ = writeln!(
-                s,
-                "fn vga_tex_size(i: u32) -> vec2<f32> {{\n    switch i {{"
-            );
-            for i in 0..n {
-                let _ = writeln!(
-                    s,
-                    "        case {i}u: {{ return vec2<f32>(textureDimensions(vga_texture_{i}, 0)); }}"
-                );
-            }
-            let _ = writeln!(
-                s,
-                "        default: {{ return vec2<f32>(1.0); }}\n    }}\n}}"
-            );
-        }
-    }
-    s
+         @group({group}) @binding({}) var<storage, read> vga_material_textures: array<u32>;\n\
+         //!declare scene_texture_table({group}, {})\n\
+         //!declare texture_demand({group}, {})\n\
+         {}\n{}\n",
+        first + 1,
+        first + 2,
+        first + 2,
+        crate::TEXTURE_DEMAND_SNIPPET.source,
+        crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
+    ))
 }
 
 fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -160,6 +96,7 @@ pub fn layout_entries(
         storage_entry(first + 1, visibility),
     ];
     binding.append_layout_entries(&mut entries, first + 2, visibility);
+    binding.append_demand_layout_entry(&mut entries, first + 2, visibility);
     entries
 }
 
@@ -185,13 +122,16 @@ pub fn bind_entries<'a>(
         first + 2,
         textures.texture_views,
         textures.sampler,
+        textures.entries,
     );
+    binding.append_demand_bind_group_entry(&mut entries, first + 2, textures.demand);
     entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MaterialBindingMode;
 
     fn validate(binding: MaterialBindingConfig) {
         let src = format!(

@@ -152,9 +152,13 @@ impl ShaderEditorPanel {
                 let _ = panel_entity.update(cx, |panel, cx| {
                     let elapsed_ms = started_at.elapsed().as_millis();
 
+                    // The status badge is one line: the headline only. The whole
+                    // text (naga quotes the shader around its error) is in the
+                    // history entry, which the Compiler Output panel clips and
+                    // copies in full.
                     panel.compilation_status = CompilationStatus {
                         state: CompilationState::Error,
-                        message: format!("✗ Compilation failed: {}", e),
+                        message: format!("✗ Compilation failed: {}", error_headline(&e)),
                         progress: 0.0,
                         is_compiling: false,
                     };
@@ -198,6 +202,64 @@ impl ShaderEditorPanel {
     }
 }
 
+/// Longest a one-line summary of an error runs, in characters.
+const HEADLINE_CHARS: usize = 160;
+
+/// The line of `error` that says what went wrong: the first line that is not
+/// blank, and not just a `WGSL validation failed:` lead-in (naga's report
+/// follows it on the next lines with the shader quoted around the fault),
+/// cut to [`HEADLINE_CHARS`]. A whole report in a status badge is unreadable.
+pub(crate) fn error_headline(error: &str) -> String {
+    let line = error
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_start_matches("WGSL validation failed:").trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    clip_chars(line, HEADLINE_CHARS)
+}
+
+/// What a history row shows of an entry's detail: the report itself, without
+/// the `Duration: N ms | Reason:` lead-in and naga's `WGSL validation failed:`
+/// label, so the row's one line says what failed (the full text is what a
+/// click copies).
+pub(crate) fn row_summary(detail: &str) -> String {
+    let body = detail.split_once("Reason: ").map_or(detail, |(_, rest)| rest);
+    body.trim_start()
+        .trim_start_matches("WGSL validation failed:")
+        .trim_start()
+        .to_string()
+}
+
+/// The first `max_lines` lines of `text`, each cut to `max_chars`, with `…`
+/// where anything was left out: what a fixed-height row can show of a
+/// multi-line report.
+pub(crate) fn clip_lines(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut shown: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(max_lines)
+        .map(|line| clip_chars(line, max_chars))
+        .collect();
+    let total = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if total > max_lines {
+        if let Some(last) = shown.last_mut() {
+            last.push_str(" …");
+        }
+    }
+    shown.join("\n")
+}
+
+fn clip_chars(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let mut clipped: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
 pub(crate) fn validate_wgsl(source: &str) -> Result<(), String> {
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|error| format!("WGSL validation failed: {}", error.emit_to_string(source)))?;
@@ -208,6 +270,52 @@ pub(crate) fn validate_wgsl(source: &str) -> Result<(), String> {
     .validate(&module)
     .map_err(|error| format!("WGSL validation failed: {error}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::{clip_lines, error_headline, row_summary};
+
+    const NAGA: &str = "WGSL validation failed: error: no definition in scope for identifier: `graph_0u`\n   ┌─ wgsl:855:1\n   │\n855 │ graph_0u = material_graph_texture_slot(0u);\n   │ ^^^^^^^^ unknown identifier\n";
+
+    #[test]
+    fn the_headline_is_the_line_that_says_what_failed() {
+        assert_eq!(
+            error_headline(NAGA),
+            "error: no definition in scope for identifier: `graph_0u`"
+        );
+        assert_eq!(error_headline("WGSL validation failed:\nerror: bad\nmore"), "error: bad");
+        assert_eq!(error_headline(""), "");
+    }
+
+    #[test]
+    fn a_row_leads_with_the_error_not_its_labels() {
+        assert_eq!(
+            row_summary("Duration: 77 ms | Reason: WGSL validation failed: error: Divide operation overflowed\n   ┌─ wgsl:784:27"),
+            "error: Divide operation overflowed\n   ┌─ wgsl:784:27"
+        );
+        // An entry that is not a failure is shown as it is.
+        assert_eq!(
+            row_summary("Duration: 77 ms | WGSL output: 3957 bytes"),
+            "Duration: 77 ms | WGSL output: 3957 bytes"
+        );
+    }
+
+    #[test]
+    fn a_long_line_is_cut_with_an_ellipsis() {
+        let headline = error_headline(&"x".repeat(500));
+        assert_eq!(headline.chars().count(), 160);
+        assert!(headline.ends_with('…'));
+    }
+
+    #[test]
+    fn a_report_is_clipped_to_the_lines_a_row_can_show() {
+        let shown = clip_lines(NAGA, 2, 200);
+        assert_eq!(shown.lines().count(), 2, "{shown}");
+        assert!(shown.ends_with(" …"), "{shown}");
+        // Nothing is left out of a short one.
+        assert_eq!(clip_lines("one\ntwo", 2, 200), "one\ntwo");
+    }
 }
 
 #[cfg(test)]

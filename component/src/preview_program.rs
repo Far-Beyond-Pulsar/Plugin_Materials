@@ -19,6 +19,8 @@ enable wgpu_binding_array;
 //!use material_row
 //!use specular_aa
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
 //!use frame_surface
 
 // The viewer's clock: its frame, and the time graph `time` nodes read (the
@@ -31,8 +33,8 @@ struct ViewerClock {
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+//!declare texture_demand(1, 2)
 
 struct ViewerUniforms {
     view_proj: mat4x4<f32>,
@@ -260,19 +262,22 @@ pub fn build(
         ..Default::default()
     });
 
-    let binding = helio_mats::MaterialBindingConfig {
-        mode: helio_mats::MaterialBindingMode::Expanded,
-        max_textures: slots,
-    };
+    let binding = preview_binding(slots);
     let mut layout_entries = Vec::new();
     binding.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
+    binding.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
     let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("graph material textures layout"),
         entries: &layout_entries,
     });
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
     let mut entries = Vec::new();
-    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+    // The preview's own table: a handle is the index of its view (identity entries),
+    // and nothing reads its demand back.
+    let texture_entries = helio_mats::create_identity_entries(device, slots);
+    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries);
+    let demand = helio_mats::create_demand_buffer(device, slots);
+    binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("graph material textures"),
         layout: &textures_layout,
@@ -352,6 +357,15 @@ pub fn build(
     })
 }
 
+/// The preview's material binding: the table expanded to one binding per slot (its
+/// own table, bound by [`build`]).
+fn preview_binding(slots: usize) -> helio_mats::MaterialBindingConfig {
+    helio_mats::MaterialBindingConfig {
+        mode: helio_mats::MaterialBindingMode::Expanded,
+        max_textures: slots,
+    }
+}
+
 /// The program `preview` draws with: the preview program with the graph
 /// composed into the default material class's template, as a drawer
 /// composes it. An editor validates a graph by compiling this.
@@ -361,8 +375,5 @@ pub fn program_source(preview: &GraphPreview) -> Result<String, String> {
     let template = template
         .get(helio_mats::MATERIAL_CLASS_DEFAULT)
         .ok_or("the default Radiant template is missing")?;
-    Ok(helio_mats::apply_webgpu_material_bindings(
-        &template.compose(VIEWER_PROGRAM, &preview.snippet, slots, &[]),
-        slots,
-    ))
+    Ok(template.compose(VIEWER_PROGRAM, &preview.snippet, preview_binding(slots), &[]))
 }

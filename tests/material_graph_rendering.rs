@@ -127,10 +127,11 @@ fn connected_outputs_override_defaults() {
         graph_material_assignments(&graph, 0),
         graph_material_assignments(&graph, 1)
     );
-    assert!(source.contains("scene_textures[material.tex_base_color]"));
-    assert!(source.contains(", scene_sampler,"));
+    // The graph's reads go through the helpers that note their demand.
+    assert!(source.contains("material_graph_sample"));
+    assert!(source.contains("material.tex_base_color"));
+    assert!(!source.contains("scene_textures["));
     assert!(!source.contains("scene_samplers"));
-    assert!(!source.contains("scene_textures[1u]"));
     assert!(!source.contains("texture_sampler"));
     assert!(!source.contains("test.png"));
     assert!(source.contains("let uv = input.tex_coords"));
@@ -151,7 +152,8 @@ fn every_texture_sampling_variant_reads_the_material_sampler() {
             .insert("texture".into(), serde_json::json!("test.png"));
         graph.nodes.insert("texture".into(), texture);
         let source = adapted(&graph, 1);
-        assert!(source.contains(", scene_sampler,"), "{kind}: {source}");
+        // Every variant reads through the helpers, which read the table's one sampler.
+        assert!(source.contains("material_graph_sample"), "{kind}: {source}");
         assert!(!source.contains("texture_sampler"), "{kind}: {source}");
     }
 }
@@ -191,7 +193,7 @@ fn texture_asset_names_cannot_rewrite_shader_identifiers() {
         material_graph::compile_material_graph(&graph, &HashMap::from([("normal".into(), 1)]))
             .unwrap();
     assert!(source.contains("let normal = input.world_normal;"));
-    assert!(source.contains("scene_textures[material.tex_normal]"));
+    assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
 }
 
 #[test]
@@ -211,7 +213,7 @@ fn overlapping_asset_names_are_not_replaced_inside_each_other() {
             !source.contains("folder/"),
             "corrupted texture expression: {source}"
         );
-        assert!(source.contains("scene_textures[material.tex_normal]"));
+        assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
     }
 }
 
@@ -223,12 +225,14 @@ enable wgpu_binding_array;
 //!use material_row
 //!use specular_aa
 //!use material_surface
+//!use texture_demand
+//!use scene_texture_table
 //!use frame_surface
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
+//!declare scene_texture_table(1, 2)
+//!declare texture_demand(1, 2)
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -281,6 +285,39 @@ fn material_input(input: VertexOutput) -> MaterialInput {
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The device holds BC5 and BC7 (the normal map fixtures need it).
+    has_bc: bool,
+}
+
+/// The format a normal map fixture is stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalForm {
+    /// Uncompressed: the texels as authored (the reference).
+    Rgba8,
+    /// BC7: three channels and the mean normal's length in alpha (the default).
+    Bc7,
+    /// BC5: two channels; the entry says so and the shared read rebuilds the third.
+    Bc5,
+}
+
+/// Four unit normals of a 4 x 4 normal map, one per column, in texel encoding
+/// (`n * 0.5 + 0.5`), every row alike: tilts toward +X, -X, +Y and -Y of different
+/// strengths, and no two the same.
+fn fixture_normals() -> [[f32; 3]; 4] {
+    [[0.5, -0.25], [-0.4, 0.3], [0.2, 0.6], [-0.6, -0.5]].map(|[x, y]: [f32; 2]| {
+        let z = (1.0 - x * x - y * y).sqrt();
+        [x, y, z]
+    })
+}
+
+fn fixture_rgba() -> Vec<u8> {
+    let normals = fixture_normals();
+    (0..16)
+        .flat_map(|texel| {
+            let [x, y, z] = normals[texel % 4];
+            [x, y, z].map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8).into_iter().chain([255])
+        })
+        .collect()
 }
 impl Gpu {
     fn new(bindless: bool) -> Self {
@@ -305,13 +342,20 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
+        let has_bc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
+            required_features: if has_bc {
+                features | wgpu::Features::TEXTURE_COMPRESSION_BC
+            } else {
+                features
+            },
             required_limits: adapter.limits(),
             ..Default::default()
         }))
         .unwrap();
-        Self { device, queue }
+        Self { device, queue, has_bc }
     }
 
     fn render(&self, graph: &GraphDescription, slot: u32, bindless: bool) -> Vec<[f32; 4]> {
@@ -324,6 +368,52 @@ impl Gpu {
         slot: u32,
         bindless: bool,
         missing_uvs: bool,
+    ) -> Vec<[f32; 4]> {
+        self.render_inner(graph, slot, bindless, missing_uvs, None)
+    }
+
+    /// `graph` drawn with `test.png` bound to the 4 x 4 unit-normal fixture
+    /// ([`fixture_normals`]) in `form`: as BC5 the texture's entry says
+    /// "normal from two channels", as every other form it is plain.
+    fn render_normals(&self, graph: &GraphDescription, bindless: bool, form: NormalForm) -> Vec<[f32; 4]> {
+        self.render_inner(graph, 1, bindless, false, Some(form))
+    }
+
+    /// The fixture's texture in `form`, every level.
+    fn normal_fixture(&self, form: NormalForm) -> wgpu::Texture {
+        use helio_component::cooked_texture::{cook_as, CookFormat, TextureUse};
+        use wgpu::util::DeviceExt;
+        let format = match form {
+            NormalForm::Rgba8 => CookFormat::Rgba8,
+            NormalForm::Bc7 => CookFormat::Bc7,
+            NormalForm::Bc5 => CookFormat::Bc5,
+        };
+        let cooked = cook_as(&fixture_rgba(), 4, 4, format, TextureUse::Normal).unwrap();
+        let data: Vec<u8> = cooked.mips().concat();
+        self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("normal map fixture"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: cooked.mip_count(),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: cooked.wgpu_format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &data,
+        )
+    }
+
+    fn render_inner(
+        &self,
+        graph: &GraphDescription,
+        slot: u32,
+        bindless: bool,
+        missing_uvs: bool,
+        normals: Option<NormalForm>,
     ) -> Vec<[f32; 4]> {
         let probe = PROBE.replace(
             "let surface = radiant_eval_surface(material, textures, material_input(input));",
@@ -340,15 +430,6 @@ impl Gpu {
         } else {
             probe
         };
-        let template = helio_mats::RadiantTemplateRegistry::new();
-        let mut source = template
-            .get(helio_mats::MATERIAL_CLASS_DEFAULT)
-            .unwrap()
-            .compose(&probe, &adapted(graph, slot), 2, &[]);
-        if !bindless {
-            source = helio_mats::apply_webgpu_material_bindings(&source, 2);
-        }
-        let device = &self.device;
         let binding_config = helio_mats::MaterialBindingConfig {
             mode: if bindless {
                 helio_mats::MaterialBindingMode::BindingArray
@@ -357,8 +438,15 @@ impl Gpu {
             },
             max_textures: 2,
         };
+        let template = helio_mats::RadiantTemplateRegistry::new();
+        let source = template
+            .get(helio_mats::MATERIAL_CLASS_DEFAULT)
+            .unwrap()
+            .compose(&probe, &adapted(graph, slot), binding_config, &[]);
+        let device = &self.device;
         let mut layout_entries = Vec::new();
         binding_config.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
+        binding_config.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
         let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &layout_entries,
@@ -417,10 +505,17 @@ impl Gpu {
             view_formats: &[],
         });
         let mut views = Vec::new();
-        for pixels in [
-            vec![128, 128, 128, 255, 255, 255, 0, 128],
-            vec![255, 0, 0, 255, 0, 255, 0, 128],
-        ] {
+        // A normal map fixture takes slot 1 (slot 0 is a plain white texel); the
+        // two texel fixtures otherwise.
+        let fixtures: Vec<Vec<u8>> = if normals.is_some() {
+            Vec::new()
+        } else {
+            vec![
+                vec![128, 128, 128, 255, 255, 255, 0, 128],
+                vec![255, 0, 0, 255, 0, 255, 0, 128],
+            ]
+        };
+        for pixels in fixtures {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("two texel fixture"),
                 size: wgpu::Extent3d {
@@ -447,10 +542,40 @@ impl Gpu {
             );
             views.push(texture.create_view(&Default::default()));
         }
+        if let Some(form) = normals {
+            let white = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("white"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                white.as_image_copy(),
+                &[255; 4],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                white.size(),
+            );
+            views.push(white.create_view(&Default::default()));
+            views.push(self.normal_fixture(form).create_view(&Default::default()));
+        }
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let view_refs = [&views[0], &views[1]];
         let mut entries = Vec::new();
-        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+        let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
+        if normals == Some(NormalForm::Bc5) {
+            // What the owner writes when it binds a BC5 normal map: mode 1 in the entry of
+            // id 1 (physical slot 1, generation 0: the handle is 1).
+            use pulsar_scenedb::gpu::texture_entry::{TextureEntry, MODE_NORMAL_RG};
+            let entry = TextureEntry { physical: 1, mode: MODE_NORMAL_RG, ..Default::default() }.pack();
+            self.queue.write_buffer(&identity_entries, 8, bytemuck::cast_slice(&entry));
+        }
+        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries);
+        let demand = helio_mats::create_demand_buffer(&device, 2);
+        binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(1),
@@ -725,6 +850,85 @@ fn a_normal_map_tilts_toward_the_axes_its_texels_name_on_the_gpu() {
     close(pixels[11], [-third, -third, -third, pixels[11][3]]);
 }
 
+/// The angle, in degrees, between two world normals read from the probe.
+fn angle_degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let length = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    (dot / (length(a) * length(b))).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// The most a BC7 or BC5 cook of the 4 x 4 fixture may bend a normal away from its uncompressed
+/// form, in degrees. Measured (the test prints `measured_*`, both binding modes alike): BC7
+/// 0.44, BC5 3.42 (the fixture is one block whose four distinct tilts span a wide range: BC5's
+/// palette of eight values a channel cannot hit all four, a worst case for it; the 64 x 64
+/// map of `texture_bc5_normals.rs` is the realistic one, BC5 2.31 against BC7 4.85), each plus
+/// a margin of a third.
+const BC7_NORMAL_TOLERANCE_DEGREES: f32 = 0.6;
+const BC5_NORMAL_TOLERANCE_DEGREES: f32 = 4.5;
+
+/// A normal map graph on a texture stored as BC7, as BC5 (read from two channels through
+/// the entry's mode) and uncompressed gives the same tilt: each column's world normal
+/// within the compression's error of the uncompressed one, and as far from the
+/// geometric normal as it.
+fn normal_forms_suite(bindless: bool) {
+    let gpu = Gpu::new(bindless);
+    if !gpu.has_bc {
+        assert!(
+            std::env::var("PULSAR_REQUIRE_GPU").map_or(true, |value| value != "1"),
+            "PULSAR_REQUIRE_GPU=1 and the adapter has no TEXTURE_COMPRESSION_BC"
+        );
+        eprintln!("no TEXTURE_COMPRESSION_BC; skipped");
+        return;
+    }
+    let graph = normal_map_graph();
+    let reference = gpu.render_normals(&graph, bindless, NormalForm::Rgba8);
+    let bc7 = gpu.render_normals(&graph, bindless, NormalForm::Bc7);
+    let bc5 = gpu.render_normals(&graph, bindless, NormalForm::Bc5);
+    let mut measured = [0.0_f32; 2];
+    for column in 0..4 {
+        let (r, a, b) = (reference[8 + column], bc7[8 + column], bc5[8 + column]);
+        let geometric = [0.0, 1.0, 0.0, 1.0];
+        assert!(
+            angle_degrees(r, geometric) > 5.0,
+            "column {column}: the fixture bends the normal: {r:?}"
+        );
+        let (error_bc7, error_bc5) = (angle_degrees(r, a), angle_degrees(r, b));
+        measured[0] = measured[0].max(error_bc7);
+        measured[1] = measured[1].max(error_bc5);
+        // The same tilt: the angle from the geometric normal agrees with the reference's.
+        for (name, got, tolerance) in [("bc7", a, BC7_NORMAL_TOLERANCE_DEGREES), ("bc5", b, BC5_NORMAL_TOLERANCE_DEGREES)] {
+            let (tilt, wanted) = (angle_degrees(got, geometric), angle_degrees(r, geometric));
+            assert!(
+                (tilt - wanted).abs() < tolerance,
+                "column {column}: {name} tilts {tilt} degrees, the uncompressed map {wanted}"
+            );
+        }
+    }
+    eprintln!(
+        "bindless={bindless}: measured_bc7_max_error_degrees={:.3} measured_bc5_max_error_degrees={:.3}",
+        measured[0], measured[1]
+    );
+    for (name, error, tolerance) in [
+        ("bc7", measured[0], BC7_NORMAL_TOLERANCE_DEGREES),
+        ("bc5", measured[1], BC5_NORMAL_TOLERANCE_DEGREES),
+    ] {
+        assert!(
+            error < tolerance,
+            "{name}: {error} degrees from the uncompressed normal map"
+        );
+    }
+}
+
+#[test]
+fn a_bc5_normal_map_graph_tilts_like_bc7_and_uncompressed_expanded() {
+    normal_forms_suite(false);
+}
+
+#[test]
+fn a_bc5_normal_map_graph_tilts_like_bc7_and_uncompressed_bindless() {
+    normal_forms_suite(true);
+}
+
 /// `uv -> texture_transform -> ...`: the node the import companion writes
 /// for a glTF `KHR_texture_transform` slot, its inputs as a `.material`
 /// stores them (`rotation` left unset: the node's default, 0).
@@ -805,7 +1009,7 @@ fn transformed_sample_suite(bindless: bool) {
     // Slot 0's right texel (255, 255, 0, 128) at the left edge.
     close(pixels[0], [1.0, 1.0, 0.0, 128.0 / 255.0]);
     // Its read takes the transform's gradients (`uv_transform_gradients`).
-    assert!(adapted(&graph, 0).contains("textureSampleGrad("));
+    assert!(adapted(&graph, 0).contains("material_graph_sample_grad("));
 }
 
 #[test]
@@ -851,7 +1055,7 @@ fn a_transformed_sample_chains_its_gradients_where_a_stage_has_no_derivatives() 
         4,
         "{source}"
     );
-    let lowered = helio_mats::shader::explicit_gradients(&source, 2, true);
+    let lowered = helio_mats::shader::explicit_gradients(&source, true);
     assert!(
         !lowered.contains("dpdx(") && !lowered.contains("dpdy("),
         "{lowered}"
@@ -859,7 +1063,7 @@ fn a_transformed_sample_chains_its_gradients_where_a_stage_has_no_derivatives() 
     assert!(lowered.contains("= material_duv_dx;"), "{lowered}");
     let sample = lowered
         .lines()
-        .find(|line| line.contains("textureSampleGrad(") && line.contains("scene_textures["))
+        .find(|line| line.contains("material_graph_sample_grad("))
         .expect("the sample reads at explicit gradients");
     assert!(
         sample.contains("_ddx") && sample.contains("_ddy"),
@@ -887,4 +1091,115 @@ fn an_unassigned_texture_field_reads_the_white_slot() {
     }
     assert!(source.contains("pulsar_material_graph(graph_material, input)"));
     assert!(!source.contains("pulsar_material_graph(material, input)"));
+}
+
+/// A node's inputs given as constants, its result on the output's `roughness` (row 1 of the probe,
+/// whose green is the surface roughness, clamped to 0.045..=1).
+fn roughness_of(gpu: &Gpu, kind: &str, inputs: &[(&str, f64)]) -> f32 {
+    let mut graph = GraphDescription::new("scalar node");
+    graph.add_node(node("output", "fragment_output"));
+    let mut subject = node("subject", kind);
+    for (pin, value) in inputs {
+        subject.properties.insert((*pin).into(), serde_json::json!(value));
+    }
+    graph.add_node(subject);
+    connect(&mut graph, "subject", "output", "roughness");
+    gpu.render(&graph, 0, false)[4][1]
+}
+
+/// A divisor left unset is 1 (the bare node is valid and passes `a` through); one the user sets,
+/// whatever it is, is the one used.
+#[test]
+fn gpu_divide_defaults_to_a_divisor_of_one_and_keeps_a_set_divisor() {
+    let gpu = Gpu::new(false);
+    assert!((roughness_of(&gpu, "divide", &[("a", 0.8)]) - 0.8).abs() < 0.006);
+    assert!((roughness_of(&gpu, "divide", &[("a", 0.8), ("b", 2.0)]) - 0.4).abs() < 0.006);
+    assert!((roughness_of(&gpu, "modulo", &[("a", 0.8)]) - 0.8).abs() < 0.006);
+    assert!((roughness_of(&gpu, "modulo", &[("a", 0.8), ("b", 0.5)]) - 0.3).abs() < 0.006);
+}
+
+/// A bare `pow` is its base (exponent 1); a set exponent is used.
+#[test]
+fn gpu_pow_defaults_to_an_exponent_of_one() {
+    let gpu = Gpu::new(false);
+    assert!((roughness_of(&gpu, "pow", &[("base", 0.6)]) - 0.6).abs() < 0.006);
+    assert!((roughness_of(&gpu, "pow", &[("base", 0.5), ("exponent", 2.0)]) - 0.25).abs() < 0.006);
+}
+
+/// `lerp` and `smoothstep` with constant arguments are concrete f32 values, and give their values.
+#[test]
+fn gpu_lerp_and_smoothstep_evaluate_constant_arguments() {
+    let gpu = Gpu::new(false);
+    let lerp = |t: f64| roughness_of(&gpu, "lerp", &[("a", 0.2), ("b", 0.8), ("t", t)]);
+    assert!((lerp(0.25) - 0.35).abs() < 0.006);
+    assert!((lerp(1.0) - 0.8).abs() < 0.006);
+    // An unset `t` is 0: the first value.
+    assert!((roughness_of(&gpu, "lerp", &[("a", 0.2), ("b", 0.8)]) - 0.2).abs() < 0.006);
+    // An unconnected bare node is valid (it clamps to the minimum roughness).
+    assert!((roughness_of(&gpu, "lerp", &[]) - 0.045).abs() < 0.006);
+    let smooth = |x: f64| roughness_of(&gpu, "smoothstep", &[("edge0", 0.0), ("edge1", 1.0), ("x", x)]);
+    assert!((smooth(0.5) - 0.5).abs() < 0.006);
+    assert!((smooth(0.25) - 0.15625).abs() < 0.006);
+    assert!((roughness_of(&gpu, "smoothstep", &[]) - 0.045).abs() < 0.006);
+}
+
+/// `camera_vector` is the unit vector from the surface to the view (`MaterialInput::view_position`,
+/// the origin in this probe): the probe's world position at pixel (x, y) is (u, 0, v).
+#[test]
+fn gpu_camera_vector_points_from_the_surface_to_the_view() {
+    let gpu = Gpu::new(false);
+    let mut graph = GraphDescription::new("camera vector");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("camera", "camera_vector"));
+    graph.add_node(node("widen", "vec3_to_vec4"));
+    connect(&mut graph, "camera", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let pixels = gpu.render(&graph, 0, false);
+    for x in 0..4 {
+        let (u, v) = ((x as f32 + 0.5) / 4.0, 3.5 / 4.0);
+        let length = (u * u + v * v).sqrt();
+        close(pixels[12 + x], [-u / length, 0.0, -v / length, 1.0]);
+    }
+}
+
+/// The graph's program has the view position and the object position its nodes read, and no
+/// private copy of the host's uniforms.
+#[test]
+fn the_camera_and_object_inputs_come_from_the_material_input() {
+    let mut graph = GraphDescription::new("coordinates");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("camera", "camera_vector"));
+    graph.add_node(node("object", "object_position"));
+    graph.add_node(node("widen", "vec3_to_vec4"));
+    graph.add_node(node("add", "cross"));
+    connect(&mut graph, "camera", "add", "a");
+    connect(&mut graph, "object", "add", "b");
+    connect(&mut graph, "add", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let source = adapted(&graph, 0);
+    assert!(source.contains("let camera_pos = input.view_position;"), "{source}");
+    assert!(!source.contains("uniforms"), "{source}");
+}
+
+/// `rotator` is one expression (it was statements, which no `let` accepts) and turns the UV a quarter
+/// turn about its centre: (u, v) becomes (-v, u).
+#[test]
+fn gpu_rotator_turns_the_uv_about_its_centre() {
+    let gpu = Gpu::new(false);
+    let mut graph = GraphDescription::new("rotator");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("uv", "frag_uv"));
+    let mut rotator = node("rotator", "rotator");
+    rotator.properties.insert("center".into(), serde_json::json!([0.0, 0.0]));
+    rotator.properties.insert("angle".into(), serde_json::json!(std::f64::consts::FRAC_PI_2));
+    graph.add_node(rotator);
+    graph.add_node(node("widen", "vec2_to_vec4"));
+    connect(&mut graph, "uv", "rotator", "uv");
+    connect(&mut graph, "rotator", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let pixels = gpu.render(&graph, 0, false);
+    for x in 0..4 {
+        let (u, v) = ((x as f32 + 0.5) / 4.0, 3.5 / 4.0);
+        close(pixels[12 + x], [-v, u, 0.0, 1.0]);
+    }
 }

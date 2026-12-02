@@ -18,8 +18,9 @@ use engine_state::settings::{
     Validator, NS_PROJECT,
 };
 
-/// The project settings owner of the material sampler.
-pub const OWNER: &str = "texture_sampling";
+/// The project settings owner of the material sampler (the key names are the materials api's:
+/// the shared read follows the same settings, `helio_mats::sampling`).
+pub const OWNER: &str = helio_mats::sampling::OWNER;
 
 /// Register the `project.texture_sampling` settings (the plugin root submits
 /// this through `ProjectSettingsRegistration`).
@@ -56,6 +57,22 @@ pub fn register(cfg: &'static ConfigManager) {
             .validator(Validator::int_range(1, 16)),
         )
         .setting(
+            helio_mats::sampling::keys::ANISOTROPY_METHOD,
+            SchemaEntry::new(
+                "How a texture group's own anisotropy (Texture Quality, <group>_anisotropy) is applied: `global` ignores it (every texture reads with the Anisotropy above, no cost); `gradient` reads all textures with one 16x sampler and limits the footprint of each in the shader (a few arithmetic operations a sample). Applies when the renderer is rebuilt, as the other keys of this page",
+                "global",
+            )
+            .label("Anisotropy Method")
+            .page("Sampling")
+            .field_type(FieldType::Dropdown {
+                options: vec![
+                    DropdownOption::new("Global (one value, no cost)", "global"),
+                    DropdownOption::new("Per group by gradient (one sampler)", "gradient"),
+                ],
+            })
+            .validator(Validator::string_one_of(["global", "gradient"])),
+        )
+        .setting(
             "wrap",
             SchemaEntry::new("What happens to texture coordinates outside 0 to 1", "repeat")
                 .label("Texture Wrap")
@@ -78,13 +95,7 @@ pub enum Wrap {
     Clamp,
 }
 
-/// How texels, and the mip levels between them, are filtered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filter {
-    Trilinear,
-    Bilinear,
-    Nearest,
-}
+pub use helio_mats::sampling::{AnisotropyMethod, Filter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplerSettings {
@@ -92,6 +103,9 @@ pub struct SamplerSettings {
     /// Requested anisotropy, 1 to 16. Honoured only for trilinear filtering.
     pub anisotropy: u16,
     pub wrap: Wrap,
+    /// How a texture group's anisotropy reaches the read (`anisotropy_method`): with
+    /// `gradient` the one sampler is 16x and the read limits each texture.
+    pub method: AnisotropyMethod,
 }
 
 impl Default for SamplerSettings {
@@ -100,6 +114,7 @@ impl Default for SamplerSettings {
             filter: Filter::Trilinear,
             anisotropy: 8,
             wrap: Wrap::Repeat,
+            method: AnisotropyMethod::Global,
         }
     }
 }
@@ -117,34 +132,50 @@ impl SamplerSettings {
             Some(ConfigValue::String(value)) => Some(value),
             _ => None,
         };
-        let anisotropy = match get("anisotropy") {
+        let anisotropy = match get(helio_mats::sampling::keys::ANISOTROPY) {
             Some(ConfigValue::Int(value)) => Some(value),
             _ => None,
         };
-        Self::from_values(
-            text("filter").as_deref(),
+        let mut settings = Self::from_values(
+            text(helio_mats::sampling::keys::FILTER).as_deref(),
             anisotropy,
-            text("wrap").as_deref(),
-        )
+            text(helio_mats::sampling::keys::WRAP).as_deref(),
+        );
+        // The method is the shared read's too: one reading of it, the api's.
+        settings.method = helio_mats::sampling::SceneSampling::current().method;
+        settings
     }
 
     /// The settings the given raw values mean.
     pub fn from_values(filter: Option<&str>, anisotropy: Option<i64>, wrap: Option<&str>) -> Self {
         let defaults = Self::default();
         Self {
-            filter: match filter.map(str::to_ascii_lowercase).as_deref() {
-                Some("nearest") | Some("point") => Filter::Nearest,
-                Some("bilinear") | Some("linear") => Filter::Bilinear,
-                Some("trilinear") => Filter::Trilinear,
-                _ => defaults.filter,
-            },
+            filter: filter.and_then(Filter::parse).unwrap_or(defaults.filter),
             anisotropy: anisotropy.map_or(defaults.anisotropy, |n| n.clamp(1, 16) as u16),
             wrap: match wrap.map(str::to_ascii_lowercase).as_deref() {
                 Some("clamp") => Wrap::Clamp,
                 Some("repeat") => Wrap::Repeat,
                 _ => defaults.wrap,
             },
+            method: defaults.method,
         }
+    }
+
+    /// These settings with the anisotropy method the word names (case-insensitive; one the
+    /// shared read cannot follow with this filter, or an unknown word, is `global`).
+    pub fn with_method(mut self, word: &str) -> Self {
+        self.method = helio_mats::sampling::SceneSampling::from_values(
+            Some(match self.filter {
+                Filter::Trilinear => "trilinear",
+                Filter::Bilinear => "bilinear",
+                Filter::Nearest => "nearest",
+            }),
+            None,
+            Some(word),
+            None,
+        )
+        .method;
+        self
     }
 
     /// The wgpu sampler these settings describe.
@@ -157,7 +188,12 @@ impl SamplerSettings {
             Filter::Trilinear => (
                 wgpu::FilterMode::Linear,
                 wgpu::MipmapFilterMode::Linear,
-                self.anisotropy.max(1),
+                helio_mats::sampling::SceneSampling {
+                    method: self.method,
+                    project: u32::from(self.anisotropy),
+                    ..Default::default()
+                }
+                .sampler_anisotropy() as u16,
             ),
             Filter::Bilinear => (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest, 1),
             Filter::Nearest => (
@@ -226,6 +262,7 @@ mod tests {
                 filter,
                 anisotropy: 16,
                 wrap: Wrap::Repeat,
+                ..Default::default()
             }
             .descriptor();
             assert_eq!(
@@ -275,6 +312,7 @@ mod tests {
                             filter,
                             anisotropy,
                             wrap,
+                            ..Default::default()
                         }
                         .descriptor(),
                     );
@@ -312,5 +350,68 @@ mod tests {
             .map(|v| SamplerSettings::from_values(None, None, Some(v)).wrap)
             .collect();
         assert_eq!(wraps, [Wrap::Repeat, Wrap::Clamp]);
+    }
+}
+
+#[cfg(test)]
+mod anisotropy_method_tests {
+    use super::*;
+
+    /// A project with none of the new keys: the default is the global method, the sampler is the
+    /// project's and the schema says the same.
+    #[test]
+    fn the_schema_default_is_the_typed_default_and_global() {
+        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
+        register(cfg);
+        let settings = cfg.list_settings(NS_PROJECT, OWNER).expect("registered");
+        let method = settings
+            .iter()
+            .find(|info| info.key == helio_mats::sampling::keys::ANISOTROPY_METHOD)
+            .expect("the method key is registered");
+        assert_eq!(method.default_value, ConfigValue::String("global".into()));
+        assert_eq!(SamplerSettings::default().method, AnisotropyMethod::Global);
+        assert_eq!(SamplerSettings::default().descriptor().anisotropy_clamp, 8);
+    }
+
+    /// Every value the dropdown stores is a method the read follows, each a different one, and
+    /// the method changes the sampler: `gradient` is 16x whatever the project's value.
+    #[test]
+    fn every_stored_method_reaches_the_sampler() {
+        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
+        register(cfg);
+        let settings = cfg.list_settings(NS_PROJECT, OWNER).expect("registered");
+        let options = match settings
+            .iter()
+            .find(|info| info.key == helio_mats::sampling::keys::ANISOTROPY_METHOD)
+            .and_then(|info| info.field_type.clone())
+        {
+            Some(FieldType::Dropdown { options }) => options.into_iter().map(|o| o.value).collect::<Vec<_>>(),
+            other => panic!("not a dropdown: {other:?}"),
+        };
+        assert_eq!(options, ["global", "gradient"], "`classes` waits for every reader to bind its second sampler");
+        let methods: Vec<AnisotropyMethod> = options
+            .iter()
+            .map(|word| SamplerSettings::default().with_method(word).method)
+            .collect();
+        assert_eq!(methods, [AnisotropyMethod::Global, AnisotropyMethod::Gradient]);
+        let anisotropic = |word: &str, anisotropy: u16| {
+            SamplerSettings { anisotropy, ..Default::default() }.with_method(word).descriptor().anisotropy_clamp
+        };
+        assert_eq!((anisotropic("global", 4), anisotropic("gradient", 4)), (4, 16));
+        // Nothing to limit without trilinear filtering: global, and wgpu's own rule (1).
+        let nearest = SamplerSettings { filter: Filter::Nearest, ..Default::default() }.with_method("gradient");
+        assert_eq!((nearest.method, nearest.descriptor().anisotropy_clamp), (AnisotropyMethod::Global, 1));
+    }
+
+    /// The component's reading of the settings and the shared read's are one: the sampler the table
+    /// is built with is the one the shader's text assumes.
+    #[test]
+    fn the_sampler_and_the_shared_read_agree_on_the_method() {
+        for (word, filter) in [("global", "trilinear"), ("gradient", "trilinear"), ("gradient", "bilinear")] {
+            let own = SamplerSettings::from_values(Some(filter), Some(4), None).with_method(word);
+            let shared = helio_mats::sampling::SceneSampling::from_values(Some(filter), Some(4), Some(word), None);
+            assert_eq!(own.method, shared.method, "{word} {filter}");
+            assert_eq!(u32::from(own.descriptor().anisotropy_clamp), if own.filter == Filter::Trilinear { shared.sampler_anisotropy() } else { 1 });
+        }
     }
 }

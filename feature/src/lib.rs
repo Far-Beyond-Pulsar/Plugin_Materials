@@ -4,11 +4,12 @@
 //! Every frame, before any pass runs, the table is refreshed from the
 //! scene's texture store (SceneDB owns texture residency) and the materials'
 //! texture data rows (`helio_mats::MATERIAL_TEXTURE_DATA`), and published as
-//! [`helio_mats::MATERIAL_TEXTURES`]: one view per texture-store slot (a
-//! white texture where a slot is empty), the material sampler and the
+//! [`helio_mats::MATERIAL_TEXTURES`]: one view per physical slot of the texture store
+//! (a white texture where a slot is empty), the entry per virtual id, the material sampler and the
 //! per-material texture metadata (`helio_mats::MaterialTextureTable`).
 //! Every kind's drawers bind it through the materials api
-//! (`MaterialBindingConfig`), so a material's texture index means the same
+//! (`MaterialBindingConfig`), and beside it the texture-demand buffer the
+//! drawers' `sample_texture` writes (`helio_mats::TextureDemandPort`), so a material's texture index means the same
 //! texture to a mesh, the voxel terrain, a decal or a sprite.
 //!
 //! How others do it: Bevy's material plugin prepares its bindless material
@@ -25,7 +26,10 @@
 
 pub mod cost;
 mod settings;
-pub use settings::{specular_aa, SPECULAR_AA_SETTINGS};
+pub use settings::{
+    specular_aa, texture_feedback_config, texture_feedback_layout, texture_feedback_ring_depth,
+    SPECULAR_AA_SETTINGS, TEXTURE_FEEDBACK_SETTINGS,
+};
 
 use std::sync::{Arc, RwLock};
 
@@ -33,7 +37,7 @@ use helio_core::{FrameInputContext, FrameInputPublisher, ResourceRegistry};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeDescriptor};
 use helio_frame_api::diagnostics::PerfOverlayMode;
 use helio_frame_api::{host_kind, FrameNode, Slot, HOST_INPUTS};
-use helio_mats::{MaterialSampler, MaterialTextureTable, MATERIAL_TEXTURES};
+use helio_mats::{MaterialSampler, MaterialTextureTable, TextureDemandPort, MATERIAL_TEXTURES};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, TextureStore};
 
 /// The materials' feature: the texture table ([`SceneMaterialTextures`]).
@@ -97,6 +101,8 @@ impl Feature for MaterialsFeature {
                         build.env.queue,
                         build.env.setting::<GpuMirrorHandle>(),
                         build.env.setting::<MaterialSampler>(),
+                        build.env.setting::<TextureDemandPort>(),
+                        build.env.setting::<helio_mats::FeedbackLayout>().copied().unwrap_or_default(),
                     );
                     build.graph.add_frame_input_publisher(Box::new(table));
                     Ok(())
@@ -110,15 +116,15 @@ impl Feature for MaterialsFeature {
     }
 }
 
-/// The material texture table kept in step with the scene: each texture
-/// store slot's texture in the table's slot of the same index (views cached
-/// by GPU texture identity, so a frame without changes binds nothing new),
+/// The material texture table kept in step with the scene from its texture store's
+/// change journal: the entry of each virtual id (what turns a row's handle into a
+/// physical slot) and the view of each physical slot that changed, so a frame
+/// without changes does nothing and one with changes costs what changed,
 /// and the materials' texture data rows (`helio_mats::MATERIAL_TEXTURE_DATA`,
 /// a SceneDB column: rebound only when SceneDB reallocates it).
 pub struct SceneMaterialTextures {
     scene: Option<GpuMirrorHandle>,
     store: Option<Arc<RwLock<TextureStore>>>,
-    features: wgpu::Features,
     table: MaterialTextureTable,
 }
 
@@ -128,12 +134,13 @@ impl SceneMaterialTextures {
         queue: &wgpu::Queue,
         scene: Option<&GpuMirrorHandle>,
         sampler: Option<&MaterialSampler>,
+        demand: Option<&TextureDemandPort>,
+        layout: helio_mats::FeedbackLayout,
     ) -> Self {
         Self {
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
-            features: device.features(),
-            table: MaterialTextureTable::new(device, queue, sampler),
+            table: MaterialTextureTable::new(device, queue, sampler, demand).with_feedback_layout(layout),
         }
     }
 }
@@ -143,7 +150,10 @@ impl FrameInputPublisher for SceneMaterialTextures {
         "Materials: texture table"
     }
 
-    fn update(&mut self, _ctx: &FrameInputContext<'_>) -> helio_core::Result<()> {
+    fn update(&mut self, ctx: &FrameInputContext<'_>) -> helio_core::Result<()> {
+        // Which texel of each block the kinds' feedback passes sample in this
+        // render (the table counts its own renders, not the host's frames).
+        self.table.begin_feedback(ctx.queue);
         if let Some(scene) = &self.scene {
             let rows = scene
                 .store()
@@ -163,19 +173,12 @@ impl FrameInputPublisher for SceneMaterialTextures {
                 helio_core::Error::InvalidPassConfig("SceneDB texture store lock poisoned".into())
             })?
         };
-        if guard.slot_count() as usize > self.table.capacity() {
-            return Err(helio_core::Error::InvalidPassConfig(
-                "SceneDB texture slots exceed the device material binding capacity".into(),
-            ));
-        }
-        self.table.set_live_slots(guard.slot_count() as usize);
-        for slot in 0..self.table.capacity() {
-            self.table
-                .set(self.features, slot, guard.texture(slot as u32))
-                .map_err(|message| {
-                    helio_core::Error::InvalidPassConfig(format!("SceneDB {message}"))
-                })?;
-        }
+        // What changed since the last frame, from the store's journal: the entries
+        // of the ids that changed and the views of the physical slots that did.
+        // A frame in which the store did not change costs one comparison.
+        self.table
+            .sync(ctx.device, ctx.queue, &guard)
+            .map_err(|message| helio_core::Error::InvalidPassConfig(format!("SceneDB {message}")))?;
         Ok(())
     }
 
@@ -183,6 +186,11 @@ impl FrameInputPublisher for SceneMaterialTextures {
         frame.write(
             helio_mats::material_textures(),
             self.table.bindings(),
+            "Materials",
+        );
+        frame.write(
+            helio_mats::feedback::frame_key(),
+            self.table.feedback_frame(),
             "Materials",
         );
     }

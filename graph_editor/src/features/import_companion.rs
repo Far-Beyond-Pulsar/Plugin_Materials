@@ -723,7 +723,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            compiled.contains("vec4<f32>((node_sample_0_result).rgb, (8))"),
+            compiled.contains("vec4<f32>((node_sample_0_result).rgb, (f32(8)))"),
             "{compiled}"
         );
         assert!(materials_component::graph::emits(&graph));
@@ -854,9 +854,18 @@ mod tests {
         let preview =
             materials_component::graph_preview::compile_graph(&loaded.main_graph, root).unwrap();
         assert!(preview.snippet.contains("material_uv_transform("));
+        // A graph's texture reads go through the materials' helpers (which note
+        // the texture's demand): the three tiled samples read at explicit
+        // gradients, and no read is left on the raw call.
+        assert_eq!(
+            preview.snippet.matches("material_graph_sample_grad(").count(),
+            3,
+            "{}",
+            preview.snippet
+        );
         assert_eq!(
             preview.snippet.matches("textureSampleGrad(").count(),
-            3,
+            0,
             "{}",
             preview.snippet
         );

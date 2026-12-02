@@ -10,12 +10,221 @@
 //! feature (`helio-pass-materials`) keeps one in step with the scene's
 //! texture store and publishes it as [`crate::MATERIAL_TEXTURES`].
 
-use crate::{MaterialBindingConfig, MaterialRow, MaterialSampler, MaterialTextureBindings};
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    MaterialBindingConfig, MaterialRow, MaterialSampler, MaterialTextureBindings,
+    TEXTURE_DEMAND_UNSEEN,
+};
+
+/// How the host reaches a table's texture-demand buffer
+/// ([`MaterialTextureBindings::demand`]) without naming the table: the host
+/// part of the plugin makes a port and puts it in the renderer's config, the
+/// table (made when the graph is built) publishes its buffer into it, and the
+/// host's per-frame derivation reads the buffer from it (to copy it back and
+/// reset it). A renderer without a port has a table that keeps its buffer to
+/// itself: the kinds' feedback passes write to it and nobody reads.
+///
+/// The feedback passes run on some frames only (`FeedbackConfig::period`);
+/// the port says which frames wrote the buffer, so the host copies and resets
+/// it once per measurement and never reads a frame's emptiness as demand.
+///
+/// It also carries the live feedback settings
+/// ([`Self::set_config`], [`crate::feedback::FeedbackConfig`]): the host
+/// writes them when the project's settings change, the table reads them once a
+/// render.
+#[derive(Clone, Default)]
+pub struct TextureDemandPort {
+    buffer: Arc<Mutex<Option<wgpu::Buffer>>>,
+    tile_words: Arc<std::sync::atomic::AtomicU32>,
+    measurements: Arc<std::sync::atomic::AtomicU64>,
+    config: Arc<std::sync::RwLock<crate::feedback::FeedbackConfig>>,
+}
+
+impl TextureDemandPort {
+    /// The feedback settings the table runs with from its next render.
+    pub fn set_config(&self, config: crate::feedback::FeedbackConfig) {
+        if let Ok(mut held) = self.config.write() {
+            *held = config.clamped();
+        }
+    }
+
+    /// The feedback settings in force.
+    pub fn config(&self) -> crate::feedback::FeedbackConfig {
+        self.config.read().map(|held| *held).unwrap_or_default()
+    }
+
+    /// The current table's demand buffer, once a table has been built.
+    pub fn buffer(&self) -> Option<wgpu::Buffer> {
+        self.buffer.lock().ok()?.clone()
+    }
+
+    /// Words of tile request bitmap at the end of [`Self::buffer`] (0: it has none, the tiled read is not
+    /// compiled in): the host reads the bitmap's prefix a texture pool uses and resets it.
+    pub fn tile_words(&self) -> u32 {
+        self.tile_words.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many feedback passes have drawn so far (`feedback::FeedbackFrame::note_drawn`,
+    /// called by a pass that encoded draws). The host copies and resets the buffer
+    /// when this moved since the copy it made last: a frame in which no pass drew
+    /// (not a frame the passes run in, no feedback pass in the preset, every one
+    /// returning early or still compiling its pipeline) wrote nothing, and an empty
+    /// copy would read as "nothing is needed".
+    pub fn measurements(&self) -> u64 {
+        self.measurements.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn publish(&self, buffer: &wgpu::Buffer, tile_words: u32) {
+        self.tile_words.store(tile_words, std::sync::atomic::Ordering::Release);
+        if let Ok(mut slot) = self.buffer.lock() {
+            *slot = Some(buffer.clone());
+        }
+    }
+
+    /// The counter a table's passes count their draws in.
+    pub(crate) fn counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.measurements.clone()
+    }
+}
 
 /// Words of one `MaterialTextureData` row (seven 48-byte slots and a 16-byte
 /// parameter vector, `material_surface.wgsl`).
 pub const MATERIAL_TEXTURE_DATA_WORDS: usize =
     std::mem::size_of::<crate::MaterialTextureData>() / 4;
+
+/// Words of tile request bitmap at the end of `device`'s demand buffers: [`TILE_REQUEST_WORDS`] where the programs
+/// of this device have the tiled read compiled in (`MaterialBindingConfig::tiled_read_needed`, the one
+/// predicate the lowering uses), none otherwise, so a project that tiles nothing pays nothing.
+pub fn demand_tile_words(device: &wgpu::Device) -> u32 {
+    if crate::MaterialBindingConfig::for_device(device).tiled_read_needed() {
+        pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS
+    } else {
+        0
+    }
+}
+
+/// A texture-demand buffer for `ids` virtual ids, every word
+/// [`TEXTURE_DEMAND_UNSEEN`], and the device's tile request bitmap after them ([`demand_tile_words`]; its bits
+/// are cleared by what a pass wants, so the reset value is all ones, the id words' too).
+pub fn create_demand_buffer(device: &wgpu::Device, ids: usize) -> wgpu::Buffer {
+    create_demand_buffer_with_tiles(device, ids, demand_tile_words(device))
+}
+
+/// [`create_demand_buffer`] with `tile_words` words of tile request bitmap after the id words: for a host or
+/// test that compiles the tiled read in by its own say (`lower_scene_texture_table_with`) instead of by the
+/// project's settings.
+pub fn create_demand_buffer_with_tiles(device: &wgpu::Device, ids: usize, tile_words: u32) -> wgpu::Buffer {
+    let tile_words = tile_words as usize;
+    let demand = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material texture demand"),
+        size: crate::texture_demand_bytes(ids + tile_words),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    {
+        let words: Vec<u8> = (0..ids + tile_words).flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes()).collect();
+        demand
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("a buffer mapped at creation")
+            .copy_from_slice(&words);
+    }
+    demand.unmap();
+    demand
+}
+
+/// Ids a table's entry and demand buffers hold when it is made: they double from here
+/// as the scene's store allocates ids (8 KB of entries).
+pub const MIN_ENTRY_IDS: usize = 1024;
+
+/// An entry buffer for `ids` virtual ids, every entry empty (physical slot 0, the
+/// fallback; generation 0): what a table starts with and a store's journal fills.
+pub fn create_entry_buffer(device: &wgpu::Device, ids: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material texture entries"),
+        size: ids as u64 * 8,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// An entry buffer in which id `i` is physical slot `i` at generation 0, for `ids`
+/// ids: what a host that binds the materials' shaders with views it chose itself,
+/// without a scene texture store (a test, a preview), binds. A handle `h` of
+/// generation 0 then reads `texture_views[h]`.
+pub fn create_identity_entries(device: &wgpu::Device, ids: usize) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material texture entries (identity)"),
+        size: ids as u64 * 8,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    {
+        let words: Vec<u8> = (0..ids as u32)
+            .flat_map(|id| [id.to_le_bytes(), 0u32.to_le_bytes()].concat())
+            .collect();
+        buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("a buffer mapped at creation")
+            .copy_from_slice(&words);
+    }
+    buffer.unmap();
+    buffer
+}
+
+/// What one [`MaterialTextureTable::sync`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableSyncReport {
+    /// Writes to the entry buffer (one per run of consecutive changed ids, or one for
+    /// all of them after a resync or a growth).
+    pub writes: usize,
+    /// Entries those writes carried.
+    pub entries: usize,
+    /// Physical slots whose view was looked at (a resync looks at all of them).
+    pub physical: usize,
+    /// The table was new, or fell behind the journal, and read everything.
+    pub resynced: bool,
+    /// The entry and demand buffers were made larger.
+    pub grew: bool,
+}
+
+/// What a table's syncs did in total ([`MaterialTextureTable::sync_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableSyncStats {
+    /// Syncs that found the store changed (the others are one comparison).
+    pub syncs: u64,
+    /// Syncs that read everything.
+    pub resyncs: u64,
+    /// Writes to the entry buffer.
+    pub writes: u64,
+    /// Entries those writes carried.
+    pub entries: u64,
+    /// Physical slots looked at.
+    pub physical: u64,
+}
+
+/// A feedback-parameters buffer holding the first run's
+/// ([`crate::feedback::TextureFeedbackParams`]) at the default layout and
+/// settings: what a table owns, and what a host that binds the materials'
+/// shaders without a table (a test) binds.
+pub fn create_feedback_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    let layout = crate::feedback::FeedbackLayout::default();
+    let config = crate::feedback::FeedbackConfig::default();
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Material texture feedback parameters"),
+        contents: bytemuck::bytes_of(&crate::feedback::TextureFeedbackParams::new(
+            crate::feedback::origin(config.pattern, layout.divisor, 0),
+            layout,
+            config,
+        )),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}
 
 /// A material texture table: one view per slot, its sampler and metadata.
 pub struct MaterialTextureTable {
@@ -32,6 +241,47 @@ pub struct MaterialTextureTable {
     /// The scene's texture data rows and their buffer's epoch
     /// ([`Self::set_texture_data`]).
     texture_data: Option<(wgpu::Buffer, u64)>,
+    /// One `atomic<u32>` per virtual id: the mip each texture was read at this frame
+    /// (`texture_demand`, [`MaterialTextureBindings::demand`]); as many ids as
+    /// `entries` holds.
+    demand: wgpu::Buffer,
+    /// Two words per virtual id: the entry each handle is read through
+    /// (`scene_texture_entries`), a copy of the scene store's own made from its
+    /// change journal ([`Self::sync`]).
+    entries: wgpu::Buffer,
+    /// Ids `entries` and `demand` hold: a power of two, never shrinking.
+    entry_ids: usize,
+    /// The most ids the device's storage binding can hold (past them a handle reads
+    /// the fallback).
+    max_entry_ids: usize,
+    /// Where the table is in the store's change journal, and the store version it
+    /// last found nothing new at.
+    cursor: pulsar_scenedb::gpu::TextureCursor,
+    synced_version: Option<u64>,
+    /// The journal's changes and the entry runs they become, reused.
+    changes: Vec<pulsar_scenedb::gpu::TextureChange>,
+    run: Vec<[u32; 2]>,
+    pending: Vec<(u32, [u32; 2])>,
+    /// What every sync did, in total ([`Self::sync_stats`]).
+    stats: TableSyncStats,
+    /// The log line for ids past the device's binding has been said.
+    warned_ids: bool,
+    /// The feedback pass's parameters for this frame (a read-only storage buffer,
+    /// [`crate::feedback::TextureFeedbackParams`]) and the origin they hold.
+    feedback: wgpu::Buffer,
+    feedback_origin: [u32; 2],
+    /// Which renders run the feedback passes, and the texel they sample
+    /// ([`Self::begin_feedback`]).
+    clock: crate::feedback::FeedbackClock,
+    /// What the graph was built with ([`Self::with_feedback_layout`]).
+    layout: crate::feedback::FeedbackLayout,
+    /// The settings the host last handed over ([`TextureDemandPort::config`]);
+    /// the default without a port.
+    port: Option<TextureDemandPort>,
+    /// The parameters the buffer holds (written again only when they change).
+    written: crate::feedback::TextureFeedbackParams,
+    /// Feedback passes that drew, counted for the host (see [`TextureDemandPort`]).
+    drawn: Arc<std::sync::atomic::AtomicU64>,
     /// One entry per slot; never resized, so the views' addresses are
     /// stable until an entry is replaced (then `view_refs` is rebuilt).
     slots: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
@@ -50,11 +300,13 @@ pub struct MaterialTextureTable {
 
 impl MaterialTextureTable {
     /// An empty table as large as `device` binds ([`MaterialBindingConfig`]),
-    /// read with `sampler` (the default sampler without).
+    /// read with `sampler` (the default sampler without). Its demand buffer
+    /// is published to `port`.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sampler: Option<&MaterialSampler>,
+        port: Option<&TextureDemandPort>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let binding = MaterialBindingConfig::for_device(device);
@@ -92,12 +344,52 @@ impl MaterialTextureTable {
             ),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let entry_ids = MIN_ENTRY_IDS;
+        let max_entry_ids = (device.limits().max_storage_buffer_binding_size as usize / 8)
+            .min(pulsar_scenedb::gpu::MAX_TEXTURE_IDS as usize + 1)
+            .max(entry_ids);
+        let demand = create_demand_buffer(device, entry_ids);
+        let entries = create_entry_buffer(device, entry_ids);
+        let feedback = create_feedback_buffer(device);
+        if let Some(port) = port {
+            port.publish(&demand, demand_tile_words(device));
+        }
         let mut table = Self {
             _fallback_texture: fallback_texture,
             fallback_view,
             sampler,
             empty_texture_data,
             texture_data: None,
+            demand,
+            entries,
+            entry_ids,
+            max_entry_ids,
+            cursor: pulsar_scenedb::gpu::TextureCursor::NEW,
+            synced_version: None,
+            changes: Vec::new(),
+            run: Vec::new(),
+            pending: Vec::new(),
+            stats: TableSyncStats::default(),
+            warned_ids: false,
+            feedback,
+            feedback_origin: crate::feedback::origin(
+                crate::feedback::SamplePattern::default(),
+                crate::feedback::DECIMATE,
+                0,
+            ),
+            clock: Default::default(),
+            layout: Default::default(),
+            port: port.cloned(),
+            written: crate::feedback::TextureFeedbackParams::new(
+                crate::feedback::origin(
+                    crate::feedback::SamplePattern::default(),
+                    crate::feedback::DECIMATE,
+                    0,
+                ),
+                Default::default(),
+                Default::default(),
+            ),
+            drawn: port.map(TextureDemandPort::counter).unwrap_or_default(),
             slots: vec![None; binding.max_textures],
             view_refs: Vec::with_capacity(binding.max_textures),
             partial: helio_core::texture_table_binds_partially(device.features()),
@@ -118,6 +410,21 @@ impl MaterialTextureTable {
     /// texture the table cannot bind (not a filterable, single-layer,
     /// single-sample 2D texture) or a slot past the table.
     pub fn set(
+        &mut self,
+        device_features: wgpu::Features,
+        slot: usize,
+        texture: Option<&wgpu::Texture>,
+    ) -> Result<bool, String> {
+        let changed = self.set_view(device_features, slot, texture)?;
+        if changed {
+            self.refresh_refs();
+        }
+        Ok(changed)
+    }
+
+    /// [`Self::set`] without pointing the bindings at the new view yet: a sync that
+    /// changes many slots refreshes once ([`Self::refresh_refs`]), not once each.
+    fn set_view(
         &mut self,
         device_features: wgpu::Features,
         slot: usize,
@@ -157,7 +464,6 @@ impl MaterialTextureTable {
             *cached = None;
         }
         self.version = self.version.wrapping_add(1);
-        self.refresh_refs();
         Ok(true)
     }
 
@@ -194,6 +500,178 @@ impl MaterialTextureTable {
         true
     }
 
+    /// Brings the table in step with `store`, the scene's texture store, from the
+    /// store's change journal: the entry of every id that changed is copied to the
+    /// entry buffer (one write per run of consecutive ids), and the views of the
+    /// physical slots that changed are replaced. A frame in which the store did not
+    /// change does nothing at all (one comparison of its version), and one in which
+    /// it did costs what changed, never the number of ids or slots.
+    ///
+    /// The entry buffer and the demand buffer grow (doubling) with the store's ids; a
+    /// store with more ids than the device's storage binding holds is served up to
+    /// that many, and a handle past them reads the fallback. A reader that is new, or
+    /// fell further behind the journal than it keeps, is told to resync: every entry
+    /// and every physical slot is read once.
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        store: &pulsar_scenedb::gpu::TextureStore,
+    ) -> Result<TableSyncReport, String> {
+        use pulsar_scenedb::gpu::TextureChange;
+        let mut report = TableSyncReport::default();
+        if self.synced_version == Some(store.version()) {
+            return Ok(report);
+        }
+        if store.physical_extent() as usize > self.slots.len() {
+            return Err(format!(
+                "the texture store's {} physical slots exceed the device material binding capacity of {}",
+                store.physical_extent(),
+                self.slots.len()
+            ));
+        }
+        let features = device.features();
+        let wanted = (store.id_count() as usize).min(self.max_entry_ids);
+        let mut rewrite_entries = false;
+        if wanted > self.entry_ids {
+            self.grow_entries(device, wanted);
+            report.grew = true;
+            rewrite_entries = true;
+        }
+        if (store.id_count() as usize) > self.max_entry_ids && !self.warned_ids {
+            self.warned_ids = true;
+            log::error!(
+                "the texture store has {} ids and this device's storage binding holds {}: handles past them read the fallback texture",
+                store.id_count(),
+                self.max_entry_ids
+            );
+        }
+        let mut views_changed = false;
+        let mut changes = std::mem::take(&mut self.changes);
+        changes.clear();
+        self.cursor = store.changes_since(self.cursor, &mut changes);
+        let resync = changes.iter().any(|change| matches!(change, TextureChange::Resync));
+        if resync {
+            report.resynced = true;
+            rewrite_entries = true;
+            self.stats.resyncs += 1;
+            for slot in 0..store.physical_extent() as usize {
+                views_changed |= self.set_view(features, slot, store.texture_at(slot as u32))?;
+                report.physical += 1;
+            }
+        } else {
+            // The entries of the ids that changed, in id order, as runs of consecutive ids.
+            let mut ids = std::mem::take(&mut self.pending);
+            ids.clear();
+            for change in &changes {
+                match change {
+                    TextureChange::Entry { id, words } if (*id as usize) < self.entry_ids => {
+                        ids.push((*id, *words));
+                    }
+                    TextureChange::Physical { slot, texture } => {
+                        views_changed |= self.set_view(features, *slot as usize, texture.as_ref())?;
+                        report.physical += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if !rewrite_entries && !ids.is_empty() {
+                ids.sort_unstable_by_key(|(id, _)| *id);
+                let mut start = 0;
+                while start < ids.len() {
+                    let first = ids[start].0;
+                    let mut end = start + 1;
+                    while end < ids.len() && ids[end].0 == ids[end - 1].0 + 1 {
+                        end += 1;
+                    }
+                    self.run.clear();
+                    self.run.extend(ids[start..end].iter().map(|(_, words)| *words));
+                    queue.write_buffer(&self.entries, u64::from(first) * 8, bytemuck::cast_slice(&self.run));
+                    report.writes += 1;
+                    report.entries += end - start;
+                    start = end;
+                }
+            }
+            self.pending = ids;
+        }
+        self.changes = changes;
+        if rewrite_entries {
+            let count = (store.id_count() as usize).min(self.entry_ids);
+            queue.write_buffer(&self.entries, 0, bytemuck::cast_slice(&store.entries()[..count]));
+            report.writes += 1;
+            report.entries += count;
+        }
+        if views_changed {
+            self.refresh_refs();
+        }
+        self.set_live_slots(store.physical_extent() as usize);
+        self.synced_version = Some(store.version());
+        self.stats.writes += report.writes as u64;
+        self.stats.entries += report.entries as u64;
+        self.stats.physical += report.physical as u64;
+        self.stats.syncs += 1;
+        Ok(report)
+    }
+
+    /// New entry and demand buffers for `ids` ids (rounded up to a power of two, at
+    /// most what the device binds). The entries are written again by the caller; the
+    /// demand buffer starts unseen and is published to the host's port (a
+    /// measurement in flight in the old one is lost, as a growth is rare).
+    fn grow_entries(&mut self, device: &wgpu::Device, ids: usize) {
+        let ids = ids.next_power_of_two().min(self.max_entry_ids).max(self.entry_ids);
+        self.entries = create_entry_buffer(device, ids);
+        self.demand = create_demand_buffer(device, ids);
+        if let Some(port) = &self.port {
+            port.publish(&self.demand, demand_tile_words(device));
+        }
+        self.entry_ids = ids;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Ids the entry and demand buffers hold now.
+    pub fn entry_ids(&self) -> usize {
+        self.entry_ids
+    }
+
+    /// What every [`Self::sync`] did so far, in total: how many times the table
+    /// wrote to the GPU, and how many entries and physical slots it changed.
+    pub fn sync_stats(&self) -> TableSyncStats {
+        self.stats
+    }
+
+    /// The table of a graph built with `layout` (the feedback passes' resolution,
+    /// and whether they run at all: [`crate::feedback::FeedbackLayout`]).
+    pub fn with_feedback_layout(mut self, layout: crate::feedback::FeedbackLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// Counts one render and points the feedback pass at the texel of each block
+    /// it samples in it ([`crate::feedback::FeedbackClock`]): writes the
+    /// parameters its guard reads (32 bytes, in the renders it runs in, when
+    /// they changed) and moves the origin the pass's viewport follows
+    /// ([`MaterialTextureBindings::feedback_origin`]), which is
+    /// [`crate::feedback::INACTIVE`] in the renders it does not run in. The
+    /// counter is the table's own: a host's frame number is not read.
+    pub fn begin_feedback(&mut self, queue: &wgpu::Queue) {
+        let config = self.port.as_ref().map(TextureDemandPort::config).unwrap_or_default();
+        let origin = self.clock.advance(self.layout, config);
+        if crate::feedback::is_active(origin) {
+            let params = crate::feedback::TextureFeedbackParams::new(origin, self.layout, config);
+            if params != self.written {
+                queue.write_buffer(&self.feedback, 0, bytemuck::bytes_of(&params));
+                self.written = params;
+            }
+        }
+        self.feedback_origin = origin;
+    }
+
+    /// What the feedback passes of this frame count their draws in
+    /// ([`crate::feedback::FeedbackFrame`]), published beside the table.
+    pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame<'_> {
+        crate::feedback::FeedbackFrame::new(&self.drawn, self.layout)
+    }
+
     /// The table as drawers bind it: every slot, or where the device binds
     /// arrays partially the first [`Self::set_live_slots`] ones (a drawer's
     /// layout and shader keep the full capacity).
@@ -210,6 +688,10 @@ impl MaterialTextureTable {
                 .map_or(&self.empty_texture_data, |(buffer, _)| buffer),
             texture_views: &self.view_refs[..bound],
             sampler: &self.sampler,
+            entries: &self.entries,
+            demand: &self.demand,
+            feedback: &self.feedback,
+            feedback_origin: self.feedback_origin,
             version: self.version,
         }
     }
@@ -253,7 +735,7 @@ impl MaterialStandIn {
             usage: wgpu::BufferUsages::STORAGE,
         });
         Self {
-            table: MaterialTextureTable::new(device, queue, None),
+            table: MaterialTextureTable::new(device, queue, None, None),
             rows,
         }
     }

@@ -376,12 +376,47 @@ fn number_array(value: &str) -> Option<serde_json::Value> {
         .then_some(parsed)
 }
 
+/// Where a compiled graph takes the texture-table index of each texture it
+/// samples from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureSource {
+    /// A scene: the material row's texture fields (`tex_base_color`, ...), so
+    /// the source holds graph-local ordinals only and stays independent of
+    /// which scene slots the textures sit in.
+    MaterialRow,
+    /// A standalone viewer with no material row: its own densely bound table,
+    /// each texture at its ordinal.
+    Dense,
+}
+
+impl TextureSource {
+    /// The expression naming the table index of the texture at `ordinal`
+    /// (the row's `field`, or the ordinal itself).
+    fn index(self, ordinal: usize, field: &str) -> String {
+        match self {
+            Self::MaterialRow => format!("material.{field}"),
+            Self::Dense => format!("{ordinal}u"),
+        }
+    }
+}
+
 /// Bind graph textures through `GpuMaterial` fields before code generation.
 /// The map values are graph-local texture ordinals, not scene texture slots,
 /// so the compiled source and its pipeline key stay independent of residency.
 pub fn compile_material_graph(
     graph: &psgc::GraphDescription,
     texture_bindings: &std::collections::HashMap<String, u32>,
+) -> Result<String, String> {
+    compile_material_graph_for(graph, texture_bindings, TextureSource::MaterialRow)
+}
+
+/// [`compile_material_graph`] for the texture indices `source` names: the
+/// compiler writes each index expression itself, so nothing patches the
+/// generated WGSL afterwards.
+pub fn compile_material_graph_for(
+    graph: &psgc::GraphDescription,
+    texture_bindings: &std::collections::HashMap<String, u32>,
+    source: TextureSource,
 ) -> Result<String, String> {
     let assets = texture_assets(graph)?;
     if assets.len() > GRAPH_TEXTURE_FIELDS.len() {
@@ -415,14 +450,17 @@ pub fn compile_material_graph(
                 };
                 node.properties.insert(
                     "texture".into(),
-                    serde_json::Value::String(format!("scene_textures[material.{field}]")),
+                    serde_json::Value::String(format!(
+                        "scene_textures[{}]",
+                        source.index(*ordinal as usize, field)
+                    )),
                 );
             }
         }
     }
     let generated = psgc::compile_shader(&graph)
         .map_err(|error| format!("shader graph compile failed: {error}"))?;
-    adapt_graph_wgsl(&generated)
+    adapt_graph_wgsl(&generated, source)
 }
 
 /// The material row's existing texture fields provide scene-local indirection
@@ -439,12 +477,15 @@ pub const GRAPH_TEXTURE_FIELDS: [&str; 5] = [
 /// gradients start from ([`helio_mats::shader::uv_transform_gradients`]).
 const GRAPH_DUV: [&str; 2] = ["material_graph_duv_dx", "material_graph_duv_dy"];
 
-fn adapt_graph_wgsl(generated: &str) -> Result<String, String> {
+fn adapt_graph_wgsl(generated: &str, textures: TextureSource) -> Result<String, String> {
     // A sample through texture transforms reads at the transforms' chained
     // gradients, so a stage without derivatives reads it at its own mip.
     let mut source = helio_mats::shader::uv_transform_gradients(generated, "uv", GRAPH_DUV);
     let chains_gradients = source.contains(GRAPH_DUV[0]);
-    bind_graph_texture_samplers(&mut source);
+    // The graph's texture reads go through the materials' helpers (`material_graph_sample*`),
+    // which read the table through its one read API (the sampler PSGC names is not read:
+    // the table has the one) and note their demand like every material's.
+    source = helio_mats::route_graph_texture_samples(&source);
     if let Some(start) = source.find("struct Uniforms {") {
         let end = source[start..]
             .find("};")
@@ -468,8 +509,12 @@ fn adapt_graph_wgsl(generated: &str) -> Result<String, String> {
         .find('{')
         .map(|offset| entry + offset)
         .ok_or_else(|| "malformed PSGC fragment entry point".to_string())?;
+    // `camera_pos` is the drawer's view position (`MaterialInput::view_position`, as
+    // `world_pos` is its world position). `MaterialInput` carries no object transform, so
+    // `object_pos` is the world origin until a drawer provides the object's position: see
+    // the N-6 issue in `.agents/TEXTURE_STREAMING_PLAN.md`.
     let mut replacement = String::from(
-        "fn pulsar_material_graph(material: GpuMaterial, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;",
+        "fn pulsar_material_graph(material: GpuMaterial, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;\n    let camera_pos = input.view_position;\n    let object_pos = vec3<f32>(0.0);",
     );
     if chains_gradients {
         // `explicit_gradients` reads these as `material_duv_dx` / `_dy`.
@@ -488,13 +533,14 @@ fn adapt_graph_wgsl(generated: &str) -> Result<String, String> {
     // and a field the row leaves unassigned is `MATERIAL_NO_TEXTURE` (`u32::MAX`),
     // an index past any table: the graph reads the table's reserved white slot
     // for it (`material_graph_texture_slot`).
-    let body = r#"var graph_material = material;
-graph_material.tex_base_color = material_graph_texture_slot(material.tex_base_color);
-graph_material.tex_normal = material_graph_texture_slot(material.tex_normal);
-graph_material.tex_roughness = material_graph_texture_slot(material.tex_roughness);
-graph_material.tex_emissive = material_graph_texture_slot(material.tex_emissive);
-graph_material.tex_occlusion = material_graph_texture_slot(material.tex_occlusion);
-let graph_surface = pulsar_material_graph(graph_material, input);
+    let mut body = String::from("var graph_material = material;\n");
+    for (ordinal, field) in GRAPH_TEXTURE_FIELDS.iter().enumerate() {
+        body.push_str(&format!(
+            "graph_material.{field} = material_graph_texture_slot({});\n",
+            textures.index(ordinal, field)
+        ));
+    }
+    body.push_str(r#"let graph_surface = pulsar_material_graph(graph_material, input);
 albedo = graph_surface.base_color;
 // Preserve the connected RGBA color's alpha. The separate opacity input
 // modulates coverage and defaults to 1 when it is not connected.
@@ -509,44 +555,10 @@ ao = clamp(graph_surface.ambient_occlusion, 0.0, 1.0);
 emissive = graph_surface.emissive_color.rgb * graph_surface.emissive_color.a;
 let graph_normal_length = length(graph_surface.normal);
 if graph_normal_length > 0.0001 { N = graph_surface.normal / graph_normal_length; }
-specular_f0 = clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), vec3<f32>(0.999));"#;
+specular_f0 = clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), vec3<f32>(0.999));"#);
     Ok(format!(
         "/*RADIANT_GRAPH_DECLARATIONS*/\n{source}\n/*RADIANT_GRAPH_BODY*/\n{body}"
     ))
-}
-
-/// Reads every graph texture sample of the scene texture table through the
-/// table's one sampler (`scene_sampler`), in place of the sampler PSGC names.
-fn bind_graph_texture_samplers(source: &mut String) {
-    for function in [
-        "textureSample(",
-        "textureSampleLevel(",
-        "textureSampleGrad(",
-    ] {
-        let mut search_from = 0;
-        while let Some(relative) = source[search_from..].find(function) {
-            let call_start = search_from + relative;
-            let args_start = call_start + function.len();
-            let Some(first_comma_rel) = source[args_start..].find(',') else {
-                break;
-            };
-            let first_comma = args_start + first_comma_rel;
-            let first_arg = source[args_start..first_comma]
-                .trim()
-                .trim_matches(['(', ')'])
-                .trim();
-            if !first_arg.starts_with("scene_textures[") {
-                search_from = first_comma + 1;
-                continue;
-            }
-            let Some(second_comma_rel) = source[first_comma + 1..].find(',') else {
-                break;
-            };
-            let second_comma = first_comma + 1 + second_comma_rel;
-            source.replace_range(first_comma + 1..second_comma, " scene_sampler");
-            search_from = second_comma + 1;
-        }
-    }
 }
 
 #[cfg(test)]
