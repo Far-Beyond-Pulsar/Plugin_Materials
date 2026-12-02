@@ -1099,7 +1099,10 @@ mod frame_path {
     #[test]
     fn a_far_texture_is_demanded_coarser_than_a_near_one_and_trims_in_its_own_slot() {
         let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(gpu) = gpu(false) else { return };
+        // A device that binds arrays: the whole-level path this test follows. On one that cannot,
+        // every texture that can be tiled is, and a tiled texture has no slot of its own to trim
+        // (`tests/texture_tiled.rs`).
+        let Some(gpu) = gpu(true) else { return };
         let (device, queue) = (Arc::new(gpu.device.clone()), Arc::new(gpu.queue.clone()));
         let features = device.features();
 
@@ -1155,7 +1158,14 @@ mod frame_path {
             table.sync(&device, &queue, &guard).unwrap();
         };
         refresh(&mut table);
-        let demand = port.buffer().expect("the table published its demand buffer");
+        // The scene's programs are lowered for an expanded device (below), which compiles the tiled read in: their
+        // feedback buffer carries its request bitmap, which the table of this (binding array) device does not make.
+        assert!(port.buffer().is_some(), "the table published its demand buffer");
+        let demand = helio_mats::create_demand_buffer_with_tiles(
+            &device,
+            table.entry_ids(),
+            pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS,
+        );
 
         // Near: 64 texels over 64 pixels, level 0. Far: all 512 texels over 7 pixels,
         // level 6. The quads sit apart so each is visible whole.

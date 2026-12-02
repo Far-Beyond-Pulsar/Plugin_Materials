@@ -554,8 +554,11 @@ fn a_compute_stage_notes_levels_and_bounds_the_slot() {
                 past = SLOTS + 5,
             ),
         );
-        eprintln!("  bindless={bindless}: {words:?}");
-        assert_eq!(words.len(), SLOTS, "the buffer is the table, no larger");
+        eprintln!("  bindless={bindless}: {:?}", &words[..SLOTS]);
+        // The table, and where the tiled read is compiled in (an expanded device) its tile request bitmap after it.
+        let tile_words = if bindless { 0 } else { pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS as usize };
+        assert_eq!(words.len(), SLOTS + tile_words, "the buffer is the table and the bitmap, no larger");
+        assert!(words[SLOTS..].iter().all(|word| *word == UNSEEN), "whole textures ask for no tiles");
         assert_eq!(level(words[1]), 2);
         assert_eq!(level(words[2]), 2);
         assert_eq!(level(words[3]), -4);

@@ -63,6 +63,10 @@ struct SceneTextureEntry {
     // anisotropy 1, 2, 4, 8, 16 its group asks for. Read only by the `gradient` and `classes`
     // methods (`scene_texture_anisotropy_*.wgsl`); `global` reads every texture alike.
     sampler: u32,
+    // A tiled texture's word 1 (`TEXTURE_MODE_TILED`: the page-table texture's physical slot in
+    // bits 20..32, the base of its block in bits 0..20, in `TEXTURE_TILED_BASE_UNIT` words); 0 for
+    // every other mode. A tiled entry's `physical` is the slot of the page pool.
+    tiled_word: u32,
 }
 
 // The entry of `handle`.
@@ -73,13 +77,17 @@ fn scene_texture_entry(handle: u32) -> SceneTextureEntry {
     let physical = words.x & TEXTURE_ENTRY_PHYSICAL_MASK;
     let named = id < count
         && ((words.x >> TEXTURE_ENTRY_GENERATION_SHIFT) & 0xFFu) == (handle >> TEXTURE_HANDLE_GENERATION_SHIFT);
-    let bound = named && physical < SCENE_TEXTURE_CAPACITY;
+    let mode = (words.x >> TEXTURE_ENTRY_MODE_SHIFT) & 7u;
+    // A tiled entry is bound only to a program that has the tiled path (a constant: the test folds
+    // away where it does): one that has not reads it as no texture, white, never the page pool's texels.
+    let bound = named && physical < SCENE_TEXTURE_CAPACITY && (SCENE_TILED_COMPILED || mode != TEXTURE_MODE_TILED);
     return SceneTextureEntry(
         select(0u, physical, bound),
         select(0u, words.y & TEXTURE_ENTRY_FIRST_LEVEL_MASK, bound),
         named,
-        (words.x >> TEXTURE_ENTRY_MODE_SHIFT) & 7u,
+        mode,
         select(0u, (words.x >> TEXTURE_ENTRY_SAMPLER_SHIFT) & 7u, bound),
+        select(0u, words.y, bound && mode == TEXTURE_MODE_TILED),
     );
 }
 
@@ -131,28 +139,51 @@ fn scene_texture_slot_read_grad(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec
     return textureSampleGrad(scene_textures[slot], scene_sampler, uv, dx, dy);
 }
 
+// One texel at integer coordinates of level 0, no filtering: a tiled texture's page table.
+fn scene_texture_slot_load(slot: u32, coord: vec2<i32>) -> vec4<f32> {
+    return textureLoad(scene_textures[slot], coord, 0);
+}
+
 // ── Reads by handle that note nothing ───────────────────────────────────────
 
 // Width and height of the texture `handle` names.
 fn scene_texture_extent(handle: u32) -> vec2<u32> {
-    return scene_texture_slot_extent(scene_texture_entry(handle).physical);
+    let entry = scene_texture_entry(handle);
+    if scene_tiled_is(entry) {
+        return scene_tiled_extent(entry);
+    }
+    return scene_texture_slot_extent(entry.physical);
 }
 
 // Implicit derivatives: a fragment stage.
 fn scene_texture_read(handle: u32, uv: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
-    return scene_texture_decode(entry, scene_texture_slot_read(entry.physical, uv));
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    // The implicit read is taken in uniform control flow whatever the texture is (a derivative
+    // may not follow a branch on data); a tiled texture's own read replaces it.
+    let texel = scene_texture_slot_read(entry.physical, uv);
+    if scene_tiled_is(entry) {
+        return scene_tiled_read_grad(entry, uv, dx, dy);
+    }
+    return scene_texture_decode(entry, texel);
 }
 
 // An explicit level.
 fn scene_texture_read_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
+    if scene_tiled_is(entry) {
+        return scene_tiled_read_level(entry, uv, level);
+    }
     return scene_texture_decode(entry, scene_texture_slot_read_level(entry.physical, uv, level));
 }
 
 // Explicit gradients: any stage.
 fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
+    if scene_tiled_is(entry) {
+        return scene_tiled_read_grad(entry, uv, dx, dy);
+    }
     return scene_texture_decode(entry, scene_texture_slot_read_grad(entry.physical, uv, dx, dy));
 }
 
@@ -162,14 +193,24 @@ fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f
 // texture unit is given (`dpdx(uv)`, `dpdy(uv)`).
 fn scene_texture_sample(handle: u32, uv: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
-    texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));
-    return scene_texture_decode(entry, scene_texture_slot_read(entry.physical, uv));
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    texture_demand_note(handle, entry, uv, dx, dy);
+    let texel = scene_texture_slot_read(entry.physical, uv);
+    if scene_tiled_is(entry) {
+        return scene_tiled_read_grad(entry, uv, dx, dy);
+    }
+    return scene_texture_decode(entry, texel);
 }
 
 // An explicit level (`textureSampleLevel`).
 fn scene_texture_sample_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
     texture_demand_note_level(handle, entry, level);
+    if scene_tiled_is(entry) {
+        texture_demand_note_tiled_level(entry, uv, level);
+        return scene_tiled_read_level(entry, uv, level);
+    }
     return scene_texture_decode(entry, scene_texture_slot_read_level(entry.physical, uv, level));
 }
 
@@ -177,6 +218,9 @@ fn scene_texture_sample_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f3
 fn scene_texture_sample_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
     texture_demand_note(handle, entry, uv, dx, dy);
+    if scene_tiled_is(entry) {
+        return scene_tiled_read_grad(entry, uv, dx, dy);
+    }
     return scene_texture_decode(entry, scene_texture_slot_read_grad(entry.physical, uv, dx, dy));
 }
 
@@ -185,3 +229,39 @@ fn scene_texture_sample_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2
 fn scene_texture_note_level(handle: u32, level: f32) {
     texture_demand_note_level(handle, scene_texture_entry(handle), level);
 }
+
+// ── Tiled textures: the hooks (`scene_texture_tiled.wgsl`) ──────────────────
+//
+// A tiled texture (`TEXTURE_MODE_TILED`) is read by `scene_texture_tiled.wgsl`, which
+// `lower_scene_texture_table` puts in place of the block below only for a program that
+// needs it: on a device that cannot bind an array of textures, and in a project where a
+// texture group holds its textures tiled (`pulsar_settings::project::residency`). Everywhere
+// else this block is what the program has: no texture is tiled, the branches that ask fold away
+// at compile time and the read is the one it was before tiled textures existed, which is
+// what keeps the default cost nothing. A tiled entry read by a program built without the
+// path (a setting flipped after it was built) reads white, as a texture that is not whole yet.
+// <scene_tiled_hooks>
+const SCENE_TILED_COMPILED: bool = false;
+
+fn scene_tiled_is(entry: SceneTextureEntry) -> bool {
+    return false;
+}
+
+fn scene_tiled_read_grad(entry: SceneTextureEntry, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
+fn scene_tiled_read_level(entry: SceneTextureEntry, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
+fn scene_tiled_extent(entry: SceneTextureEntry) -> vec2<u32> {
+    return vec2<u32>(1u, 1u);
+}
+
+// Where the feedback buffer's tile request bitmap starts, counted back from its end (none: the buffer has
+// none where the path is not compiled in), and the note a recording program makes for a tiled read.
+const SCENE_TILE_REQUEST_WORDS: u32 = 0u;
+
+fn scene_tiled_note_tiles(entry: SceneTextureEntry, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, forced: f32) {}
+// </scene_tiled_hooks>

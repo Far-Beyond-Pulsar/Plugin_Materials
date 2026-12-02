@@ -42,6 +42,14 @@ pub const SCENE_TEXTURE_TABLE_SNIPPET: helio_core::shader::ShaderSnippet = helio
     "../shaders/scene_texture_table.wgsl"
 );
 
+/// The tiled textures' read (`scene_texture_tiled.wgsl`): what the table's hooks become in a program
+/// built with the tiled path ([`MaterialBindingConfig::try_lower_scene_texture_table_with`]).
+const SCENE_TEXTURE_TILED: &str = include_str!("../shaders/scene_texture_tiled.wgsl");
+
+/// The hooks the tiled path replaces in `scene_texture_table.wgsl`.
+const TILED_HOOKS_BEGIN: &str = "// <scene_tiled_hooks>";
+const TILED_HOOKS_END: &str = "// </scene_tiled_hooks>";
+
 /// `TextureFeedbackParams` in WGSL (the one copy; [`crate::feedback::TextureFeedbackParams`]
 /// is its Rust side): emitted with every declaration of the parameters.
 const TEXTURE_FEEDBACK_PARAMS: &str = include_str!("../shaders/texture_feedback_params.wgsl");
@@ -52,7 +60,7 @@ pub(crate) const DECLARE: &str = "//!declare ";
 /// The four statements of the snippet that name `scene_textures`, with what each
 /// becomes where the table is one binding per texture: the only text the
 /// lowering rewrites. `{case}` is the texture's own binding name.
-const PRIMITIVES: [Primitive; 5] = [
+const PRIMITIVES: [Primitive; 6] = [
     Primitive {
         function: "fn scene_texture_slot_extent(",
         statement: "return textureDimensions(scene_textures[slot]);",
@@ -81,6 +89,13 @@ const PRIMITIVES: [Primitive; 5] = [
         prelude: "",
         case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
         fallback: "return vec4<f32>(1.0);",
+    },
+    Primitive {
+        function: "fn scene_texture_slot_load(",
+        statement: "return textureLoad(scene_textures[slot], coord, 0);",
+        prelude: "",
+        case: "return textureLoad({texture}, coord, 0);",
+        fallback: "return vec4<f32>(0.0);",
     },
     // The `classes` method's second sampler.
     Primitive {
@@ -147,6 +162,22 @@ fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<
     text.push_str(source);
 }
 
+/// `text` with the table's tiled hooks replaced by the tiled path. A text that has none of the
+/// table's functions is left alone.
+fn tiled_reads(text: &mut String, missing: &mut Vec<String>) {
+    if !text.contains("fn scene_texture_entry(") {
+        return;
+    }
+    let (Some(begin), Some(end)) = (text.find(TILED_HOOKS_BEGIN), text.find(TILED_HOOKS_END)) else {
+        missing.push(format!("`{TILED_HOOKS_BEGIN}` and `{TILED_HOOKS_END}` (the tiled path's hooks in the table's snippet)"));
+        return;
+    };
+    // The layout's numbers are SceneDB's, generated; the read is this crate's.
+    let tiled = format!("{}
+{SCENE_TEXTURE_TILED}", pulsar_scenedb::gpu::tile_pool::wgsl_constants());
+    text.replace_range(begin..end + TILED_HOOKS_END.len(), &tiled);
+}
+
 impl MaterialBindingConfig {
     /// `src` with the table declared for this device and, where the device has no
     /// binding arrays, its reads lowered to one binding per texture and a `switch`
@@ -180,6 +211,12 @@ impl MaterialBindingConfig {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
+    /// [`Self::lower_scene_texture_table_sampled`] with the tiled path in (`tiled`) or out.
+    pub fn lower_scene_texture_table_with(self, sampling: &SceneSampling, tiled: bool, src: &str) -> String {
+        self.try_lower_scene_texture_table_with(sampling, tiled, src)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
     /// [`Self::lower_scene_texture_table`], an error where the source is not one
     /// it understands.
     pub fn try_lower_scene_texture_table(self, src: &str) -> Result<String, ShaderPatternError> {
@@ -190,13 +227,37 @@ impl MaterialBindingConfig {
         } else {
             SceneSampling::default()
         };
-        self.try_lower_scene_texture_table_sampled(&sampling, src)
+        let tiled = self.tiled_read_needed();
+        self.try_lower_scene_texture_table_with(&sampling, tiled, src)
+    }
+
+    /// Whether a program of this device that reads the table needs the tiled path: where the table is
+    /// one binding per texture (every texture that can be tiled is), or where the project holds a
+    /// texture group tiled (`pulsar_settings::project::residency`). Read from the project settings:
+    /// call it where a pipeline is built.
+    pub fn tiled_read_needed(self) -> bool {
+        pulsar_settings::project::residency::tiled_read_needed(
+            self.uses_binding_arrays(),
+            engine_state::settings::global_config(),
+        )
     }
 
     /// [`Self::try_lower_scene_texture_table`] for an explicit sampling.
     pub fn try_lower_scene_texture_table_sampled(
         self,
         sampling: &SceneSampling,
+        src: &str,
+    ) -> Result<String, ShaderPatternError> {
+        // An explicit sampling is a host or test that does not follow the project settings: the tiled
+        // path is in only where the device forces it.
+        self.try_lower_scene_texture_table_with(sampling, !self.uses_binding_arrays(), src)
+    }
+
+    /// [`Self::try_lower_scene_texture_table_sampled`] with the tiled path in (`tiled`) or out.
+    pub fn try_lower_scene_texture_table_with(
+        self,
+        sampling: &SceneSampling,
+        tiled: bool,
         src: &str,
     ) -> Result<String, ShaderPatternError> {
         let mut missing = Vec::new();
@@ -206,6 +267,9 @@ impl MaterialBindingConfig {
         let text = src.replace(marker, SCENE_TEXTURE_TABLE_SNIPPET.source);
         let mut text = text;
         sampled_reads(sampling, &mut text, &mut missing);
+        if tiled {
+            tiled_reads(&mut text, &mut missing);
+        }
         for line in text.lines() {
             let trimmed = line.trim();
             if expanded && trimmed == "enable wgpu_binding_array;" {
@@ -400,6 +464,44 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{:?}: {}", binding.mode, e.emit_to_string(&source)));
         }
+    }
+
+    /// The tiled path is in a program only where it is asked for: a default program has none of its
+    /// text (the read is what it was before tiled textures), a program with it validates in both
+    /// modes, and the device that cannot bind arrays always has it.
+    #[test]
+    fn the_tiled_path_is_compiled_in_only_where_it_is_needed() {
+        let program = format!(
+            "{}\n@fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{\n    return scene_texture_read(1u, uv) + scene_texture_read_grad(2u, uv, dpdx(uv), dpdy(uv)) + scene_texture_read_level(2u, uv, 1.0) + vec4<f32>(vec2<f32>(scene_texture_extent(3u)), 0.0, 0.0);\n}}\n",
+            "enable wgpu_binding_array;\n//!use texture_demand\n//!use scene_texture_table\n//!declare scene_texture_table(0, 0)\n"
+        );
+        let program = crate::without_texture_demand(&program);
+        let global = crate::sampling::SceneSampling::default();
+        let validate = |source: &str, what: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(source)));
+        };
+        let array = config(MaterialBindingMode::BindingArray, 4);
+        let without = array.lower_scene_texture_table_sampled(&global, &program);
+        assert!(!without.contains("fn scene_tiled_word(") && !without.contains("SCENE_TILE_PAGE"), "a default program has no tiled code");
+        assert!(without.contains("fn scene_tiled_is(entry: SceneTextureEntry) -> bool {\n    return false;"), "its hooks say nothing is tiled");
+        validate(&without, "bindless, no tiled path");
+        let with = array.lower_scene_texture_table_with(&global, true, &program);
+        assert!(with.contains("fn scene_tiled_word(") && with.contains("return entry.mode == TEXTURE_MODE_TILED;"));
+        assert!(!with.contains("// <scene_tiled_hooks>"), "the hooks are replaced, not kept beside");
+        validate(&with, "bindless, tiled path");
+        let expanded = config(MaterialBindingMode::Expanded, 4);
+        let forced = expanded.lower_scene_texture_table_sampled(&global, &program);
+        assert!(forced.contains("fn scene_tiled_word("), "a device without binding arrays always has the path");
+        assert!(forced.contains("case 3u: { return textureLoad(scene_texture_3, coord, 0); }"), "the page table read is lowered to the bindings");
+        validate(&forced, "expanded");
+        // A tiled entry read by a program without the path is white, never another texture's texels.
+        assert!(without.contains("const SCENE_TILED_COMPILED: bool = false;") && with.contains("const SCENE_TILED_COMPILED: bool = true;"));
+        // One hook block, once: a text that lost its markers is an error, not a program with no path.
+        let broken = SCENE_TEXTURE_TABLE_SNIPPET.source.replace("// </scene_tiled_hooks>", "");
+        assert!(array.try_lower_scene_texture_table_with(&global, true, &broken).is_err());
     }
 
     /// Every method's composed text validates in both modes, through the implicit and the explicit

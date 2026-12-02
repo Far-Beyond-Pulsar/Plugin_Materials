@@ -56,7 +56,13 @@ const TEXTURE_DEMAND_VACANT_NAMED: u32 = 0xFFFFFFFEu;
 // two axes).
 fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {
     let id = handle & TEXTURE_HANDLE_ID_MASK;
-    if !entry.named || id == 0u || id >= arrayLength(&texture_demand) {
+    // A tiled texture is not a whole texture the host trims or revives: it asks for the tiles its
+    // footprint reaches. The footprint is the pass's, scaled to the frame's like the whole texture's.
+    if entry.mode == TEXTURE_MODE_TILED {
+        scene_tiled_note_tiles(entry, uv, duv_dx * TEXTURE_DEMAND_FOOTPRINT, duv_dy * TEXTURE_DEMAND_FOOTPRINT, -1.0);
+        return;
+    }
+    if !entry.named || id == 0u || id >= texture_demand_ids() {
         return;
     }
     if entry.physical == 0u {
@@ -78,6 +84,36 @@ fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv
     }
     // The finest level a trilinear read touches is floor(log2(rho)).
     texture_demand_record(id, log2(rho) + f32(entry.first_level));
+}
+
+// Virtual ids the buffer has a word for: its length less the tile request bitmap at its end (a program
+// built without the tiled path has no bitmap: `SCENE_TILE_REQUEST_WORDS` is 0).
+fn texture_demand_ids() -> u32 {
+    let words = arrayLength(&texture_demand);
+    return words - min(words, SCENE_TILE_REQUEST_WORDS);
+}
+
+// Records that the tile whose page-table word is `word` is wanted: clears its bit of the request bitmap
+// (reset to ones, so no pass needs to know the bitmap's state). Load first, as the id words do: a bit that
+// is already clear is never written again.
+fn texture_demand_record_tile(word: u32) {
+    if !texture_demand_live || SCENE_TILE_REQUEST_WORDS == 0u {
+        return;
+    }
+    let index = word >> 5u;
+    if index >= SCENE_TILE_REQUEST_WORDS || arrayLength(&texture_demand) < SCENE_TILE_REQUEST_WORDS {
+        return;
+    }
+    let at = arrayLength(&texture_demand) - SCENE_TILE_REQUEST_WORDS + index;
+    let bit = 1u << (word & 31u);
+    if (atomicLoad(&texture_demand[at]) & bit) != 0u {
+        atomicAnd(&texture_demand[at], ~bit);
+    }
+}
+
+// A tiled texture read at an explicit level: the tiles of that level at `uv`.
+fn texture_demand_note_tiled_level(entry: SceneTextureEntry, uv: vec2<f32>, level: f32) {
+    scene_tiled_note_tiles(entry, uv, vec2<f32>(0.0), vec2<f32>(0.0), max(level, 0.0));
 }
 
 // Whether this invocation's reads note. A feedback pass sets it from its guard
@@ -110,7 +146,10 @@ fn texture_demand_record(id: u32, level: f32) {
 // A read at an explicit level (`textureSampleLevel`), relative to the bound view.
 fn texture_demand_note_level(handle: u32, entry: SceneTextureEntry, level: f32) {
     let id = handle & TEXTURE_HANDLE_ID_MASK;
-    if !entry.named || id == 0u || id >= arrayLength(&texture_demand) {
+    if entry.mode == TEXTURE_MODE_TILED {
+        return;
+    }
+    if !entry.named || id == 0u || id >= texture_demand_ids() {
         return;
     }
     if entry.physical == 0u {

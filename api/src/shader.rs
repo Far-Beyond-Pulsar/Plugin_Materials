@@ -76,6 +76,8 @@ pub fn without_texture_demand(src: &str) -> String {
 pub fn try_without_texture_demand(src: &str) -> Result<String, ShaderPatternError> {
     const NONE: &str = "fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {}
 fn texture_demand_note_level(handle: u32, entry: SceneTextureEntry, level: f32) {}
+fn texture_demand_note_tiled_level(entry: SceneTextureEntry, uv: vec2<f32>, level: f32) {}
+fn texture_demand_record_tile(word: u32) {}
 var<private> texture_demand_live: bool = true;";
     const NO_GUARD: &str = "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
 fn texture_feedback_begin(position: vec4<f32>) {}";
@@ -247,16 +249,13 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
         has_surface,
         &mut missing,
     );
-    // Any other implicit read of the table (a material graph's, through
-    // `material_graph_sample`) notes and reads at UV0's gradients (before the generic
-    // derivative rewrites below, which would zero them).
-    rewrite(
-        &mut out,
-        "texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));",
-        "texture_demand_note(handle, entry, uv, material_duv_dx, material_duv_dy);",
-        has_table,
-        &mut missing,
-    );
+    // Any other implicit read of the table (a material graph's, through `material_graph_sample`)
+    // notes and reads at UV0's gradients: the table's implicit functions take their derivatives
+    // first (`let dx = dpdx(uv);`: the note, the tiled read and the expanded read all use them),
+    // before the generic derivative rewrites below, which would zero them.
+    let takes_derivatives = has_table || has_read || src.contains("fn scene_texture_read(");
+    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", takes_derivatives, &mut missing);
+    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", takes_derivatives, &mut missing);
     // Specular anti-aliasing's normal derivatives.
     let has_specular = src.contains("let du = dpdx(");
     rewrite(&mut out, "dpdx(n)", "material_dn_dx", has_specular, &mut missing);
@@ -266,11 +265,9 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
     rewrite(&mut out, "dpdx(input.tex_coords)", "material_duv_dx", false, &mut missing);
     rewrite(&mut out, "dpdy(input.tex_coords)", "material_duv_dy", false, &mut missing);
     // The expanded table's implicit read takes its derivatives before its switch
-    // (`MaterialBindingConfig::lower_scene_texture_table`); a bindless one is a
-    // `textureSample`, which the generic rewrite below makes a gradient read.
-    let expanded_read = has_read && !bindless;
-    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", expanded_read, &mut missing);
-    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", expanded_read, &mut missing);
+    // (`MaterialBindingConfig::lower_scene_texture_table`), the same text as above; a bindless one is
+    // a `textureSample`, which the generic rewrite below makes a gradient read.
+    let _ = bindless;
     if !missing.is_empty() {
         return Err(ShaderPatternError {
             rewrite: "explicit_gradients",
@@ -595,7 +592,8 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
             assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
             assert!(lowered.contains("length(material_dn_dx) + length(material_dn_dy)"));
             assert!(lowered.contains("textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
-            assert!(lowered.contains("texture_demand_note(handle, entry, uv, material_duv_dx, material_duv_dy);"));
+            // The table's implicit functions take their derivatives first; the note and a tiled read use them.
+            assert!(lowered.contains("let dx = material_duv_dx;") && lowered.contains("texture_demand_note(handle, entry, uv, dx, dy);"));
             assert!(lowered.contains("((uv.x) - (uv.x))"));
             assert!(lowered.contains("((uv.y) - (uv.y))"));
             for implicit in ["textureSample(", "dpdx", "dpdy", "fwidth"] {
@@ -822,12 +820,9 @@ mod loud_rewrites {
             crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
             MATERIAL_SURFACE_SNIPPET.source
         );
-        let moved = source.replace(
-            "texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));",
-            "texture_demand_note(handle, entry, uv, dpdx(uv * 1.0), dpdy(uv));",
-        );
-        let error = try_explicit_gradients(&moved, true).expect_err("a note that did not lower");
-        assert!(error.missing.iter().any(|text| text.contains("texture_demand_note(handle")), "{error}");
+        let moved = source.replace("let dx = dpdx(uv);", "let dx = dpdx(uv * 1.0);");
+        let error = try_explicit_gradients(&moved, true).expect_err("a derivative that did not lower");
+        assert!(error.missing.iter().any(|text| text.contains("let dx = dpdx(uv);")), "{error}");
         // A source with none of the functions is not an input the checks apply to.
         assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", true).is_ok());
         // The evaluator's read moved.

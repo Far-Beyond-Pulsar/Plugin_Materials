@@ -36,6 +36,7 @@ use crate::{
 #[derive(Clone, Default)]
 pub struct TextureDemandPort {
     buffer: Arc<Mutex<Option<wgpu::Buffer>>>,
+    tile_words: Arc<std::sync::atomic::AtomicU32>,
     measurements: Arc<std::sync::atomic::AtomicU64>,
     config: Arc<std::sync::RwLock<crate::feedback::FeedbackConfig>>,
 }
@@ -58,6 +59,12 @@ impl TextureDemandPort {
         self.buffer.lock().ok()?.clone()
     }
 
+    /// Words of tile request bitmap at the end of [`Self::buffer`] (0: it has none, the tiled read is not
+    /// compiled in): the host reads the bitmap's prefix a texture pool uses and resets it.
+    pub fn tile_words(&self) -> u32 {
+        self.tile_words.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// How many feedback passes have drawn so far (`feedback::FeedbackFrame::note_drawn`,
     /// called by a pass that encoded draws). The host copies and resets the buffer
     /// when this moved since the copy it made last: a frame in which no pass drew
@@ -68,7 +75,8 @@ impl TextureDemandPort {
         self.measurements.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn publish(&self, buffer: &wgpu::Buffer) {
+    fn publish(&self, buffer: &wgpu::Buffer, tile_words: u32) {
+        self.tile_words.store(tile_words, std::sync::atomic::Ordering::Release);
         if let Ok(mut slot) = self.buffer.lock() {
             *slot = Some(buffer.clone());
         }
@@ -85,20 +93,39 @@ impl TextureDemandPort {
 pub const MATERIAL_TEXTURE_DATA_WORDS: usize =
     std::mem::size_of::<crate::MaterialTextureData>() / 4;
 
+/// Words of tile request bitmap at the end of `device`'s demand buffers: [`TILE_REQUEST_WORDS`] where the programs
+/// of this device have the tiled read compiled in (`MaterialBindingConfig::tiled_read_needed`, the one
+/// predicate the lowering uses), none otherwise, so a project that tiles nothing pays nothing.
+pub fn demand_tile_words(device: &wgpu::Device) -> u32 {
+    if crate::MaterialBindingConfig::for_device(device).tiled_read_needed() {
+        pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS
+    } else {
+        0
+    }
+}
+
 /// A texture-demand buffer for `ids` virtual ids, every word
-/// [`TEXTURE_DEMAND_UNSEEN`]: what a table owns, and what a host that binds
-/// the materials' shaders without a table (a test) binds.
+/// [`TEXTURE_DEMAND_UNSEEN`], and the device's tile request bitmap after them ([`demand_tile_words`]; its bits
+/// are cleared by what a pass wants, so the reset value is all ones, the id words' too).
 pub fn create_demand_buffer(device: &wgpu::Device, ids: usize) -> wgpu::Buffer {
+    create_demand_buffer_with_tiles(device, ids, demand_tile_words(device))
+}
+
+/// [`create_demand_buffer`] with `tile_words` words of tile request bitmap after the id words: for a host or
+/// test that compiles the tiled read in by its own say (`lower_scene_texture_table_with`) instead of by the
+/// project's settings.
+pub fn create_demand_buffer_with_tiles(device: &wgpu::Device, ids: usize, tile_words: u32) -> wgpu::Buffer {
+    let tile_words = tile_words as usize;
     let demand = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Material texture demand"),
-        size: crate::texture_demand_bytes(ids),
+        size: crate::texture_demand_bytes(ids + tile_words),
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
     {
-        let words: Vec<u8> = (0..ids).flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes()).collect();
+        let words: Vec<u8> = (0..ids + tile_words).flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes()).collect();
         demand
             .slice(..)
             .get_mapped_range_mut()
@@ -325,7 +352,7 @@ impl MaterialTextureTable {
         let entries = create_entry_buffer(device, entry_ids);
         let feedback = create_feedback_buffer(device);
         if let Some(port) = port {
-            port.publish(&demand);
+            port.publish(&demand, demand_tile_words(device));
         }
         let mut table = Self {
             _fallback_texture: fallback_texture,
@@ -595,7 +622,7 @@ impl MaterialTextureTable {
         self.entries = create_entry_buffer(device, ids);
         self.demand = create_demand_buffer(device, ids);
         if let Some(port) = &self.port {
-            port.publish(&self.demand);
+            port.publish(&self.demand, demand_tile_words(device));
         }
         self.entry_ids = ids;
         self.version = self.version.wrapping_add(1);
