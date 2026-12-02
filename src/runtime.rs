@@ -27,6 +27,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         group: &materials_component::SPECULAR_AA_SETTINGS,
     });
 
+    // The texture feedback pass's settings (`texture_feedback`): the keys the graph is
+    // baked from rebuild it, the live ones (`texture_demand::FeedbackSettings`) do not.
+    p.add(pulsar_settings::project::rendering::SettingsGroupRegistration {
+        origin: p.origin(),
+        group: &materials_component::TEXTURE_FEEDBACK_SETTINGS,
+    });
+
     // The sampler is part of the renderer's config: a change rebuilds it.
     p.add(
         pulsar_settings::project::rendering::RendererOwnerRegistration {
@@ -107,11 +114,14 @@ pub fn material_change(path: &std::path::Path) -> Option<ui_types_common::AssetK
 /// settings.
 fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
     use engine_backend::subsystems::render::helio_renderer::project_settings;
-    materials_component::configure_renderer(config).with_feature(
-        materials_component::specular_aa(&project_settings::resolved(
+    materials_component::configure_renderer(config)
+        .with_feature(materials_component::specular_aa(&project_settings::resolved(
             &materials_component::SPECULAR_AA_SETTINGS,
-        )),
-    )
+        )))
+        // Whether the kinds register their feedback pass and at what resolution.
+        .with_feature(materials_component::texture_feedback_layout(
+            &project_settings::resolved(&materials_component::TEXTURE_FEEDBACK_SETTINGS),
+        ))
 }
 
 #[cfg(test)]

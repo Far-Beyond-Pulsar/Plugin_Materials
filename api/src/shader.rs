@@ -27,6 +27,33 @@ pub const SPECULAR_AA_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const MATERIAL_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use material_row", "../shaders/material_row.wgsl");
 
+/// A source rewrite ([`without_texture_demand`], [`explicit_gradients`]) did
+/// not find text it rewrites. The rewrites match the text of the snippets
+/// they lower; when the text moves a rewrite that quietly did nothing would
+/// leave a shading pass recording (and losing early depth rejection), or a
+/// compute stage reading a texture at a footprint of zero, so they fail instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderPatternError {
+    /// The rewrite.
+    pub rewrite: &'static str,
+    /// What it expected and did not find.
+    pub missing: Vec<String>,
+}
+
+impl std::fmt::Display for ShaderPatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` did not find the text it rewrites (the snippet it lowers changed, or the source \
+             is not one of its inputs): {}",
+            self.rewrite,
+            self.missing.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for ShaderPatternError {}
+
 /// `src` for a shading pass, which records nothing: its `texture_demand` and
 /// feedback-guard declarations are dropped and its `//!use texture_demand` and
 /// `//!use texture_feedback` lines become notes that record nothing and a guard
@@ -34,23 +61,69 @@ pub const MATERIAL_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
 /// write has side effects, which switches off early depth rejection, so the
 /// shading passes never record: the kind's feedback pass does
 /// ([`TEXTURE_FEEDBACK_SNIPPET`], [`crate::feedback`]).
+///
+/// The source must be one the rewrite understands: the `//!use texture_demand`
+/// line and the declaration of the `texture_demand` binding together (and, with
+/// a `//!use texture_feedback` line, the declarations of the guard's two
+/// bindings). A source that is not panics, naming the text it did not find: use
+/// [`try_without_texture_demand`] to handle that.
 pub fn without_texture_demand(src: &str) -> String {
+    try_without_texture_demand(src).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// [`without_texture_demand`], an error where the source is not one it understands.
+pub fn try_without_texture_demand(src: &str) -> Result<String, ShaderPatternError> {
     const NONE: &str = "fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {}
-fn texture_demand_note_level(index: u32, level: f32) {}";
+fn texture_demand_note_level(index: u32, level: f32) {}
+var<private> texture_demand_live: bool = true;";
     const NO_GUARD: &str = "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
 fn texture_feedback_begin(position: vec4<f32>) {}";
+    // The declarations a shading pass drops (the snippets' own text).
+    const DECLARATIONS: [&str; 3] = [
+        "var<storage, read_write> texture_demand:",
+        "var texture_feedback_depth:",
+        "var<storage, read> texture_feedback:",
+    ];
     let kept: Vec<&str> = src
         .lines()
-        .filter(|line| {
-            !line.contains("var<storage, read_write> texture_demand:")
-                && !line.contains("var texture_feedback_depth:")
-                && !line.contains("var<storage, read> texture_feedback:")
-        })
+        .filter(|line| !DECLARATIONS.iter().any(|declaration| line.contains(declaration)))
         .collect();
-    kept.join("
-")
+    let mut missing = Vec::new();
+    // The note's functions are the marker's: without it the program's notes would
+    // be the recording ones once its snippets resolve.
+    if !src.contains(TEXTURE_DEMAND_SNIPPET.marker) {
+        missing.push(format!("`{}`", TEXTURE_DEMAND_SNIPPET.marker));
+    }
+    // A declaration of a binding the pass drops that is still there (its text
+    // moved: another binding qualifier, a line break) would be bound by a layout
+    // that has no such entry. A program with a marker and no declaration (the
+    // shadow depth program binds no demand buffer at all) is fine.
+    let code: String = kept
+        .iter()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("
+");
+    for statement in code.split(';') {
+        let declares = statement.contains("var<") || statement.contains("var ");
+        let names_a_dropped_binding = statement
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| matches!(word, "texture_demand" | "texture_feedback_depth" | "texture_feedback"));
+        if declares && names_a_dropped_binding {
+            let summary: Vec<&str> = statement.split_whitespace().collect();
+            missing.push(format!("a declaration it does not know how to drop: `{}`", summary.join(" ")));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(ShaderPatternError {
+            rewrite: "without_texture_demand",
+            missing,
+        });
+    }
+    Ok(kept
+        .join("\n")
         .replace(TEXTURE_DEMAND_SNIPPET.marker, NONE)
-        .replace(TEXTURE_FEEDBACK_SNIPPET.marker, NO_GUARD)
+        .replace(TEXTURE_FEEDBACK_SNIPPET.marker, NO_GUARD))
 }
 
 /// `src` with its `//!use texture_demand` and `//!use texture_feedback` lines
@@ -139,45 +212,92 @@ pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
 /// geometry's visibility-buffer shade: a pixel's analytic derivatives; the
 /// meshes' hit surfaces: a ray cone's footprint), so a material reads its
 /// textures alike on the raster, in a visibility buffer and at a hit.
+///
+/// The lowering matches the text of the material snippets
+/// ([`MATERIAL_SURFACE_SNIPPET`], [`SPECULAR_AA_SNIPPET`], the expanded
+/// binding's helpers): a source that holds a function it lowers and not the
+/// text it expects of it panics, naming the text ([`try_explicit_gradients`]
+/// returns the error). A rewrite that found nothing would leave the note at a
+/// footprint of zero, which the demand ignores, and lose the demand quietly.
 pub fn explicit_gradients(src: &str, max_textures: usize, bindless: bool) -> String {
+    try_explicit_gradients(src, max_textures, bindless).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// [`explicit_gradients`], an error where the source holds a function it lowers
+/// without the text it expects of it.
+pub fn try_explicit_gradients(
+    src: &str,
+    max_textures: usize,
+    bindless: bool,
+) -> Result<String, ShaderPatternError> {
     const GRAD: &str = "uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy)";
-    let mut out = src
-        // The texture-demand note reads the stage's footprint through the
-        // slot's UV transform, as the sample does (before the generic
-        // derivative rewrites below, which would zero it).
-        .replace(
-            "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
-            "texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
-        )
-        // A material graph's reads (`material_graph_sample`) note the UV0
-        // gradients, as its samples are read at them.
-        .replace(
-            "texture_demand_note(index, uv, dpdx(uv), dpdy(uv));",
-            "texture_demand_note(index, uv, material_duv_dx, material_duv_dy);",
-        )
-        .replace("dpdx(n)", "material_dn_dx")
-        .replace("dpdy(n)", "material_dn_dy")
-        // UV0's own gradients: what a graph chains its UV transforms'
-        // gradients from ([`uv_transform_gradients`]).
-        .replace("dpdx(input.tex_coords)", "material_duv_dx")
-        .replace("dpdy(input.tex_coords)", "material_duv_dy")
-        // The expanded binding's graph helper (`pulsar_graph_sample`).
-        .replace("let dx = dpdx(uv);", "let dx = material_duv_dx;")
-        .replace("let dy = dpdy(uv);", "let dy = material_duv_dy;");
+    let mut missing: Vec<String> = Vec::new();
+    // `from` -> `to`, which must be found when `required`.
+    fn rewrite(out: &mut String, from: &str, to: &str, required: bool, missing: &mut Vec<String>) {
+        if out.contains(from) {
+            *out = out.replace(from, to);
+        } else if required {
+            missing.push(format!("`{from}`"));
+        }
+    }
+    let has_surface = src.contains("fn sample_texture(");
+    let has_graph_reads = src.contains("fn material_graph_sample(");
+    let mut out = src.to_owned();
+    // The texture-demand note reads the stage's footprint through the
+    // slot's UV transform, as the sample does (before the generic
+    // derivative rewrites below, which would zero it).
+    rewrite(
+        &mut out,
+        "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
+        "texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
+        has_surface,
+        &mut missing,
+    );
+    // A material graph's reads (`material_graph_sample`) note the UV0
+    // gradients, as its samples are read at them.
+    rewrite(
+        &mut out,
+        "texture_demand_note(index, uv, dpdx(uv), dpdy(uv));",
+        "texture_demand_note(index, uv, material_duv_dx, material_duv_dy);",
+        has_graph_reads,
+        &mut missing,
+    );
+    // Specular anti-aliasing's normal derivatives.
+    let has_specular = src.contains("let du = dpdx(");
+    rewrite(&mut out, "dpdx(n)", "material_dn_dx", has_specular, &mut missing);
+    rewrite(&mut out, "dpdy(n)", "material_dn_dy", has_specular, &mut missing);
+    // UV0's own gradients: what a graph chains its UV transforms'
+    // gradients from ([`uv_transform_gradients`]).
+    rewrite(&mut out, "dpdx(input.tex_coords)", "material_duv_dx", false, &mut missing);
+    rewrite(&mut out, "dpdy(input.tex_coords)", "material_duv_dy", false, &mut missing);
+    // The expanded binding's graph helper (`pulsar_graph_sample`).
+    let expanded_graph = has_graph_reads && !bindless;
+    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", expanded_graph, &mut missing);
+    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", expanded_graph, &mut missing);
     if bindless {
-        out = out.replace(
+        rewrite(
+            &mut out,
             "textureSample(scene_textures[slot.texture_index], scene_sampler, uv)",
-            &format!(
-                "textureSampleGrad(scene_textures[slot.texture_index], scene_sampler, {GRAD})"
-            ),
+            &format!("textureSampleGrad(scene_textures[slot.texture_index], scene_sampler, {GRAD})"),
+            has_surface,
+            &mut missing,
         );
     } else {
         for index in 0..max_textures {
-            out = out.replace(
+            rewrite(
+                &mut out,
                 &format!("textureSampleLevel(scene_texture_{index}, scene_sampler, uv, 0.0)"),
                 &format!("textureSampleGrad(scene_texture_{index}, scene_sampler, {GRAD})"),
+                has_surface,
+                &mut missing,
             );
         }
+    }
+    if !missing.is_empty() {
+        return Err(ShaderPatternError {
+            rewrite: "explicit_gradients",
+            missing,
+        });
     }
     // What is left reads with implicit derivatives: a graph's own samples.
     out = rewrite_calls(&out, "textureSample(", |args| {
@@ -203,7 +323,7 @@ pub fn explicit_gradients(src: &str, max_textures: usize, bindless: bool) -> Str
             (args.len() == 1).then(|| format!("(({0}) - ({0}))", args[0]))
         });
     }
-    out
+    Ok(out)
 }
 
 /// `source` (a function body of `let` bindings, one per line, as a material
@@ -673,6 +793,7 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
         use super::explicit_gradients;
         let source = r#"
 fn sample_texture(slot: MaterialTextureSlot, uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
+    texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));
     return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
 }
 fn aa(n: vec3<f32>) -> f32 { return length(dpdx(n)) + length(dpdy(n)); }
@@ -865,5 +986,104 @@ impl SpecularAa {
             ("SPECULAR_AA_VARIANCE", f64::from(self.variance)),
             ("SPECULAR_AA_CLAMP", f64::from(self.clamp)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod loud_rewrites {
+    use super::*;
+
+    const DEMAND_DECL: &str = "@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;";
+    const DEPTH_DECL: &str = "@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;";
+    const PARAMS_DECL: &str = "@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;";
+
+    fn program(demand: bool, demand_decl: bool, guard: bool, guard_decls: bool) -> String {
+        let mut lines = vec!["fn main() {}"];
+        if demand {
+            lines.push("//!use texture_demand");
+        }
+        if guard {
+            lines.push("//!use texture_feedback");
+        }
+        if demand_decl {
+            lines.push(DEMAND_DECL);
+        }
+        if guard_decls {
+            lines.push(DEPTH_DECL);
+            lines.push(PARAMS_DECL);
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn a_program_the_rewrite_understands_loses_its_declarations_and_notes_nothing() {
+        for (guard, decls) in [(false, false), (true, true)] {
+            let out = without_texture_demand(&program(true, true, guard, decls));
+            assert!(!out.contains("texture_demand:") && !out.contains("var texture_feedback_depth"));
+            assert!(out.contains("fn texture_demand_note(") && out.contains("{}"));
+            assert_eq!(out.contains("fn texture_feedback_begin("), guard);
+        }
+    }
+
+    #[test]
+    fn a_program_whose_text_moved_is_an_error_not_a_program_that_records() {
+        // A declaration the rewrite does not recognise (it moved to another binding
+        // qualifier, or its line broke), and a program without the marker.
+        let moved_demand = "//!use texture_demand
+@group(1) @binding(4) var<storage, read_write>
+    texture_demand: array<atomic<u32>>;";
+        let moved_depth = "//!use texture_demand
+//!use texture_feedback
+@group(1) @binding(5) var texture_feedback_depth : texture_depth_2d;";
+        for (source, what) in [
+            (moved_demand.to_owned(), "a declaration split over two lines"),
+            (moved_depth.to_owned(), "a declaration with another spacing"),
+            (DEMAND_DECL.to_owned(), "a declaration and no marker"),
+            (program(false, false, false, false), "nothing"),
+        ] {
+            let error = try_without_texture_demand(&source).expect_err(what);
+            assert_eq!(error.rewrite, "without_texture_demand", "{what}");
+            assert!(!error.missing.is_empty(), "{what}");
+            assert!(error.to_string().contains("did not find"), "{what}: {error}");
+        }
+        // A marker without a declaration is a program that binds no demand (the shadow
+        // depth program): nothing to drop, and it is not an error.
+        assert!(try_without_texture_demand(&program(true, false, false, false)).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "without_texture_demand")]
+    fn the_panicking_form_names_the_rewrite() {
+        without_texture_demand("fn main() {}");
+    }
+
+    /// Every snippet the shipped programs are composed from lowers: the real
+    /// text of the materials' own snippets is what the rewrites match.
+    #[test]
+    fn the_materials_own_snippets_lower_in_both_binding_modes() {
+        let source = format!(
+            "{}\n{}\n{}",
+            TEXTURE_DEMAND_SNIPPET.source,
+            SPECULAR_AA_SNIPPET.source,
+            MATERIAL_SURFACE_SNIPPET.source
+        );
+        assert!(try_explicit_gradients(&source, 4, true).is_ok());
+        assert!(try_explicit_gradients(&apply_webgpu_material_bindings(&source, 4), 4, false).is_ok());
+    }
+
+    #[test]
+    fn text_that_moved_out_of_a_lowered_function_is_an_error() {
+        let source = MATERIAL_SURFACE_SNIPPET.source;
+        let moved = source.replace(
+            "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
+            "texture_demand_note(slot.texture_index, uv, dpdx(uv * 1.0), dpdy(uv));",
+        );
+        let error = try_explicit_gradients(&moved, 4, true).expect_err("a note that did not lower");
+        assert!(error.missing.iter().any(|text| text.contains("texture_demand_note(slot.texture_index")), "{error}");
+        // A source with none of the functions is not an input the checks apply to.
+        assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", 1, true).is_ok());
+        // The sample the bindless form lowers moved.
+        let moved = source.replace("textureSample(scene_textures[slot.texture_index], scene_sampler, uv)", "textureSample(scene_textures[slot.texture_index], scene_sampler, uv + vec2(0.0))");
+        assert!(try_explicit_gradients(&moved, 4, true).is_err());
     }
 }

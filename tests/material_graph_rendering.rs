@@ -895,3 +895,114 @@ fn an_unassigned_texture_field_reads_the_white_slot() {
     assert!(source.contains("pulsar_material_graph(graph_material, input)"));
     assert!(!source.contains("pulsar_material_graph(material, input)"));
 }
+
+/// A node's inputs given as constants, its result on the output's `roughness` (row 1 of the probe,
+/// whose green is the surface roughness, clamped to 0.045..=1).
+fn roughness_of(gpu: &Gpu, kind: &str, inputs: &[(&str, f64)]) -> f32 {
+    let mut graph = GraphDescription::new("scalar node");
+    graph.add_node(node("output", "fragment_output"));
+    let mut subject = node("subject", kind);
+    for (pin, value) in inputs {
+        subject.properties.insert((*pin).into(), serde_json::json!(value));
+    }
+    graph.add_node(subject);
+    connect(&mut graph, "subject", "output", "roughness");
+    gpu.render(&graph, 0, false)[4][1]
+}
+
+/// A divisor left unset is 1 (the bare node is valid and passes `a` through); one the user sets,
+/// whatever it is, is the one used.
+#[test]
+fn gpu_divide_defaults_to_a_divisor_of_one_and_keeps_a_set_divisor() {
+    let gpu = Gpu::new(false);
+    assert!((roughness_of(&gpu, "divide", &[("a", 0.8)]) - 0.8).abs() < 0.006);
+    assert!((roughness_of(&gpu, "divide", &[("a", 0.8), ("b", 2.0)]) - 0.4).abs() < 0.006);
+    assert!((roughness_of(&gpu, "modulo", &[("a", 0.8)]) - 0.8).abs() < 0.006);
+    assert!((roughness_of(&gpu, "modulo", &[("a", 0.8), ("b", 0.5)]) - 0.3).abs() < 0.006);
+}
+
+/// A bare `pow` is its base (exponent 1); a set exponent is used.
+#[test]
+fn gpu_pow_defaults_to_an_exponent_of_one() {
+    let gpu = Gpu::new(false);
+    assert!((roughness_of(&gpu, "pow", &[("base", 0.6)]) - 0.6).abs() < 0.006);
+    assert!((roughness_of(&gpu, "pow", &[("base", 0.5), ("exponent", 2.0)]) - 0.25).abs() < 0.006);
+}
+
+/// `lerp` and `smoothstep` with constant arguments are concrete f32 values, and give their values.
+#[test]
+fn gpu_lerp_and_smoothstep_evaluate_constant_arguments() {
+    let gpu = Gpu::new(false);
+    let lerp = |t: f64| roughness_of(&gpu, "lerp", &[("a", 0.2), ("b", 0.8), ("t", t)]);
+    assert!((lerp(0.25) - 0.35).abs() < 0.006);
+    assert!((lerp(1.0) - 0.8).abs() < 0.006);
+    // An unset `t` is 0: the first value.
+    assert!((roughness_of(&gpu, "lerp", &[("a", 0.2), ("b", 0.8)]) - 0.2).abs() < 0.006);
+    // An unconnected bare node is valid (it clamps to the minimum roughness).
+    assert!((roughness_of(&gpu, "lerp", &[]) - 0.045).abs() < 0.006);
+    let smooth = |x: f64| roughness_of(&gpu, "smoothstep", &[("edge0", 0.0), ("edge1", 1.0), ("x", x)]);
+    assert!((smooth(0.5) - 0.5).abs() < 0.006);
+    assert!((smooth(0.25) - 0.15625).abs() < 0.006);
+    assert!((roughness_of(&gpu, "smoothstep", &[]) - 0.045).abs() < 0.006);
+}
+
+/// `camera_vector` is the unit vector from the surface to the view (`MaterialInput::view_position`,
+/// the origin in this probe): the probe's world position at pixel (x, y) is (u, 0, v).
+#[test]
+fn gpu_camera_vector_points_from_the_surface_to_the_view() {
+    let gpu = Gpu::new(false);
+    let mut graph = GraphDescription::new("camera vector");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("camera", "camera_vector"));
+    graph.add_node(node("widen", "vec3_to_vec4"));
+    connect(&mut graph, "camera", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let pixels = gpu.render(&graph, 0, false);
+    for x in 0..4 {
+        let (u, v) = ((x as f32 + 0.5) / 4.0, 3.5 / 4.0);
+        let length = (u * u + v * v).sqrt();
+        close(pixels[12 + x], [-u / length, 0.0, -v / length, 1.0]);
+    }
+}
+
+/// The graph's program has the view position and the object position its nodes read, and no
+/// private copy of the host's uniforms.
+#[test]
+fn the_camera_and_object_inputs_come_from_the_material_input() {
+    let mut graph = GraphDescription::new("coordinates");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("camera", "camera_vector"));
+    graph.add_node(node("object", "object_position"));
+    graph.add_node(node("widen", "vec3_to_vec4"));
+    graph.add_node(node("add", "cross"));
+    connect(&mut graph, "camera", "add", "a");
+    connect(&mut graph, "object", "add", "b");
+    connect(&mut graph, "add", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let source = adapted(&graph, 0);
+    assert!(source.contains("let camera_pos = input.view_position;"), "{source}");
+    assert!(!source.contains("uniforms"), "{source}");
+}
+
+/// `rotator` is one expression (it was statements, which no `let` accepts) and turns the UV a quarter
+/// turn about its centre: (u, v) becomes (-v, u).
+#[test]
+fn gpu_rotator_turns_the_uv_about_its_centre() {
+    let gpu = Gpu::new(false);
+    let mut graph = GraphDescription::new("rotator");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("uv", "frag_uv"));
+    let mut rotator = node("rotator", "rotator");
+    rotator.properties.insert("center".into(), serde_json::json!([0.0, 0.0]));
+    rotator.properties.insert("angle".into(), serde_json::json!(std::f64::consts::FRAC_PI_2));
+    graph.add_node(rotator);
+    graph.add_node(node("widen", "vec2_to_vec4"));
+    connect(&mut graph, "uv", "rotator", "uv");
+    connect(&mut graph, "rotator", "widen", "input");
+    connect(&mut graph, "widen", "output", "emissive_color");
+    let pixels = gpu.render(&graph, 0, false);
+    for x in 0..4 {
+        let (u, v) = ((x as f32 + 0.5) / 4.0, 3.5 / 4.0);
+        close(pixels[12 + x], [-v, u, 0.0, 1.0]);
+    }
+}

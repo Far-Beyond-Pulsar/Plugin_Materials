@@ -230,10 +230,20 @@ impl Gpu {
     }
 }
 
+/// What a scene reads when it is not given its own: the table's views, demand buffer
+/// and feedback parameters (a real `MaterialTextureTable`'s).
+struct Inputs {
+    views: Vec<wgpu::TextureView>,
+    demand: wgpu::Buffer,
+    params: wgpu::Buffer,
+}
+
 /// A scene drawn and measured: a depth prepass of `quads`, then the feedback
 /// pass over them, once per entry of `frames` (the pass's frame number, so its
 /// sampled texel). Each frame returns the demand words it recorded.
 struct Scene {
+    layout: feedback::FeedbackLayout,
+    config: feedback::FeedbackConfig,
     gpu: Gpu,
     prepass: wgpu::RenderPipeline,
     feedback: wgpu::RenderPipeline,
@@ -246,7 +256,14 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(gpu: Gpu, bindless: bool, quads: &[Quad]) -> Self {
+    fn new(
+        gpu: Gpu,
+        bindless: bool,
+        quads: &[Quad],
+        feedback_layout: feedback::FeedbackLayout,
+        feedback_config: feedback::FeedbackConfig,
+        inputs: Option<Inputs>,
+    ) -> Self {
         let device = &gpu.device;
         let config = binding(bindless);
         let table = quads
@@ -356,7 +373,7 @@ impl Scene {
                 module: &module,
                 entry_point: Some("feedback_fragment"),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &feedback::fragment_constants(),
+                    constants: &feedback::fragment_constants_for(feedback_layout),
                     ..Default::default()
                 },
                 targets: &[],
@@ -382,7 +399,14 @@ impl Scene {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let views = gpu.slots();
+        let (views, demand, params) = match inputs {
+            Some(inputs) => (inputs.views, inputs.demand, inputs.params),
+            None => (
+                gpu.slots(),
+                helio_mats::create_demand_buffer(device, SLOTS),
+                helio_mats::create_feedback_buffer(device),
+            ),
+        };
         let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -396,8 +420,6 @@ impl Scene {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let demand = helio_mats::create_demand_buffer(device, SLOTS);
-        let params = helio_mats::create_feedback_buffer(device);
         let depth_view = depth.create_view(&Default::default());
         let textures = helio_mats::MaterialTextureBindings {
             material_textures: &rows,
@@ -431,6 +453,8 @@ impl Scene {
             entries: &[],
         });
         Self {
+            layout: feedback_layout,
+            config: feedback_config,
             quads: quads.len(),
             gpu,
             prepass,
@@ -445,14 +469,27 @@ impl Scene {
 
     /// The demand words after the depth prepass and the feedback pass of frame
     /// `frame` (the table's demand buffer reset first).
-    fn frame(&self, frame: u64) -> Vec<u32> {
+    fn frame(&self, sample: u64) -> Vec<u32> {
+        self.frame_at(feedback::origin(self.config.pattern, self.layout.divisor, sample))
+    }
+
+    /// [`Self::frame`] sampling the texel `origin` of each block.
+    fn frame_at(&self, origin: [u32; 2]) -> Vec<u32> {
         let gpu = &self.gpu;
-        let params = TextureFeedbackParams::for_sample(frame);
+        let params = TextureFeedbackParams::new(origin, self.layout, self.config);
         gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         gpu.queue
             .write_buffer(&self.demand, 0, &vec![0xFFu8; SLOTS * 4]);
-        let depth_view = self.depth.create_view(&Default::default());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        self.encode(&mut encoder, params.origin);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.read(&self.demand)
+    }
+
+    /// The depth prepass and the feedback pass over it, sampling the texel `origin` of
+    /// each block, into `encoder`. The parameters buffer must hold that origin.
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, origin: [u32; 2]) {
+        let depth_view = self.depth.create_view(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("prepass"),
@@ -482,15 +519,13 @@ impl Scene {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let [x, y, width, height] = feedback::viewport(FRAME, FRAME, params.origin);
+            let [x, y, width, height] = feedback::viewport_for(self.layout, FRAME, FRAME, origin);
             pass.set_viewport(x, y, width, height, 0.0, 1.0);
             pass.set_pipeline(&self.feedback);
             pass.set_bind_group(0, &self.empty_group, &[]);
             pass.set_bind_group(1, &self.group, &[]);
             pass.draw(0..4, 0..self.quads as u32);
         }
-        gpu.queue.submit([encoder.finish()]);
-        gpu.read(&self.demand)
     }
 }
 
@@ -500,13 +535,20 @@ fn level(word: u32) -> i32 {
     word as i32 - BIAS as i32
 }
 
-/// Runs `check` for each binding mode the adapter can run; returns how many ran.
-fn each_mode(name: &str, quads: &[Quad], check: impl Fn(&Scene)) -> usize {
+/// Runs `check` for each binding mode the adapter can run, at `layout` and `config`;
+/// returns how many ran.
+fn each_mode_with(
+    name: &str,
+    quads: &[Quad],
+    layout: feedback::FeedbackLayout,
+    config: feedback::FeedbackConfig,
+    check: impl Fn(&Scene),
+) -> usize {
     let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
     let mut ran = 0;
     for bindless in [true, false] {
         let Some(gpu) = gpu(bindless) else { continue };
-        let scene = Scene::new(gpu, bindless, quads);
+        let scene = Scene::new(gpu, bindless, quads, layout, config, None);
         check(&scene);
         ran += 1;
     }
@@ -514,35 +556,61 @@ fn each_mode(name: &str, quads: &[Quad], check: impl Fn(&Scene)) -> usize {
     ran
 }
 
+/// The divisors the tests run every check at (16 leaves a surface of 18 pixels
+/// one block to be sampled in, which a run of one texel does not always hit).
+const DIVISORS: [u32; 3] = [2, 4, 8];
+
+fn layout(divisor: u32) -> feedback::FeedbackLayout {
+    feedback::FeedbackLayout::new(true, divisor)
+}
+
+fn config(pattern: feedback::SamplePattern) -> feedback::FeedbackConfig {
+    feedback::FeedbackConfig {
+        pattern,
+        ..Default::default()
+    }
+}
+
+const PATTERNS: [feedback::SamplePattern; 2] = [feedback::SamplePattern::Bayer, feedback::SamplePattern::Raster];
+
+/// Runs `check` for every divisor and pattern in every binding mode the adapter
+/// can run; returns how many runs there were.
+fn each_layout(name: &str, quads: &[Quad], check: impl Fn(&Scene)) -> usize {
+    let mut ran = 0;
+    for divisor in DIVISORS {
+        for pattern in PATTERNS {
+            ran += each_mode_with(&format!("{name} 1/{divisor} {pattern:?}"), quads, layout(divisor), config(pattern), &check);
+        }
+    }
+    ran
+}
+
 /// The levels of `texture_demand.rs::quads_record_exactly_the_level_they_read`,
-/// through the feedback pass: quads of 64, 24, 18, 32 and 32 frame pixels over
-/// a 256-texel texture read at the same levels although the pass's pixels are
-/// four times as large. The quads sit apart, so each is visible whole.
+/// through the feedback pass: quads of 24, 18, 32 and 32 frame pixels over a
+/// 256-texel texture read at the same levels although the pass's pixels are 2,
+/// 4 or 8 times as large. The quads sit apart, so each is visible whole.
 #[test]
 fn the_feedback_pass_notes_the_exact_level_the_frame_reads() {
     let quads = [
-        // 256 texels over 64 pixels: log2(4) = 2... drawn as 32 pixels below
-        // for the full-resolution test's level 0 case (256 over 256 is not
-        // possible in a 64-pixel frame), see the 32-pixel quads.
         quad([0, 0, 24, 24], 0.5, 1),
         quad([32, 0, 50, 18], 0.5, 2),
         quad([0, 32, 32, 64], 0.5, 3),
         quad([32, 32, 64, 64], 0.5, 5),
     ];
-    let ran = each_mode("exact levels", &quads, |scene| {
-        // The cycle of frames: every frame sees each whole quad (a quad covers
-        // many blocks), so any frame's words are the quads'.
-        for frame in 0..16 {
-            let words = scene.frame(frame);
+    let ran = each_layout("exact levels", &quads, |scene| {
+        // Every sample of a block: each whole quad covers many blocks, so any
+        // run's words are the quads'.
+        for sample in 0..u64::from(scene.layout.block_texels()) {
+            let words = scene.frame(sample);
             // 256 texels over 24 pixels: 10.67 a pixel, level 3 (not 4).
-            assert_eq!(level(words[1]), 3, "frame {frame}");
+            assert_eq!(level(words[1]), 3, "sample {sample}");
             // 256 over 18: 14.2, level 3.
-            assert_eq!(level(words[2]), 3, "frame {frame}");
+            assert_eq!(level(words[2]), 3, "sample {sample}");
             // 256 over 32: exactly 8, level 3.
-            assert_eq!(level(words[3]), 3, "frame {frame}");
+            assert_eq!(level(words[3]), 3, "sample {sample}");
             // Slot 5's view starts at its third level: 64 texels over 32 pixels
             // is level 1 of the view.
-            assert_eq!(level(words[5]), 1, "frame {frame}");
+            assert_eq!(level(words[5]), 1, "sample {sample}");
             assert_eq!(words[0], UNSEEN);
             assert_eq!(words[4], UNSEEN);
             assert_eq!(words[6], UNSEEN);
@@ -556,12 +624,11 @@ fn the_feedback_pass_notes_the_exact_level_the_frame_reads() {
 /// not covered notes; a nearer surface that is sloped hides what is behind it
 /// all the same, and is itself noted where it is (the guard's tolerance holds
 /// on a slope).
-#[test]
-fn what_is_hidden_notes_nothing_and_what_is_visible_notes() {
+fn hidden_and_visible_scene() -> [Quad; 5] {
     // A tilted quad: its depth rises (nearer) from its left edge to its right.
     let mut slope = quad([0, 40, 64, 64], 0.0, 4);
     slope.depth = [0.2, 0.9];
-    let quads = [
+    [
         // The far background, whole frame.
         quad([0, 0, 64, 64], 0.1, 1),
         // In front of the top-left quarter of the background.
@@ -573,18 +640,74 @@ fn what_is_hidden_notes_nothing_and_what_is_visible_notes() {
         // Behind the sloped quad, in its strip: hidden everywhere (depth below
         // its slope everywhere, 0.15 < 0.2).
         quad([8, 44, 56, 60], 0.15, 6),
-    ];
-    let ran = each_mode("visibility", &quads, |scene| {
-        for frame in 0..16 {
-            let words = scene.frame(frame);
-            assert_ne!(words[1], UNSEEN, "the background shows between the others (frame {frame})");
-            assert_ne!(words[2], UNSEEN, "the near quad shows (frame {frame})");
-            assert_eq!(words[3], UNSEEN, "behind the near quad (frame {frame})");
-            assert_ne!(words[4], UNSEEN, "the sloped quad shows (frame {frame})");
-            assert_eq!(words[6], UNSEEN, "behind the sloped quad (frame {frame})");
+    ]
+}
+
+#[test]
+fn what_is_hidden_notes_nothing_and_what_is_visible_notes() {
+    let quads = hidden_and_visible_scene();
+    let ran = each_layout("visibility", &quads, |scene| {
+        for sample in 0..u64::from(scene.layout.block_texels()) {
+            let words = scene.frame(sample);
+            assert_ne!(words[1], UNSEEN, "the background shows between the others (sample {sample})");
+            assert_ne!(words[2], UNSEEN, "the near quad shows (sample {sample})");
+            assert_eq!(words[3], UNSEEN, "behind the near quad (sample {sample})");
+            assert_ne!(words[4], UNSEEN, "the sloped quad shows (sample {sample})");
+            assert_eq!(words[6], UNSEEN, "behind the sloped quad (sample {sample})");
         }
     });
     eprintln!("visibility: {ran} run(s)");
+}
+
+/// The guard's tolerances are the config's: a surface a hair behind a flat one is
+/// hidden with the shipped relative tolerance and noted with the largest the
+/// setting allows; a surface a little behind a steep one is noted with the
+/// shipped slope allowance (the visible surface changes by that much across a
+/// pixel) and hidden with none.
+#[test]
+fn the_guards_tolerances_are_the_configs() {
+    let flat = [quad([0, 0, 64, 64], 0.5, 1), quad([8, 8, 56, 56], 0.4999, 2)];
+    let steep = Quad { rect: [0.0, 0.0, 64.0, 64.0], depth: [0.2, 0.9], slot: 1, uv_scale: 1.0 };
+    let behind = Quad { rect: [0.0, 0.0, 64.0, 64.0], depth: [0.196, 0.896], slot: 2, uv_scale: 1.0 };
+    let sloped = [steep, behind];
+    for divisor in DIVISORS {
+        let mut ran = 0;
+        let cases: [(&str, &[Quad], feedback::FeedbackConfig, bool); 5] = [
+            ("shipped tolerance, flat", &flat, Default::default(), true),
+            (
+                "the largest tolerance, flat",
+                &flat,
+                feedback::FeedbackConfig { depth_epsilon: 1.0e-3, ..Default::default() },
+                false,
+            ),
+            ("shipped slope allowance, steep", &sloped, Default::default(), false),
+            (
+                "no slope allowance, steep",
+                &sloped,
+                feedback::FeedbackConfig { depth_slope_scale: 0.0, ..Default::default() },
+                true,
+            ),
+            (
+                "the largest slope allowance, steep",
+                &sloped,
+                feedback::FeedbackConfig { depth_slope_scale: 4.0, ..Default::default() },
+                false,
+            ),
+        ];
+        for (name, quads, config, hidden) in cases {
+            ran += each_mode_with(name, quads, layout(divisor), config, |scene| {
+                let words = scene.frame(0);
+                assert_ne!(words[1], UNSEEN, "{name}: the visible surface notes");
+                assert_eq!(
+                    words[2] == UNSEEN,
+                    hidden,
+                    "{name}: the surface behind is {}",
+                    if hidden { "hidden" } else { "noted" }
+                );
+            });
+        }
+        eprintln!("tolerance 1/{divisor}: {ran} run(s)");
+    }
 }
 
 /// Quads of the pass that straddle the edge of a nearer surface (some lanes
@@ -601,42 +724,273 @@ fn quads_straddling_an_edge_record_the_surfaces_exact_level() {
         // A sloped nearer one, its edge at an angle.
         Quad { rect: [40.0, 0.0, 64.0, 64.0], depth: [0.3, 0.9], slot: 3, uv_scale: 1.0 },
     ];
-    let ran = each_mode("edge quads", &quads, |scene| {
-        for frame in 0..16 {
-            let words = scene.frame(frame);
+    let ran = each_layout("edge quads", &quads, |scene| {
+        for sample in 0..u64::from(scene.layout.block_texels()) {
+            let words = scene.frame(sample);
             // The background is seen in the strip between them: its footprint is
             // the whole quad's (4 texels a pixel, level 2), never a finer one.
-            assert_eq!(level(words[1]), 2, "frame {frame}");
+            assert_eq!(level(words[1]), 2, "sample {sample}");
             // 256 over 29 pixels: 8.8 a pixel, level 3. The sloped one: 256 over 24.
-            assert_eq!(level(words[2]), 3, "frame {frame}");
-            assert_eq!(level(words[3]), 3, "frame {frame}");
+            assert_eq!(level(words[2]), 3, "sample {sample}");
+            assert_eq!(level(words[3]), 3, "sample {sample}");
         }
     });
     eprintln!("edge quads: {ran} run(s)");
 }
 
-/// A surface one pixel of the frame in size is sampled by exactly one frame of
-/// the cycle of sixteen: not missed for good, and not noted by every frame.
+/// A surface one pixel of the frame in size is sampled by the runs whose texel
+/// is its place in its block: once in a cycle of `divisor^2 + 1` runs, twice for
+/// the block's middle texel (the cycle's one repeat), never by the others.
 #[test]
-fn every_pixel_is_sampled_within_a_cycle_of_frames() {
+fn every_pixel_is_sampled_within_a_cycle_of_runs() {
     let quads = [
         quad([0, 0, 64, 64], 0.1, 1),
         // One pixel of the frame.
         quad([37, 22, 38, 23], 0.5, 2),
     ];
-    let ran = each_mode("coverage", &quads, |scene| {
-        let seen: Vec<bool> = (0..16).map(|frame| scene.frame(frame)[2] != UNSEEN).collect();
-        assert_eq!(
-            seen.iter().filter(|seen| **seen).count(),
-            1,
-            "one frame of sixteen samples a given pixel: {seen:?}"
-        );
+    let ran = each_layout("coverage", &quads, |scene| {
+        let divisor = scene.layout.divisor;
+        let cycle = u64::from(scene.layout.block_texels()) + 1;
+        let mut clock = feedback::FeedbackClock::default();
+        let runs: Vec<([u32; 2], bool)> = (0..2 * cycle)
+            .map(|_| {
+                let origin = clock.advance(scene.layout, scene.config);
+                (origin, scene.frame_at(origin)[2] != UNSEEN)
+            })
+            .collect();
+        let texel = [37 % divisor, 22 % divisor];
+        for (origin, seen) in &runs {
+            assert_eq!(*seen, *origin == texel, "origin {origin:?} for the pixel's texel {texel:?}");
+        }
+        let in_first_cycle = runs[..cycle as usize].iter().filter(|(_, seen)| *seen).count();
+        let middle = feedback::origin(scene.config.pattern, divisor, u64::from(scene.layout.block_texels() / 2));
+        assert_eq!(in_first_cycle, if texel == middle { 2 } else { 1 }, "{texel:?} in a cycle of {cycle}");
         // And the cycle repeats.
-        let again: Vec<bool> = (16..32).map(|frame| scene.frame(frame)[2] != UNSEEN).collect();
-        assert_eq!(seen, again);
-        // The sampled frame is the one whose origin is the pixel's place in its block.
-        let frame = seen.iter().position(|seen| *seen).unwrap() as u64;
-        assert_eq!(feedback::origin(frame), [37 % 4, 22 % 4]);
+        let first: Vec<bool> = runs[..cycle as usize].iter().map(|(_, seen)| *seen).collect();
+        let second: Vec<bool> = runs[cycle as usize..].iter().map(|(_, seen)| *seen).collect();
+        assert_eq!(first, second);
     });
     eprintln!("coverage: {ran} run(s)");
+}
+
+// ── The whole path, over a real frame ────────────────────────────────────────
+
+mod frame_path {
+    //! A far texture is demanded coarser than a near one through everything a
+    //! frame does: the materials' table (its port, its feedback clock, its
+    //! parameters), the feedback pass over a depth prepass, the engine's
+    //! readback ring and decode (`TextureDemandFeedback`), SceneDB's slot
+    //! states, and `helio_component::texture_demand::submit`, which trims the
+    //! far texture in its own slot after the delay and leaves the near one at
+    //! full detail. The pass here is the test's own shader over the real
+    //! material program (`sample_texture`), not a kind's drawer: the drawers'
+    //! passes are run by `plugins/installed/tests/texture_feedback_end_to_end.rs`.
+
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    use engine_backend::scene::texture_demand_feedback::{
+        live_slots, DemandEncoding, TextureDemandFeedback,
+    };
+    use helio_component::cooked_texture::TextureUse;
+    use helio_component::texture_assets::{
+        decode_image_file, reconcile_detail, resident_slot_staged, TEXTURE_ASSET_KIND,
+    };
+    use pulsar_scenedb::gpu::{
+        EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, TextureStore, UploadBudget,
+    };
+    use pulsar_scenedb::AssetId;
+
+    use super::*;
+
+    /// Completes every staged upload and runs the completions with no lock held, as
+    /// `World::advance_texture_uploads` does.
+    fn finish_uploads(queue: &Arc<wgpu::Queue>, textures: &Arc<RwLock<TextureStore>>) {
+        loop {
+            let (staged, finished) = {
+                let store = textures.read().unwrap();
+                (store.staged_backlog().0 > 0, store.has_completed_uploads())
+            };
+            if !staged && !finished {
+                break;
+            }
+            let completed = {
+                let mut store = textures.write().unwrap();
+                store.advance_uploads(
+                    queue,
+                    UploadBudget {
+                        bytes: usize::MAX,
+                        time: None,
+                    },
+                    None,
+                );
+                store.take_completed()
+            };
+            for upload in completed {
+                upload.run();
+            }
+        }
+    }
+
+    fn width_at(textures: &Arc<RwLock<TextureStore>>, slot: u32) -> u32 {
+        textures.read().unwrap().texture(slot).unwrap().width()
+    }
+
+    #[test]
+    fn a_far_texture_is_demanded_coarser_than_a_near_one_and_trims_in_its_own_slot() {
+        let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(gpu) = gpu(false) else { return };
+        let (device, queue) = (Arc::new(gpu.device.clone()), Arc::new(gpu.queue.clone()));
+        let features = device.features();
+
+        // A scene's mirror on the device, with a texture store the table reads.
+        let ctx = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));
+        let store = Arc::new(SceneGpuStore::new(
+            &ctx,
+            SceneGpuConfig {
+                classes: vec![],
+                tombstone_headroom: 0,
+                max_cells_metadata: 0,
+            },
+        ));
+        let textures = Arc::new(RwLock::new(TextureStore::with_reserved_slots(
+            16,
+            helio_core::TEXTURE_TABLE_RESERVED_SLOTS,
+        )));
+        let mirror = GpuMirrorHandle::new(store, Arc::clone(&queue))
+            .with_texture_store(Arc::clone(&textures))
+            .expect("a texture store on the mirror's device");
+
+        // Three 512 x 512 images bound the way the engine binds them: the near
+        // one, the far one, and one no view ever names.
+        let dir = tempfile::tempdir().unwrap();
+        let slots: Vec<u32> = ["near", "far", "unseen"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let path = dir.path().join(format!("{name}.png"));
+                image::RgbImage::from_fn(512, 512, |x, y| image::Rgb([(x * 3 + index as u32) as u8, (y * 5) as u8, 30]))
+                    .save(&path)
+                    .unwrap();
+                let image = decode_image_file(&path).unwrap();
+                resident_slot_staged(AssetId::of(TEXTURE_ASSET_KIND, name), 1, &image, TextureUse::Color, &mirror)
+                    .unwrap()
+            })
+            .collect();
+        finish_uploads(&queue, &textures);
+        let (near, far, unseen) = (slots[0], slots[1], slots[2]);
+        assert!(
+            slots.iter().all(|slot| (*slot as usize) < SLOTS),
+            "the test's table holds {SLOTS} slots: {slots:?}"
+        );
+        assert_eq!(width_at(&textures, far), 512);
+
+        // The materials' table over those textures, with its port: the frame's
+        // parameters and the demand buffer are the table's own.
+        let port = helio_mats::TextureDemandPort::default();
+        let mut table = helio_mats::MaterialTextureTable::new(&device, &queue, None, Some(&port));
+        let refresh = |table: &mut helio_mats::MaterialTextureTable| {
+            let guard = textures.read().unwrap();
+            table.set_live_slots(guard.slot_count() as usize);
+            for slot in 0..table.capacity() {
+                table.set(features, slot, guard.texture(slot as u32)).unwrap();
+            }
+        };
+        refresh(&mut table);
+        let demand = port.buffer().expect("the table published its demand buffer");
+
+        // Near: 64 texels over 64 pixels, level 0. Far: all 512 texels over 7 pixels,
+        // level 6. The quads sit apart so each is visible whole.
+        let quads = [
+            Quad { uv_scale: 0.125, ..quad([0, 0, 40, 40], 0.5, near) },
+            quad([48, 48, 55, 55], 0.5, far),
+        ];
+        let layout = feedback::FeedbackLayout::default();
+        let build_scene = |table: &helio_mats::MaterialTextureTable| {
+            let bindings = table.bindings();
+            Scene::new(
+                Gpu { device: gpu.device.clone(), queue: gpu.queue.clone() },
+                false,
+                &quads,
+                layout,
+                feedback::FeedbackConfig::default(),
+                Some(Inputs {
+                    views: bindings.texture_views[..SLOTS].iter().map(|view| (*view).clone()).collect(),
+                    demand: demand.clone(),
+                    params: bindings.feedback.clone(),
+                }),
+            )
+        };
+        let mut scene = build_scene(&table);
+        let mut bound: Vec<Option<wgpu::Texture>> = (0..SLOTS)
+            .map(|slot| textures.read().unwrap().texture(slot as u32).cloned())
+            .collect();
+
+        let encoding = DemandEncoding { unseen: UNSEEN, bias: BIAS as i32 };
+        let mut feedback = TextureDemandFeedback::new("frame path test", encoding);
+        let mut first_report: Option<Vec<(u32, u8)>> = None;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut frames = 0u64;
+        while width_at(&textures, far) == 512 {
+            assert!(Instant::now() < deadline, "the far texture never trimmed after {frames} frames");
+            frames += 1;
+            // What the last finished copy measured goes to the residency, as the
+            // materials' derivation does before the frame draws.
+            let measured: Option<Vec<(u32, u8, u32)>> = feedback.poll().map(|entries| {
+                entries.iter().map(|entry| (entry.slot, entry.needed_mip, entry.generation)).collect()
+            });
+            if let Some(entries) = &measured {
+                if first_report.is_none() && !entries.is_empty() {
+                    first_report = Some(entries.iter().map(|(slot, mip, _)| (*slot, *mip)).collect());
+                }
+                let entries: Vec<_> = entries
+                    .iter()
+                    .map(|(slot, mip, generation)| helio_component::texture_demand::DemandEntry {
+                        slot: *slot,
+                        generation: *generation,
+                        needed_mip: *mip,
+                    })
+                    .collect();
+                helio_component::texture_demand::submit(&mirror, &entries);
+            }
+            // A render: the table counts it and points the pass at a texel.
+            table.begin_feedback(&queue);
+            refresh(&mut table);
+            // A trimmed texture is another view in the same slot: the test's pass
+            // binds the table's views, so it is made again over them.
+            let now: Vec<Option<wgpu::Texture>> = (0..SLOTS)
+                .map(|slot| textures.read().unwrap().texture(slot as u32).cloned())
+                .collect();
+            if now != bound {
+                scene = build_scene(&table);
+                bound = now;
+            }
+            let origin = table.bindings().feedback_origin;
+            assert!(feedback::is_active(origin), "every render runs at the default period");
+            let mut encoder = device.create_command_encoder(&Default::default());
+            feedback.record(&device, &queue, &mut encoder, &demand, live_slots(&mirror), &mirror);
+            scene.encode(&mut encoder, origin);
+            queue.submit([encoder.finish()]);
+            feedback.after_submit();
+            device.poll(wgpu::PollType::Poll).unwrap();
+            finish_uploads(&queue, &textures);
+            reconcile_detail(&mirror);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The first measurement named the near texture at its finest level and the
+        // far one many levels coarser, and never the texture nothing draws.
+        let report = first_report.expect("a measurement arrived before the trim");
+        let mip = |slot: u32| report.iter().find(|(s, _)| *s == slot).map(|(_, mip)| *mip);
+        assert_eq!(mip(near), Some(0), "{report:?}");
+        assert_eq!(mip(far), Some(6), "{report:?}");
+        assert_eq!(mip(unseen), None, "{report:?}");
+        // The far texture was trimmed in its own slot to the coarse tier (128
+        // texels, level 2: the floor), the near one is still at full detail, and
+        // so is the texture no view named.
+        assert_eq!(width_at(&textures, far), 128, "the coarse tier, in the same slot");
+        assert_eq!(width_at(&textures, near), 512);
+        assert_eq!(width_at(&textures, unseen), 512, "a texture nothing named is left alone");
+        eprintln!("frame path: far trimmed after {frames} frames; the first report {report:?}");
+    }
 }

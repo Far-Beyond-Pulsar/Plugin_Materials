@@ -44,10 +44,12 @@ pub use radiant::{
     graph_source, register_graph_source, RadiantGraphRegistry, compose_program, ProgramRole,
     RadiantShaderKey, RadiantTemplate, RadiantTemplateRegistry, SharedTemplateRegistry,
 };
+pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};
 pub use row::{MaterialRow, MATERIALS};
 pub use shader::{
     apply_webgpu_decal_bindings, apply_webgpu_material_bindings, declared_demand_binding,
-    inline_texture_demand, without_texture_demand,
+    inline_texture_demand, try_explicit_gradients, try_without_texture_demand, without_texture_demand,
+    ShaderPatternError,
     route_graph_texture_samples,
     MATERIAL_ROW_SNIPPET,
     MATERIAL_SNIPPETS, MATERIAL_SURFACE_SNIPPET, TEXTURE_DEMAND_SNIPPET, TEXTURE_FEEDBACK_SNIPPET, SPECULAR_AA, SPECULAR_AA_MARKER,

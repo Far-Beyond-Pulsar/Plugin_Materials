@@ -26,7 +26,10 @@
 
 pub mod cost;
 mod settings;
-pub use settings::{specular_aa, SPECULAR_AA_SETTINGS};
+pub use settings::{
+    specular_aa, texture_feedback_config, texture_feedback_layout, texture_feedback_ring_depth,
+    SPECULAR_AA_SETTINGS, TEXTURE_FEEDBACK_SETTINGS,
+};
 
 use std::sync::{Arc, RwLock};
 
@@ -99,6 +102,7 @@ impl Feature for MaterialsFeature {
                         build.env.setting::<GpuMirrorHandle>(),
                         build.env.setting::<MaterialSampler>(),
                         build.env.setting::<TextureDemandPort>(),
+                        build.env.setting::<helio_mats::FeedbackLayout>().copied().unwrap_or_default(),
                     );
                     build.graph.add_frame_input_publisher(Box::new(table));
                     Ok(())
@@ -131,12 +135,13 @@ impl SceneMaterialTextures {
         scene: Option<&GpuMirrorHandle>,
         sampler: Option<&MaterialSampler>,
         demand: Option<&TextureDemandPort>,
+        layout: helio_mats::FeedbackLayout,
     ) -> Self {
         Self {
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
             features: device.features(),
-            table: MaterialTextureTable::new(device, queue, sampler, demand),
+            table: MaterialTextureTable::new(device, queue, sampler, demand).with_feedback_layout(layout),
         }
     }
 }
@@ -147,8 +152,9 @@ impl FrameInputPublisher for SceneMaterialTextures {
     }
 
     fn update(&mut self, ctx: &FrameInputContext<'_>) -> helio_core::Result<()> {
-        // Which texel of each block the kinds' feedback passes sample this frame.
-        self.table.set_feedback_frame(ctx.queue, ctx.frame_num);
+        // Which texel of each block the kinds' feedback passes sample in this
+        // render (the table counts its own renders, not the host's frames).
+        self.table.begin_feedback(ctx.queue);
         if let Some(scene) = &self.scene {
             let rows = scene
                 .store()

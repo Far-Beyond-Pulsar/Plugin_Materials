@@ -46,6 +46,13 @@ pub fn input_defaults(kind: &str) -> &'static [(&'static str, &'static [f64])] {
             ("scale", &[1.0, 1.0]),
             ("rotation", &[0.0]),
         ],
+        // A division or a remainder by the type's zero is infinite or undefined, and the compiler
+        // rejects it where both sides are constants: the neutral operand is 1.
+        "divide" | "modulo" => &[("b", &[1.0])],
+        // `pow(base, 1)` is the base; the exponent's zero would make every base 1.
+        "pow" => &[("exponent", &[1.0])],
+        // The zero vector has no direction: the default points along +Z.
+        "normalize" => &[("v", &[0.0, 0.0, 1.0])],
         _ => &[],
     }
 }

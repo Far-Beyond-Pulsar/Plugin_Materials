@@ -25,16 +25,34 @@ use crate::{
 /// reset it). A renderer without a port has a table that keeps its buffer to
 /// itself: the kinds' feedback passes write to it and nobody reads.
 ///
-/// The feedback passes run on some frames only ([`crate::feedback::PERIOD`]);
+/// The feedback passes run on some frames only (`FeedbackConfig::period`);
 /// the port says which frames wrote the buffer, so the host copies and resets
 /// it once per measurement and never reads a frame's emptiness as demand.
+///
+/// It also carries the live feedback settings
+/// ([`Self::set_config`], [`crate::feedback::FeedbackConfig`]): the host
+/// writes them when the project's settings change, the table reads them once a
+/// render.
 #[derive(Clone, Default)]
 pub struct TextureDemandPort {
     buffer: Arc<Mutex<Option<wgpu::Buffer>>>,
     measurements: Arc<std::sync::atomic::AtomicU64>,
+    config: Arc<std::sync::RwLock<crate::feedback::FeedbackConfig>>,
 }
 
 impl TextureDemandPort {
+    /// The feedback settings the table runs with from its next render.
+    pub fn set_config(&self, config: crate::feedback::FeedbackConfig) {
+        if let Ok(mut held) = self.config.write() {
+            *held = config.clamped();
+        }
+    }
+
+    /// The feedback settings in force.
+    pub fn config(&self) -> crate::feedback::FeedbackConfig {
+        self.config.read().map(|held| *held).unwrap_or_default()
+    }
+
     /// The current table's demand buffer, once a table has been built.
     pub fn buffer(&self) -> Option<wgpu::Buffer> {
         self.buffer.lock().ok()?.clone()
@@ -91,14 +109,21 @@ pub fn create_demand_buffer(device: &wgpu::Device, slots: usize) -> wgpu::Buffer
     demand
 }
 
-/// A feedback-parameters buffer for frame 0 ([`crate::feedback::TextureFeedbackParams`]):
-/// what a table owns, and what a host that binds the materials' shaders without
-/// a table (a test) binds.
+/// A feedback-parameters buffer holding the first run's
+/// ([`crate::feedback::TextureFeedbackParams`]) at the default layout and
+/// settings: what a table owns, and what a host that binds the materials'
+/// shaders without a table (a test) binds.
 pub fn create_feedback_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     use wgpu::util::DeviceExt;
+    let layout = crate::feedback::FeedbackLayout::default();
+    let config = crate::feedback::FeedbackConfig::default();
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Material texture feedback parameters"),
-        contents: bytemuck::bytes_of(&crate::feedback::TextureFeedbackParams::for_sample(0)),
+        contents: bytemuck::bytes_of(&crate::feedback::TextureFeedbackParams::new(
+            crate::feedback::origin(config.pattern, layout.divisor, 0),
+            layout,
+            config,
+        )),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     })
 }
@@ -125,6 +150,16 @@ pub struct MaterialTextureTable {
     /// [`crate::feedback::TextureFeedbackParams`]) and the origin they hold.
     feedback: wgpu::Buffer,
     feedback_origin: [u32; 2],
+    /// Which renders run the feedback passes, and the texel they sample
+    /// ([`Self::begin_feedback`]).
+    clock: crate::feedback::FeedbackClock,
+    /// What the graph was built with ([`Self::with_feedback_layout`]).
+    layout: crate::feedback::FeedbackLayout,
+    /// The settings the host last handed over ([`TextureDemandPort::config`]);
+    /// the default without a port.
+    port: Option<TextureDemandPort>,
+    /// The parameters the buffer holds (written again only when they change).
+    written: crate::feedback::TextureFeedbackParams,
     /// Feedback passes that drew, counted for the host (see [`TextureDemandPort`]).
     drawn: Arc<std::sync::atomic::AtomicU64>,
     /// One entry per slot; never resized, so the views' addresses are
@@ -202,7 +237,23 @@ impl MaterialTextureTable {
             texture_data: None,
             demand,
             feedback,
-            feedback_origin: crate::feedback::origin(0),
+            feedback_origin: crate::feedback::origin(
+                crate::feedback::SamplePattern::default(),
+                crate::feedback::DECIMATE,
+                0,
+            ),
+            clock: Default::default(),
+            layout: Default::default(),
+            port: port.cloned(),
+            written: crate::feedback::TextureFeedbackParams::new(
+                crate::feedback::origin(
+                    crate::feedback::SamplePattern::default(),
+                    crate::feedback::DECIMATE,
+                    0,
+                ),
+                Default::default(),
+                Default::default(),
+            ),
             drawn: port.map(TextureDemandPort::counter).unwrap_or_default(),
             slots: vec![None; binding.max_textures],
             view_refs: Vec::with_capacity(binding.max_textures),
@@ -300,20 +351,29 @@ impl MaterialTextureTable {
         true
     }
 
-    /// Points the feedback pass at the texel of each block it samples in frame
-    /// `frame` (`crate::feedback::origin_of_frame`): writes the parameters its
-    /// guard reads (16 bytes, in the frames it runs in) and moves the origin the
-    /// pass's viewport follows ([`MaterialTextureBindings::feedback_origin`]),
-    /// which is [`crate::feedback::INACTIVE`] in the frames it does not run in.
-    pub fn set_feedback_frame(&mut self, queue: &wgpu::Queue, frame: u64) {
-        let origin = crate::feedback::origin_of_frame(frame);
-        if crate::feedback::is_active(origin) && origin != self.feedback_origin {
-            let params = crate::feedback::TextureFeedbackParams {
-                origin,
-                decimate: crate::feedback::DECIMATE,
-                _pad: 0,
-            };
-            queue.write_buffer(&self.feedback, 0, bytemuck::bytes_of(&params));
+    /// The table of a graph built with `layout` (the feedback passes' resolution,
+    /// and whether they run at all: [`crate::feedback::FeedbackLayout`]).
+    pub fn with_feedback_layout(mut self, layout: crate::feedback::FeedbackLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// Counts one render and points the feedback pass at the texel of each block
+    /// it samples in it ([`crate::feedback::FeedbackClock`]): writes the
+    /// parameters its guard reads (32 bytes, in the renders it runs in, when
+    /// they changed) and moves the origin the pass's viewport follows
+    /// ([`MaterialTextureBindings::feedback_origin`]), which is
+    /// [`crate::feedback::INACTIVE`] in the renders it does not run in. The
+    /// counter is the table's own: a host's frame number is not read.
+    pub fn begin_feedback(&mut self, queue: &wgpu::Queue) {
+        let config = self.port.as_ref().map(TextureDemandPort::config).unwrap_or_default();
+        let origin = self.clock.advance(self.layout, config);
+        if crate::feedback::is_active(origin) {
+            let params = crate::feedback::TextureFeedbackParams::new(origin, self.layout, config);
+            if params != self.written {
+                queue.write_buffer(&self.feedback, 0, bytemuck::bytes_of(&params));
+                self.written = params;
+            }
         }
         self.feedback_origin = origin;
     }
@@ -321,7 +381,7 @@ impl MaterialTextureTable {
     /// What the feedback passes of this frame count their draws in
     /// ([`crate::feedback::FeedbackFrame`]), published beside the table.
     pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame<'_> {
-        crate::feedback::FeedbackFrame::new(&self.drawn)
+        crate::feedback::FeedbackFrame::new(&self.drawn, self.layout)
     }
 
     /// The table as drawers bind it: every slot, or where the device binds

@@ -994,6 +994,32 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             .collect();
         eprintln!("  words after one frame, {}: {:?}", candidate.name(), &words[1..5]);
     }
+    // Cadence: the low-resolution pass every frame against every second frame,
+    // alternated (so thermal and clock drift hit both alike), as per-frame GPU
+    // times. Every second frame costs the pass twice, on the frames it runs in: a
+    // spike of the pass's whole cost; every frame costs it the same each frame.
+    {
+        let mut runs: [Vec<f64>; 2] = Default::default();
+        for _ in 0..ROUNDS {
+            for (index, period) in [1usize, 2].into_iter().enumerate() {
+                for i in 0..2 * FRAMES {
+                    let candidate = if i % period == 0 { Candidate::LowResAtomics } else { Candidate::Baseline };
+                    runs[index].push(frame(candidate));
+                }
+            }
+        }
+        for (period, times) in [1, 2].into_iter().zip(&runs) {
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let deviation = (times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / times.len() as f64).sqrt();
+            let max = times.iter().cloned().fold(f64::MIN, f64::max);
+            let mut sorted = times.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
+            eprintln!(
+                "  cadence every {period} frame(s): mean {mean:.3} ms, std dev {deviation:.3}, p99 {p99:.3}, max {max:.3}"
+            );
+        }
+    }
     let mut totals = vec![Vec::<f64>::new(); candidates.len()];
     for _ in 0..ROUNDS {
         for (index, candidate) in candidates.iter().enumerate() {

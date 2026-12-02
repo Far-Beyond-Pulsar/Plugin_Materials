@@ -508,8 +508,12 @@ fn adapt_graph_wgsl(generated: &str, textures: TextureSource) -> Result<String, 
         .find('{')
         .map(|offset| entry + offset)
         .ok_or_else(|| "malformed PSGC fragment entry point".to_string())?;
+    // `camera_pos` is the drawer's view position (`MaterialInput::view_position`, as
+    // `world_pos` is its world position). `MaterialInput` carries no object transform, so
+    // `object_pos` is the world origin until a drawer provides the object's position: see
+    // the N-6 issue in `.agents/TEXTURE_STREAMING_PLAN.md`.
     let mut replacement = String::from(
-        "fn pulsar_material_graph(material: GpuMaterial, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;",
+        "fn pulsar_material_graph(material: GpuMaterial, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;\n    let camera_pos = input.view_position;\n    let object_pos = vec3<f32>(0.0);",
     );
     if chains_gradients {
         // `explicit_gradients` reads these as `material_duv_dx` / `_dy`.

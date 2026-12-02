@@ -10,6 +10,12 @@
 //! (`engine_backend::scene::texture_demand_feedback`): read back what the last
 //! frames measured and submit it to the texture residency, then copy the frame
 //! just drawn and reset the buffer for the one about to be.
+//!
+//! The same part is the reader of the live feedback settings
+//! (`materials_component::TEXTURE_FEEDBACK_SETTINGS`): a [`pulsar_settings::project::Watch`]
+//! on the group's owner tells the derivation, with one atomic load a frame,
+//! that something changed, and only then are the values read and handed to the
+//! table through the port ([`FeedbackSettings`]).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -29,6 +35,65 @@ pub(crate) const ENCODING: DemandEncoding = DemandEncoding {
     unseen: helio_mats::TEXTURE_DEMAND_UNSEEN,
     bias: helio_mats::TEXTURE_DEMAND_BIAS,
 };
+
+/// The live feedback settings, read when the project changes them.
+pub(crate) struct FeedbackSettings {
+    watch: pulsar_settings::project::Watch,
+    /// How many times the values were read from the database (the first read
+    /// and one per change).
+    reads: u64,
+}
+
+/// What a read of the settings gives: the table's live values and the host's
+/// readback ring depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FeedbackValues {
+    pub config: helio_mats::FeedbackConfig,
+    pub ring_depth: usize,
+}
+
+impl FeedbackSettings {
+    pub(crate) fn new(config: &engine_state::settings::ConfigManager) -> Self {
+        Self {
+            watch: pulsar_settings::project::Watch::new(
+                config,
+                materials_component::TEXTURE_FEEDBACK_SETTINGS.key,
+            ),
+            reads: 0,
+        }
+    }
+
+    /// The values, when the project changed them since the last call (and the
+    /// first time): one atomic load otherwise.
+    pub(crate) fn poll(
+        &mut self,
+        read: impl FnOnce() -> helio_settings_resolved::Resolved,
+    ) -> Option<FeedbackValues> {
+        if !self.watch.take() {
+            return None;
+        }
+        self.reads += 1;
+        let settings = read();
+        Some(FeedbackValues {
+            config: materials_component::texture_feedback_config(&settings),
+            ring_depth: materials_component::texture_feedback_ring_depth(&settings),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads
+    }
+}
+
+use helio::helio_settings as helio_settings_resolved;
+
+/// The project's feedback values now.
+fn resolved() -> helio_settings_resolved::Resolved {
+    engine_backend::subsystems::render::helio_renderer::project_settings::resolved(
+        &materials_component::TEXTURE_FEEDBACK_SETTINGS,
+    )
+}
 
 /// One renderer's part: its demand port.
 pub(crate) struct MaterialsHostPart {
@@ -56,10 +121,10 @@ impl RenderHostPart for MaterialsHostPart {
         mirror: &GpuMirrorHandle,
     ) -> Vec<Box<dyn SceneDerivation>> {
         vec![Box::new(TextureDemand {
-            port: self.port.clone(),
             copied: 0,
             mirror: mirror.clone(),
-            feedback: TextureDemandFeedback::new("Material texture demand readback", ENCODING),
+            live: LiveFeedback::new(self.port.clone()),
+            settings: FeedbackSettings::new(engine_state::settings::global_config()),
         })]
     }
 
@@ -74,12 +139,48 @@ impl RenderHostPart for MaterialsHostPart {
 
 /// The derivation that runs the feedback each frame, before the graph draws.
 struct TextureDemand {
-    port: TextureDemandPort,
-    /// The port's measurement count at the last copy: a frame without feedback passes
-    /// (`helio_mats::feedback::PERIOD`) wrote nothing, and is not copied.
+    /// The port's measurement count at the last copy: a frame without feedback
+    /// passes drawing (not a render they run in, no pass in the preset, a pipeline
+    /// still compiling, nothing to draw) wrote nothing, and is not copied.
     copied: u64,
     mirror: GpuMirrorHandle,
+    live: LiveFeedback,
+    settings: FeedbackSettings,
+}
+
+/// What a change of the project's feedback settings reaches: the port (the
+/// table's live values) and the readback ring.
+struct LiveFeedback {
+    port: TextureDemandPort,
     feedback: TextureDemandFeedback,
+    /// The readback ring depth `feedback` was made with (`None` until the
+    /// settings were read).
+    ring_depth: Option<usize>,
+}
+
+impl LiveFeedback {
+    fn new(port: TextureDemandPort) -> Self {
+        Self {
+            port,
+            feedback: TextureDemandFeedback::new("Material texture demand readback", ENCODING),
+            ring_depth: None,
+        }
+    }
+
+    /// Applies a change: the table's live values through the port, and a ring of
+    /// the new depth (the measurements in flight in the old one are dropped:
+    /// the next run measures again).
+    fn apply(&mut self, values: FeedbackValues) {
+        self.port.set_config(values.config);
+        if self.ring_depth != Some(values.ring_depth) {
+            self.feedback = TextureDemandFeedback::with_ring_depth(
+                "Material texture demand readback",
+                ENCODING,
+                values.ring_depth,
+            );
+            self.ring_depth = Some(values.ring_depth);
+        }
+    }
 }
 
 impl SceneDerivation for TextureDemand {
@@ -92,18 +193,23 @@ impl SceneDerivation for TextureDemand {
         ctx: &SceneDerivationContext<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) -> SceneDerivationOutput {
+        if let Some(values) = self.settings.poll(resolved) {
+            self.live.apply(values);
+        }
         // The residency learns first what the last finished copy measured
-        // (its report is the residency's own to log).
-        let _ = self.feedback.poll_and_submit(&self.mirror);
-        let Some(demand) = self.port.buffer() else {
+        // (its report is the residency's own to log). A copy exists only for a
+        // frame a feedback pass drew in, so a frame that measured nothing
+        // submits nothing and does not tick the feedback clock.
+        let _ = self.live.feedback.poll_and_submit(&self.mirror);
+        let Some(demand) = self.live.port.buffer() else {
             return SceneDerivationOutput::default();
         };
-        let measured = self.port.measurements();
+        let measured = self.live.port.measurements();
         if measured == self.copied {
             return SceneDerivationOutput::default();
         }
         let slots = live_slots(&self.mirror);
-        let recorded = self.feedback.record(
+        let recorded = self.live.feedback.record(
             ctx.device,
             ctx.queue,
             encoder,
@@ -121,6 +227,92 @@ impl SceneDerivation for TextureDemand {
     }
 
     fn after_submit(&mut self) {
-        self.feedback.after_submit();
+        self.live.feedback.after_submit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_state::settings::{ConfigManager, NS_PROJECT};
+
+    /// The project's `texture_feedback` owner, registered from the group the
+    /// way the editor's project settings do (`pulsar_settings::project::rendering`).
+    fn config_with_the_owner() -> ConfigManager {
+        let config = ConfigManager::new();
+        let mut schema = engine_state::settings::NamespaceSchema::new("Texture Feedback", "test");
+        for setting in materials_component::TEXTURE_FEEDBACK_SETTINGS.settings {
+            let default = pulsar_settings::project::rendering::config_value(&setting.default);
+            schema = schema.setting(setting.key, engine_state::settings::SchemaEntry::new("", default));
+        }
+        config
+            .register(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key, schema)
+            .expect("registers");
+        config
+    }
+
+    fn resolved_from(config: &ConfigManager) -> helio_settings_resolved::Resolved {
+        materials_component::TEXTURE_FEEDBACK_SETTINGS.resolve(|key| {
+            config
+                .get(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key, key)
+                .ok()
+                .and_then(pulsar_settings::project::rendering::helio_value)
+        })
+    }
+
+    #[test]
+    fn the_host_ring_depth_default_is_the_hosts() {
+        let defaults = materials_component::TEXTURE_FEEDBACK_SETTINGS.defaults();
+        assert_eq!(
+            materials_component::texture_feedback_ring_depth(&defaults),
+            engine_backend::scene::texture_demand_feedback::DEMAND_RING
+        );
+    }
+
+    /// The hot path: the settings are read when they change, never per frame.
+    #[test]
+    fn twenty_thousand_frames_read_the_database_once_and_a_change_reads_it_once_more() {
+        let config = config_with_the_owner();
+        let mut settings = FeedbackSettings::new(&config);
+        let first = settings.poll(|| resolved_from(&config));
+        assert_eq!(
+            first.map(|values| values.config),
+            Some(helio_mats::FeedbackConfig::default()),
+            "the first frame reads the saved values"
+        );
+        for _ in 0..20_000 {
+            assert!(settings.poll(|| panic!("read the database on an idle frame")).is_none());
+        }
+        assert_eq!(settings.reads(), 1);
+        config
+            .owner_handle(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key)
+            .expect("registered")
+            .set("period_frames", 4.0_f64)
+            .expect("set");
+        let changed = settings.poll(|| resolved_from(&config)).expect("a change is read");
+        assert_eq!(changed.config.period, 4);
+        assert!(settings.poll(|| panic!("read twice")).is_none());
+        assert_eq!(settings.reads(), 2);
+    }
+
+    #[test]
+    fn a_change_of_the_ring_depth_makes_a_ring_of_that_depth_and_the_port_gets_the_live_values() {
+        let port = TextureDemandPort::default();
+        let mut live = LiveFeedback::new(port.clone());
+        let values = FeedbackValues {
+            config: helio_mats::FeedbackConfig {
+                period: 3,
+                pattern: helio_mats::SamplePattern::Raster,
+                depth_epsilon: 1.0e-4,
+                depth_slope_scale: 1.0,
+            },
+            ring_depth: 7,
+        };
+        live.apply(values);
+        assert_eq!(port.config(), values.config);
+        assert_eq!(live.ring_depth, Some(7));
+        assert_eq!(live.feedback.ring_depth(), 7);
+        live.apply(FeedbackValues { ring_depth: 2, ..values });
+        assert_eq!((live.ring_depth, live.feedback.ring_depth()), (Some(2), 2));
     }
 }

@@ -723,7 +723,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            compiled.contains("vec4<f32>((node_sample_0_result).rgb, (8))"),
+            compiled.contains("vec4<f32>((node_sample_0_result).rgb, (f32(8)))"),
             "{compiled}"
         );
         assert!(materials_component::graph::emits(&graph));
