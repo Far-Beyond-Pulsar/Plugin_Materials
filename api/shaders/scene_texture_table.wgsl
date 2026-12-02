@@ -3,8 +3,21 @@
 // a texture through these functions and no other text names `scene_textures`: the
 // materials' `sample_texture` and a graph's reads (`material_graph_sample*`), the
 // meshes' drawers, the virtual geometry's alpha masks, voxels, sprites, decals,
-// cables and the UI. What a texture handle becomes (today the slot it names, so the
-// read is an index of the table) is decided here, once.
+// cables and the UI.
+//
+// What a row holds is a texture HANDLE (SceneDB `texture_entry`: a virtual id of 24
+// bits and a generation of 8), never a position in the bound array. This file is the
+// only place that turns one into texels, and does it in one extra fetch:
+//
+//   handle -> entry (`scene_texture_entries`, two words per id: physical slot,
+//             generation, first level, sampler class, mode, payload)
+//          -> physical slot -> the bound table at that slot.
+//
+// An id whose entry holds no texture (evicted, or its first upload is not whole), a
+// handle whose generation is not the entry's (its id was released and maybe reused)
+// and an id past the entry table all read physical slot 0, the white fallback: never
+// another texture, never out of bounds. The entry is fetched without a branch, so a
+// read stays in uniform control flow.
 //
 // A reader includes this and the `texture_demand` snippet (the sampling functions note
 // what they read there; a shading pass lowers the note to nothing,
@@ -12,50 +25,104 @@
 //   `//!declare scene_texture_table(group, first_binding)`
 // which `MaterialBindingConfig::lower_scene_texture_table` replaces with
 // `scene_sampler`, `scene_textures` (a binding array, or one binding per texture on
-// a device without them) and `SCENE_TEXTURE_CAPACITY`: the declarations are
-// generated, never written by a kind.
+// a device without them), `scene_texture_entries`, `SCENE_TEXTURE_CAPACITY` and the
+// handle and entry constants (SceneDB's `texture_entry::wgsl_constants`, the one copy
+// of the layout): the declarations are generated, never written by a kind.
 //
-// Two layers:
+// Three layers:
 //   `scene_texture_sample`, `_sample_level`, `_sample_grad`: read and note the mip
 //   read. `scene_texture_extent` and `scene_texture_valid` answer about a handle.
 //   `scene_texture_read`, `_read_level`, `_read_grad`: the same read, noting
 //   nothing, for a stage that shares a module with a recording stage and must not
 //   touch the demand buffer (the voxel terrain's shading entries beside its
 //   `scene_demand`). Nothing else reads without noting.
+//   `scene_texture_slot_*`: the four statements that name `scene_textures`, taking
+//   the PHYSICAL slot an entry gave.
 //
 // A device without binding arrays gets the table as one binding per texture; the
-// four functions below that name `scene_textures` (`scene_texture_read*`,
-// `scene_texture_extent`) are then rewritten into a `switch` on the handle by the one
-// generator (`lower_scene_texture_table`), which is why they are the only text that
-// touches the table and why their bodies are exactly one statement.
+// four `scene_texture_slot_*` functions are then rewritten into a `switch` on the
+// physical slot by the one generator (`lower_scene_texture_table`), which is why they
+// are the only text that touches the table and why their bodies are exactly one
+// statement.
 
-// Whether `handle` names a slot of the table (`NONE` and anything past it do not).
+// What a handle's entry says now.
+struct SceneTextureEntry {
+    // The slot of the bound table (0: the fallback).
+    physical: u32,
+    // The first level of the full chain the bound texture holds: a level counted from
+    // the bound view's first level plus this is the level of the whole chain.
+    first_level: u32,
+    // The handle names the id's current texture identity (not released since, and
+    // the id exists). A named id with physical 0 is a texture without video memory.
+    named: bool,
+}
+
+// The entry of `handle`.
+fn scene_texture_entry(handle: u32) -> SceneTextureEntry {
+    let id = handle & TEXTURE_HANDLE_ID_MASK;
+    let count = arrayLength(&scene_texture_entries);
+    let words = scene_texture_entries[min(id, count - 1u)];
+    let physical = words.x & TEXTURE_ENTRY_PHYSICAL_MASK;
+    let named = id < count
+        && ((words.x >> TEXTURE_ENTRY_GENERATION_SHIFT) & 0xFFu) == (handle >> TEXTURE_HANDLE_GENERATION_SHIFT);
+    let bound = named && physical < SCENE_TEXTURE_CAPACITY;
+    return SceneTextureEntry(
+        select(0u, physical, bound),
+        select(0u, words.y & TEXTURE_ENTRY_FIRST_LEVEL_MASK, bound),
+        named,
+    );
+}
+
+// Whether `handle` names an id of the table (`NONE` and anything past the entries do
+// not). A released or evicted texture is valid and reads white.
 fn scene_texture_valid(handle: u32) -> bool {
-    return handle < SCENE_TEXTURE_CAPACITY;
+    return (handle & TEXTURE_HANDLE_ID_MASK) < arrayLength(&scene_texture_entries);
 }
 
-// Width and height of the texture `handle` names (its bound view's first level; no
-// level count: GLES has no `textureQueryLevels`, and the host clamps the level to the
-// chain anyway).
+// ── The statements that name the table (physical slots) ─────────────────────
+
+// Width and height of the texture bound at physical slot `slot` (its first resident
+// level; no level count: GLES has no `textureQueryLevels`, and the host clamps the
+// level to the chain anyway).
+fn scene_texture_slot_extent(slot: u32) -> vec2<u32> {
+    return textureDimensions(scene_textures[slot]);
+}
+
+// Implicit derivatives: a fragment stage.
+fn scene_texture_slot_read(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(scene_textures[slot], scene_sampler, uv);
+}
+
+// An explicit level.
+fn scene_texture_slot_read_level(slot: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    return textureSampleLevel(scene_textures[slot], scene_sampler, uv, level);
+}
+
+// Explicit gradients: any stage.
+fn scene_texture_slot_read_grad(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(scene_textures[slot], scene_sampler, uv, dx, dy);
+}
+
+// ── Reads by handle that note nothing ───────────────────────────────────────
+
+// Width and height of the texture `handle` names.
 fn scene_texture_extent(handle: u32) -> vec2<u32> {
-    return textureDimensions(scene_textures[handle]);
+    return scene_texture_slot_extent(scene_texture_entry(handle).physical);
 }
-
-// ── Reads that note nothing ─────────────────────────────────────────────────
 
 // Implicit derivatives: a fragment stage.
 fn scene_texture_read(handle: u32, uv: vec2<f32>) -> vec4<f32> {
-    return textureSample(scene_textures[handle], scene_sampler, uv);
+    return scene_texture_slot_read(scene_texture_entry(handle).physical, uv);
 }
 
 // An explicit level.
 fn scene_texture_read_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
-    return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level);
+    return scene_texture_slot_read_level(scene_texture_entry(handle).physical, uv, level);
 }
 
 // Explicit gradients: any stage.
 fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    return textureSampleGrad(scene_textures[handle], scene_sampler, uv, dx, dy);
+    return scene_texture_slot_read_grad(scene_texture_entry(handle).physical, uv, dx, dy);
 }
 
 // ── Reads that note the mip they read (`texture_demand.wgsl`) ───────────────
@@ -63,18 +130,27 @@ fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f
 // Implicit derivatives: a fragment stage. The footprint noted is the one the
 // texture unit is given (`dpdx(uv)`, `dpdy(uv)`).
 fn scene_texture_sample(handle: u32, uv: vec2<f32>) -> vec4<f32> {
-    texture_demand_note(handle, uv, dpdx(uv), dpdy(uv));
-    return scene_texture_read(handle, uv);
+    let entry = scene_texture_entry(handle);
+    texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));
+    return scene_texture_slot_read(entry.physical, uv);
 }
 
 // An explicit level (`textureSampleLevel`).
 fn scene_texture_sample_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
-    texture_demand_note_level(handle, level);
-    return scene_texture_read_level(handle, uv, level);
+    let entry = scene_texture_entry(handle);
+    texture_demand_note_level(handle, entry, level);
+    return scene_texture_slot_read_level(entry.physical, uv, level);
 }
 
 // Explicit gradients (`textureSampleGrad`).
 fn scene_texture_sample_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    texture_demand_note(handle, uv, dx, dy);
-    return scene_texture_read_grad(handle, uv, dx, dy);
+    let entry = scene_texture_entry(handle);
+    texture_demand_note(handle, entry, uv, dx, dy);
+    return scene_texture_slot_read_grad(entry.physical, uv, dx, dy);
+}
+
+// Notes an explicit level without reading (a stage that only records: the voxel
+// terrain's demand entry notes what its shading entry reads).
+fn scene_texture_note_level(handle: u32, level: f32) {
+    texture_demand_note_level(handle, scene_texture_entry(handle), level);
 }

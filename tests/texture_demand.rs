@@ -181,7 +181,8 @@ impl Gpu {
                 });
             }
         }
-        binding.append_bind_group_entries(&mut entries, first, &view_refs, &sampler);
+        let identity_entries = helio_mats::create_identity_entries(device, view_refs.len().max(1));
+        binding.append_bind_group_entries(&mut entries, first, &view_refs, &sampler, &identity_entries);
         binding.append_demand_bind_group_entry(&mut entries, first, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -509,12 +510,13 @@ fn quads_record_exactly_the_level_they_read() {
 }
 
 #[test]
-fn the_fallback_slot_is_noted_but_names_no_texture_to_the_host() {
+fn the_fallback_id_records_nothing_and_names_no_texture_to_the_host() {
     each_mode("fallback slot", |gpu, bindless| {
-        // Slot 0 is a real read of the white texture; the host ignores it (the
-        // residency has no texture there), so the shader need not skip it.
+        // Handle 0 is the fallback id: a read of it is the white texture, and it records
+        // nothing (the host has no texture at id 0 to ask for a level of), so no word of the
+        // buffer names it.
         let words = gpu.draw(bindless, &[(0, 16)]);
-        assert_ne!(words[0], UNSEEN);
+        assert_eq!(words[0], UNSEEN);
         for word in &words[1..] {
             assert_eq!(*word, UNSEEN);
         }
@@ -531,22 +533,22 @@ fn a_compute_stage_notes_levels_and_bounds_the_slot() {
             &format!(
                 r#"
     // Slot 1: an explicit level 2.7, then a coarser one (the minimum stays).
-    texture_demand_note_level(1u, 2.7);
-    texture_demand_note_level(1u, 5.0);
+    scene_texture_note_level(1u, 2.7);
+    scene_texture_note_level(1u, 5.0);
     // Slot 2: 256 texels, 1/64 of the texture a pixel: 4 texels a pixel, level 2.
-    texture_demand_note(2u, vec2<f32>(0.5), vec2<f32>(1.0 / 64.0, 0.0), vec2<f32>(0.0, 1.0 / 64.0));
+    _ = scene_texture_sample_grad(2u, vec2<f32>(0.5), vec2<f32>(1.0 / 64.0, 0.0), vec2<f32>(0.0, 1.0 / 64.0));
     // Slot 3: finer than the view: -3.2 floors to -4.
-    texture_demand_note_level(3u, -3.2);
+    scene_texture_note_level(3u, -3.2);
     // Slot 4: far finer than the encoding holds: clamped to -16.
-    texture_demand_note_level(4u, -100.0);
+    scene_texture_note_level(4u, -100.0);
     // Slot 5: past anything a word holds: clamped to 30.
-    texture_demand_note_level(5u, 100.0);
+    scene_texture_note_level(5u, 100.0);
     // At and past the table: ignored, nothing is written out of bounds.
-    texture_demand_note_level({capacity}u, 1.0);
-    texture_demand_note_level({past}u, 1.0);
-    texture_demand_note_level(0xffffffffu, 1.0);
+    scene_texture_note_level({capacity}u, 1.0);
+    scene_texture_note_level({past}u, 1.0);
+    scene_texture_note_level(0xffffffffu, 1.0);
     // A zero footprint says nothing.
-    texture_demand_note(6u, vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(0.0));
+    _ = scene_texture_sample_grad(6u, vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(0.0));
 "#,
                 capacity = SLOTS,
                 past = SLOTS + 5,

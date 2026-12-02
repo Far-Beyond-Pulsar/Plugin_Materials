@@ -64,7 +64,6 @@ enable wgpu_binding_array;
 //!use texture_demand
 //!use scene_texture_table
 //!declare scene_texture_table(0, 0)
-@group(0) @binding(2) var<storage, read> entries: array<u32>;
 @group(0) @binding(3) var sampler_1: sampler;
 @group(0) @binding(4) var sampler_2: sampler;
 @group(0) @binding(5) var sampler_3: sampler;
@@ -93,7 +92,7 @@ fn handle_of(vid: u32) -> u32 {
 // Word 0 of the entry the handle names; the fallback (physical 0) where its
 // generation differs from the handle's.
 fn entry_of(handle: u32) -> u32 {
-    let word = entries[(handle & 0xFFFFFFu) * 2u];
+    let word = scene_texture_entries[handle & 0xFFFFFFu].x;
     if ((word >> 16u) & 0xFFu) != (handle >> 24u) {
         return 0u;
     }
@@ -114,14 +113,14 @@ fn combine(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>) -> vec4<f32> 
         textureSample(scene_textures[4], scene_sampler, uv));
 }
 
-// 2. The scene texture table's one read, identity handle.
+// 2. The scene texture table's one read: the entry fetch of phase C is part of it.
 @fragment fn frag_shared(input: Quad) -> @location(0) vec4<f32> {
     let uv = input.uv;
     return combine(
-        scene_texture_sample(1u, uv),
-        scene_texture_sample(2u, uv),
-        scene_texture_sample(3u, uv),
-        scene_texture_sample(4u, uv));
+        scene_texture_sample(handle_of(VID_0), uv),
+        scene_texture_sample(handle_of(VID_1), uv),
+        scene_texture_sample(handle_of(VID_2), uv),
+        scene_texture_sample(handle_of(VID_3), uv));
 }
 
 // 3. The entry fetch, then the table read at the physical slot.
@@ -195,7 +194,7 @@ impl Candidate {
     fn name(self) -> &'static str {
         match self {
             Self::Today => "1. today: textureSample(scene_textures[slot])",
-            Self::Shared => "2. shared read, identity handle",
+            Self::Shared => "2. shared read (entry fetch included)",
             Self::Entry => "3. entry fetch + table read",
             Self::EntrySampler => "4. entry fetch + sampler switch (D2)",
             Self::EntryMode => "5. entry fetch + mode branch (D1)",
@@ -236,16 +235,6 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     let frag = wgpu::ShaderStages::FRAGMENT;
     let mut layout_entries = Vec::new();
     binding.append_layout_entries(&mut layout_entries, 0, frag);
-    layout_entries.push(wgpu::BindGroupLayoutEntry {
-        binding: 2,
-        visibility: frag,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    });
     for extra in 0..EXTRA_SAMPLERS {
         layout_entries.push(wgpu::BindGroupLayoutEntry {
             binding: FIRST_EXTRA_SAMPLER + extra,
@@ -433,11 +422,9 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     queue.write_buffer(&entries, 0, bytemuck::cast_slice(&words));
 
     let mut bind_entries = Vec::new();
-    binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler);
-    bind_entries.push(wgpu::BindGroupEntry {
-        binding: 2,
-        resource: entries.as_entire_binding(),
-    });
+    // The table's own entry binding (2) holds the bench's entries: the shared read and
+    // the hand-written candidates fetch from the same buffer.
+    binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, &entries);
     for (index, extra) in extra.iter().enumerate() {
         bind_entries.push(wgpu::BindGroupEntry {
             binding: FIRST_EXTRA_SAMPLER + index as u32,

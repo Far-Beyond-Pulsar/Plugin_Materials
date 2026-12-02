@@ -21,7 +21,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use engine_backend::scene::texture_demand_feedback::{
-    live_slots, DemandEncoding, TextureDemandFeedback,
+    live_ids, DemandEncoding, TextureDemandFeedback,
 };
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
 use helio_core::{
@@ -30,9 +30,10 @@ use helio_core::{
 use helio_mats::TextureDemandPort;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
-/// How the materials' shaders encode a slot's demand word.
+/// How the materials' shaders encode an id's demand word.
 pub(crate) const ENCODING: DemandEncoding = DemandEncoding {
     unseen: helio_mats::TEXTURE_DEMAND_UNSEEN,
+    vacant: helio_mats::TEXTURE_DEMAND_VACANT_NAMED,
     bias: helio_mats::TEXTURE_DEMAND_BIAS,
 };
 
@@ -137,6 +138,28 @@ impl RenderHostPart for MaterialsHostPart {
     }
 }
 
+/// How many frames an id the scene's texture store released waits before it can name
+/// another texture: longer than a word written for the old texture can still be in
+/// flight, which is the feedback's period (renders between measurements) and its
+/// readback ring, with a margin for the copy and the map. Only ever raised: the store
+/// may be shown by other renderers whose rings are deeper.
+fn raise_id_quarantine(mirror: &GpuMirrorHandle, values: FeedbackValues) {
+    const MARGIN: u32 = 4;
+    let wanted = values
+        .config
+        .period
+        .max(1)
+        .saturating_add(values.ring_depth as u32)
+        .saturating_add(MARGIN);
+    if let Some(store) = mirror.texture_store() {
+        if let Ok(mut store) = store.write() {
+            if store.id_quarantine() < wanted {
+                store.set_id_quarantine(wanted);
+            }
+        }
+    }
+}
+
 /// The derivation that runs the feedback each frame, before the graph draws.
 struct TextureDemand {
     /// The port's measurement count at the last copy: a frame without feedback
@@ -195,6 +218,7 @@ impl SceneDerivation for TextureDemand {
     ) -> SceneDerivationOutput {
         if let Some(values) = self.settings.poll(resolved) {
             self.live.apply(values);
+            raise_id_quarantine(&self.mirror, values);
         }
         // The residency learns first what the last finished copy measured
         // (its report is the residency's own to log). A copy exists only for a
@@ -208,15 +232,8 @@ impl SceneDerivation for TextureDemand {
         if measured == self.copied {
             return SceneDerivationOutput::default();
         }
-        let slots = live_slots(&self.mirror);
-        let recorded = self.live.feedback.record(
-            ctx.device,
-            ctx.queue,
-            encoder,
-            &demand,
-            slots,
-            &self.mirror,
-        );
+        let ids = live_ids(&self.mirror);
+        let recorded = self.live.feedback.record(ctx.device, encoder, &demand, ids);
         if recorded {
             self.copied = measured;
         }

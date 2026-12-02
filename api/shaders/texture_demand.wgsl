@@ -1,11 +1,11 @@
-// Texture demand: the mip each texture-table slot is read at, for the host's
+// Texture demand: the mip each texture is read at, by virtual id, for the host's
 // texture residency (helio-mats `TEXTURE_DEMAND_SNIPPET`).
 // Every read of the scene texture table notes what it reads through this, from
 // inside the table's one read API (`scene_texture_table.wgsl`: `scene_texture_sample*`),
 // so a kind cannot forget; a reader includes both snippets and declares
 // `texture_demand` (`//!declare texture_demand(group, first_binding)`,
-// `MaterialBindingConfig::lower_scene_texture_table`). The note asks the table
-// for the texture's extent (`scene_texture_extent`).
+// `MaterialBindingConfig::lower_scene_texture_table`). The note takes the handle's
+// entry (`scene_texture_entry`) the read already fetched.
 //
 // Which programs record, and where: a shading pass (the G-buffer, forward,
 // transparent, shadow depth) does NOT: a shader with a storage write has side
@@ -18,19 +18,28 @@
 // buffer's shade, decals), which have no early depth to lose and shade
 // visible points only.
 //
-// What mip each texture-table slot is read at, for the host's texture
-// residency (`helio_mats::TEXTURE_DEMAND_*`). The recording reader declares, in
-// the table's bind group, right after `scene_textures`:
-//   `texture_demand`, a read-write array of atomic u32, one word per slot
+// What mip each texture is read at, for the host's texture residency
+// (`helio_mats::TEXTURE_DEMAND_*`). The recording reader declares, in
+// the table's bind group, right after the table's own bindings:
+//   `texture_demand`, a read-write array of atomic u32, one word per VIRTUAL ID
 //   (`MaterialBindingConfig::append_demand_layout_entry`).
 // The host fills every word with `TEXTURE_DEMAND_UNSEEN` before a frame; each
-// read of a slot lowers its word to the finest level any pixel read, as
-// `level + TEXTURE_DEMAND_BIAS`, where `level` is relative to the bound
-// view's first level (the finest the slot holds): negative = the texture is
-// too coarse for the footprint. All passes that record write the one buffer,
-// so the word is the union.
+// read of an id lowers its word to the finest level any pixel read, as
+// `level + TEXTURE_DEMAND_BIAS`, where `level` is ABSOLUTE: counted in the texture's
+// whole chain (the level relative to the bound view's first level, plus the entry's
+// first level), so the host needs no record of what each slot held when the buffer
+// was reset. A word may be negative-biased: a level finer than the chain's own 0 means
+// the texture is too coarse for the footprint. All passes that record write the one
+// buffer, so the word is the union.
 //
-// `TEXTURE_DEMAND_BIAS` is repeated by helio-mats (tested to agree).
+// An id that is named but holds no texture (evicted, or its first upload is not whole)
+// writes `TEXTURE_DEMAND_VACANT_NAMED`: its footprint against the 1 by 1 fallback says
+// nothing about a level, only that a view still names the texture, so the host brings
+// it back. A handle whose generation is not the entry's writes nothing: it is a stale
+// row, and the id may name another texture now.
+//
+// `TEXTURE_DEMAND_BIAS`, `TEXTURE_DEMAND_UNSEEN` and `TEXTURE_DEMAND_VACANT_NAMED` are
+// repeated by helio-mats (tested to agree).
 
 // How much larger a pixel of the recording pass is than a pixel of the frame
 // on each axis: the feedback pass draws at `1 / D` of the frame's resolution,
@@ -40,17 +49,24 @@
 override TEXTURE_DEMAND_FOOTPRINT: f32 = 1.0;
 const TEXTURE_DEMAND_BIAS: i32 = 16;
 const TEXTURE_DEMAND_UNSEEN: u32 = 0xFFFFFFFFu;
+const TEXTURE_DEMAND_VACANT_NAMED: u32 = 0xFFFFFFFEu;
 
-// Records that slot `index` is read with the UV footprint `duv_dx`, `duv_dy`
-// (what the texture unit is given: UV per pixel, along two axes).
-fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {
-    if index >= arrayLength(&texture_demand) {
+// Records that the texture `handle` names (its entry `entry`) is read with the UV
+// footprint `duv_dx`, `duv_dy` (what the texture unit is given: UV per pixel, along
+// two axes).
+fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {
+    let id = handle & TEXTURE_HANDLE_ID_MASK;
+    if !entry.named || id == 0u || id >= arrayLength(&texture_demand) {
         return;
     }
-    // The footprint in texels of the view's first level: WGSL has no
-    // textureQueryLod, and the bound view's dimensions are the slot's first
-    // resident level, the reference the host adds its first-level offset to.
-    let extent = scene_texture_extent(index);
+    if entry.physical == 0u {
+        texture_demand_record_word(id, TEXTURE_DEMAND_VACANT_NAMED);
+        return;
+    }
+    // The footprint in texels of the bound view's first level: WGSL has no
+    // textureQueryLod, and the bound view's dimensions are the texture's first
+    // resident level, the reference the entry's first level is added to.
+    let extent = scene_texture_slot_extent(entry.physical);
     let size = vec2<f32>(extent) * TEXTURE_DEMAND_FOOTPRINT;
     let rho_x = length(duv_dx * size);
     let rho_y = length(duv_dy * size);
@@ -61,7 +77,7 @@ fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec
         return;
     }
     // The finest level a trilinear read touches is floor(log2(rho)).
-    texture_demand_record(index, log2(rho));
+    texture_demand_record(id, log2(rho) + f32(entry.first_level));
 }
 
 // Whether this invocation's reads note. A feedback pass sets it from its guard
@@ -71,27 +87,36 @@ fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec
 // silhouette quad would record a footprint far too small. Everything else notes.
 var<private> texture_demand_live: bool = true;
 
-// Records that slot `index` is read at level `level` of the view (a footprint's
-// log2, or the level a read asks for). The level is clamped to what a word holds,
-// not to the view's chain (the host clamps it to the texture's).
-fn texture_demand_record(index: u32, level: f32) {
+// Lowers id `id`'s word to `word`. Load first: once an id's word has converged the
+// atomic is never issued, which keeps the contention of every pixel hitting one word
+// off the bus.
+fn texture_demand_record_word(id: u32, word: u32) {
     if !texture_demand_live {
         return;
     }
-    let clamped = clamp(floor(level), -f32(TEXTURE_DEMAND_BIAS), 30.0);
-    let word = u32(i32(clamped) + TEXTURE_DEMAND_BIAS);
-    // Load first: once a slot's word has converged the atomic is never issued,
-    // which keeps the contention of every pixel hitting one word off the bus.
-    if word < atomicLoad(&texture_demand[index]) {
-        atomicMin(&texture_demand[index], word);
+    if word < atomicLoad(&texture_demand[id]) {
+        atomicMin(&texture_demand[id], word);
     }
 }
 
-// A read at an explicit level (`textureSampleLevel`).
-fn texture_demand_note_level(index: u32, level: f32) {
-    if index >= arrayLength(&texture_demand) {
+// Records that id `id` is read at the absolute level `level` (a footprint's log2 plus
+// the first level, or the level a read asks for). The level is clamped to what a word
+// holds, not to the texture's chain (the host clamps it to the texture's).
+fn texture_demand_record(id: u32, level: f32) {
+    let clamped = clamp(floor(level), -f32(TEXTURE_DEMAND_BIAS), 30.0);
+    texture_demand_record_word(id, u32(i32(clamped) + TEXTURE_DEMAND_BIAS));
+}
+
+// A read at an explicit level (`textureSampleLevel`), relative to the bound view.
+fn texture_demand_note_level(handle: u32, entry: SceneTextureEntry, level: f32) {
+    let id = handle & TEXTURE_HANDLE_ID_MASK;
+    if !entry.named || id == 0u || id >= arrayLength(&texture_demand) {
         return;
     }
-    texture_demand_record(index, level);
+    if entry.physical == 0u {
+        texture_demand_record_word(id, TEXTURE_DEMAND_VACANT_NAMED);
+        return;
+    }
+    texture_demand_record(id, level + f32(entry.first_level));
 }
 

@@ -235,6 +235,9 @@ struct Inputs {
     views: Vec<wgpu::TextureView>,
     demand: wgpu::Buffer,
     params: wgpu::Buffer,
+    /// The texture entries the handles are read through: the table's own, or identity
+    /// entries where the test binds its views by position.
+    entries: wgpu::Buffer,
 }
 
 /// The frame depth a scene draws into and measures against: a texture of its
@@ -434,12 +437,13 @@ impl Scene {
                 view_formats: &[],
             })
         });
-        let (views, demand, params) = match inputs {
-            Some(inputs) => (inputs.views, inputs.demand, inputs.params),
+        let (views, demand, params, texture_entries) = match inputs {
+            Some(inputs) => (inputs.views, inputs.demand, inputs.params, inputs.entries),
             None => (
                 gpu.slots(),
                 helio_mats::create_demand_buffer(device, SLOTS),
                 helio_mats::create_feedback_buffer(device),
+                helio_mats::create_identity_entries(device, SLOTS),
             ),
         };
         let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
@@ -460,6 +464,7 @@ impl Scene {
             material_textures: &rows,
             texture_views: &view_refs,
             sampler: &sampler,
+            entries: &texture_entries,
             demand: &demand,
             feedback: &params,
             feedback_origin: [0, 0],
@@ -475,7 +480,7 @@ impl Scene {
                 resource: rows.as_entire_binding(),
             },
         ];
-        config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+        config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries);
         config.append_feedback_bind_group_entries(&mut entries, 2, &textures, &depth_view);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -909,6 +914,7 @@ fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) ->
     let views = first.slots();
     let demand = helio_mats::create_demand_buffer(&first.device, SLOTS);
     let params = helio_mats::create_feedback_buffer(&first.device);
+    let entries = helio_mats::create_identity_entries(&first.device, SLOTS);
     let quads = eye_quads();
     let make = |eye: usize| {
         Scene::build(
@@ -917,7 +923,12 @@ fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) ->
             &quads[eye],
             layout(divisor),
             config(pattern),
-            Some(Inputs { views: views.clone(), demand: demand.clone(), params: params.clone() }),
+            Some(Inputs {
+                views: views.clone(),
+                demand: demand.clone(),
+                params: params.clone(),
+                entries: entries.clone(),
+            }),
             DepthSpec::eyes(&depth, eye as u32),
         )
     };
@@ -1039,7 +1050,7 @@ mod frame_path {
     use std::time::{Duration, Instant};
 
     use engine_backend::scene::texture_demand_feedback::{
-        live_slots, DemandEncoding, TextureDemandFeedback,
+        live_ids, DemandEncoding, TextureDemandFeedback,
     };
     use helio_component::cooked_texture::TextureUse;
     use helio_component::texture_assets::{
@@ -1138,12 +1149,10 @@ mod frame_path {
         // parameters and the demand buffer are the table's own.
         let port = helio_mats::TextureDemandPort::default();
         let mut table = helio_mats::MaterialTextureTable::new(&device, &queue, None, Some(&port));
+        // The table follows the store through its journal, as the feature does each frame.
         let refresh = |table: &mut helio_mats::MaterialTextureTable| {
             let guard = textures.read().unwrap();
-            table.set_live_slots(guard.slot_count() as usize);
-            for slot in 0..table.capacity() {
-                table.set(features, slot, guard.texture(slot as u32)).unwrap();
-            }
+            table.sync(&device, &queue, &guard).unwrap();
         };
         refresh(&mut table);
         let demand = port.buffer().expect("the table published its demand buffer");
@@ -1167,6 +1176,7 @@ mod frame_path {
                     views: bindings.texture_views[..SLOTS].iter().map(|view| (*view).clone()).collect(),
                     demand: demand.clone(),
                     params: bindings.feedback.clone(),
+                    entries: bindings.entries.clone(),
                 }),
             )
         };
@@ -1175,7 +1185,11 @@ mod frame_path {
             .map(|slot| textures.read().unwrap().texture(slot as u32).cloned())
             .collect();
 
-        let encoding = DemandEncoding { unseen: UNSEEN, bias: BIAS as i32 };
+        let encoding = DemandEncoding {
+            unseen: UNSEEN,
+            vacant: helio_mats::TEXTURE_DEMAND_VACANT_NAMED,
+            bias: BIAS as i32,
+        };
         let mut feedback = TextureDemandFeedback::new("frame path test", encoding);
         let mut first_report: Option<Vec<(u32, u8)>> = None;
         let deadline = Instant::now() + Duration::from_secs(40);
@@ -1185,18 +1199,17 @@ mod frame_path {
             frames += 1;
             // What the last finished copy measured goes to the residency, as the
             // materials' derivation does before the frame draws.
-            let measured: Option<Vec<(u32, u8, u32)>> = feedback.poll().map(|entries| {
-                entries.iter().map(|entry| (entry.slot, entry.needed_mip, entry.generation)).collect()
+            let measured: Option<Vec<(u32, u8)>> = feedback.poll().map(|entries| {
+                entries.iter().map(|entry| (entry.id, entry.needed_mip)).collect()
             });
             if let Some(entries) = &measured {
                 if first_report.is_none() && !entries.is_empty() {
-                    first_report = Some(entries.iter().map(|(slot, mip, _)| (*slot, *mip)).collect());
+                    first_report = Some(entries.clone());
                 }
                 let entries: Vec<_> = entries
                     .iter()
-                    .map(|(slot, mip, generation)| helio_component::texture_demand::DemandEntry {
-                        slot: *slot,
-                        generation: *generation,
+                    .map(|(id, mip)| helio_component::texture_demand::DemandEntry {
+                        id: *id,
                         needed_mip: *mip,
                     })
                     .collect();
@@ -1217,7 +1230,7 @@ mod frame_path {
             let origin = table.bindings().feedback_origin;
             assert!(feedback::is_active(origin), "every render runs at the default period");
             let mut encoder = device.create_command_encoder(&Default::default());
-            feedback.record(&device, &queue, &mut encoder, &demand, live_slots(&mirror), &mirror);
+            feedback.record(&device, &mut encoder, &demand, live_ids(&mirror));
             scene.encode(&mut encoder, origin);
             queue.submit([encoder.finish()]);
             feedback.after_submit();
@@ -1230,7 +1243,10 @@ mod frame_path {
         // The first measurement named the near texture at its finest level and the
         // far one many levels coarser, and never the texture nothing draws.
         let report = first_report.expect("a measurement arrived before the trim");
-        let mip = |slot: u32| report.iter().find(|(s, _)| *s == slot).map(|(_, mip)| *mip);
+        let mip = |handle: u32| {
+            let id = pulsar_scenedb::gpu::texture_entry::handle_id(handle);
+            report.iter().find(|(s, _)| *s == id).map(|(_, mip)| *mip)
+        };
         assert_eq!(mip(near), Some(0), "{report:?}");
         assert_eq!(mip(far), Some(6), "{report:?}");
         assert_eq!(mip(unseen), None, "{report:?}");

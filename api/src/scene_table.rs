@@ -20,7 +20,7 @@
 //!
 //! | directive | declares |
 //! |---|---|
-//! | `//!declare scene_texture_table(group, first)` | `scene_sampler`, `scene_textures` (a binding array, or one `scene_texture_<i>` per slot) and `SCENE_TEXTURE_CAPACITY` |
+//! | `//!declare scene_texture_table(group, first)` | `scene_sampler`, `scene_textures` (a binding array, or one `scene_texture_<i>` per physical slot), `SCENE_TEXTURE_CAPACITY`, `scene_texture_entries` (at [`MaterialBindingConfig::entries_binding`]) and SceneDB's handle and entry constants |
 //! | `//!declare texture_demand(group, first)` | the demand buffer at [`MaterialBindingConfig::demand_binding`] |
 //! | `//!declare texture_feedback(group, first)` | the feedback guard's parameters (`TextureFeedbackParams`) and depth at [`MaterialBindingConfig::feedback_params_binding`] and `feedback_depth_binding` |
 //! | `//!declare texture_demand_at(group, binding)` | the demand buffer at a binding of the reader's own (a reader whose demand group is not the table's: the voxel terrain) |
@@ -53,30 +53,30 @@ pub(crate) const DECLARE: &str = "//!declare ";
 /// lowering rewrites. `{case}` is the texture's own binding name.
 const PRIMITIVES: [Primitive; 4] = [
     Primitive {
-        function: "fn scene_texture_extent(",
-        statement: "return textureDimensions(scene_textures[handle]);",
+        function: "fn scene_texture_slot_extent(",
+        statement: "return textureDimensions(scene_textures[slot]);",
         prelude: "",
         case: "return textureDimensions({texture});",
         fallback: "return vec2<u32>(0u);",
     },
     Primitive {
-        function: "fn scene_texture_read(",
-        statement: "return textureSample(scene_textures[handle], scene_sampler, uv);",
+        function: "fn scene_texture_slot_read(",
+        statement: "return textureSample(scene_textures[slot], scene_sampler, uv);",
         // No implicit derivative inside a switch: take them first.
         prelude: "let dx = dpdx(uv);\n    let dy = dpdy(uv);\n    ",
         case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
         fallback: "return vec4<f32>(1.0);",
     },
     Primitive {
-        function: "fn scene_texture_read_level(",
-        statement: "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level);",
+        function: "fn scene_texture_slot_read_level(",
+        statement: "return textureSampleLevel(scene_textures[slot], scene_sampler, uv, level);",
         prelude: "",
         case: "return textureSampleLevel({texture}, scene_sampler, uv, level);",
         fallback: "return vec4<f32>(1.0);",
     },
     Primitive {
-        function: "fn scene_texture_read_grad(",
-        statement: "return textureSampleGrad(scene_textures[handle], scene_sampler, uv, dx, dy);",
+        function: "fn scene_texture_slot_read_grad(",
+        statement: "return textureSampleGrad(scene_textures[slot], scene_sampler, uv, dx, dy);",
         prelude: "",
         case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
         fallback: "return vec4<f32>(1.0);",
@@ -92,9 +92,9 @@ struct Primitive {
 }
 
 impl Primitive {
-    /// The statement as a `switch` on `handle` over `max_textures` bindings.
+    /// The statement as a `switch` on the physical slot over `max_textures` bindings.
     fn lowered(&self, max_textures: usize) -> String {
-        let mut switch = format!("{}switch handle {{\n", self.prelude);
+        let mut switch = format!("{}switch slot {{\n", self.prelude);
         for index in 0..max_textures {
             let read = self.case.replace("{texture}", &format!("scene_texture_{index}"));
             switch.push_str(&format!("        case {index}u: {{ {read} }}\n"));
@@ -225,6 +225,12 @@ impl MaterialBindingConfig {
                     }
                 }
                 s.push_str(&format!("const SCENE_TEXTURE_CAPACITY: u32 = {}u;\n", self.max_textures));
+                s.push_str(&format!(
+                    "@group({group}) @binding({}) var<storage, read> scene_texture_entries: array<vec2<u32>>;\n",
+                    self.entries_binding(first)
+                ));
+                // The handle and entry layout is SceneDB's: generated, never retyped.
+                s.push_str(&pulsar_scenedb::gpu::texture_entry::wgsl_constants());
             }
             "texture_demand" => s.push_str(&demand(group, self.demand_binding(first))),
             "texture_demand_at" => s.push_str(&demand(group, first)),
@@ -262,17 +268,20 @@ mod tests {
         assert!(array.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{array}");
         assert!(array.contains("@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 8>;"));
         assert!(array.contains("const SCENE_TEXTURE_CAPACITY: u32 = 8u;"));
-        assert!(array.contains("@group(1) @binding(4) var<storage, read_write> texture_demand:"));
+        assert!(array.contains("@group(1) @binding(4) var<storage, read> scene_texture_entries: array<vec2<u32>>;"));
+        assert!(array.contains("const TEXTURE_HANDLE_ID_MASK: u32 = 16777215u;"));
+        assert!(array.contains("@group(1) @binding(5) var<storage, read_write> texture_demand:"));
         assert!(array.contains("enable wgpu_binding_array;"));
-        assert_eq!(crate::declared_demand_binding(&array), Some((1, 4)));
+        assert_eq!(crate::declared_demand_binding(&array), Some((1, 5)));
 
         let expanded = config(MaterialBindingMode::Expanded, 3).lower_scene_texture_table(READER);
         assert!(expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{expanded}");
         assert!(expanded.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
         assert!(expanded.contains("@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;"));
-        // Sampler at 2, textures at 3 to 5: the demand buffer at 6.
-        assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 6)));
-        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 6);
+        // Sampler at 2, textures at 3 to 5, the entries at 6: the demand buffer at 7.
+        assert!(expanded.contains("@group(1) @binding(6) var<storage, read> scene_texture_entries:"));
+        assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 7)));
+        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 7);
         assert!(!expanded.contains("binding_array") && !expanded.contains("enable wgpu_binding_array"));
     }
 
@@ -290,7 +299,7 @@ mod tests {
         assert!(lowered.contains("default: { return vec4<f32>(1.0); }"));
         // The native table keeps the snippet as it is.
         let native = config(MaterialBindingMode::BindingArray, 2).lower_scene_texture_table(READER);
-        assert!(native.contains("textureSample(scene_textures[handle], scene_sampler, uv)"));
+        assert!(native.contains("textureSample(scene_textures[slot], scene_sampler, uv)"));
     }
 
     /// Both modes' composed text parses and validates, with a reader that
@@ -331,9 +340,9 @@ mod tests {
         assert!(lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"), "{lowered}");
         assert!(lowered.contains("@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"));
         assert!(lowered.contains("struct TextureFeedbackParams {"));
-        // The table's bindings: sampler 0, textures 1, demand 2, then the guard's params 4 and depth 3.
-        assert!(lowered.contains("@group(1) @binding(4) var<storage, read> texture_feedback: TextureFeedbackParams;"));
-        assert!(lowered.contains("@group(1) @binding(3) var texture_feedback_depth: texture_depth_2d;"));
+        // The table's bindings: sampler 0, textures 1, entries 2, demand 3, then the guard's depth 4 and params 5.
+        assert!(lowered.contains("@group(1) @binding(5) var<storage, read> texture_feedback: TextureFeedbackParams;"));
+        assert!(lowered.contains("@group(1) @binding(4) var texture_feedback_depth: texture_depth_2d;"));
         // A shading pass drops every one of them.
         let program = format!("//!use texture_demand\n{source}");
         let shading = crate::without_texture_demand(&program);
@@ -354,13 +363,13 @@ mod tests {
         assert_eq!(error.rewrite, "lower_scene_texture_table");
 
         let moved = SCENE_TEXTURE_TABLE_SNIPPET.source.replace(
-            "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level);",
-            "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level + 0.0);",
+            "return textureSampleLevel(scene_textures[slot], scene_sampler, uv, level);",
+            "return textureSampleLevel(scene_textures[slot], scene_sampler, uv, level + 0.0);",
         );
         let error = config(MaterialBindingMode::Expanded, 2)
             .try_lower_scene_texture_table(&moved)
             .expect_err("a statement that moved");
-        assert!(error.missing.iter().any(|text| text.contains("scene_texture_read_level")), "{error}");
+        assert!(error.missing.iter().any(|text| text.contains("scene_texture_slot_read_level")), "{error}");
         let error = config(MaterialBindingMode::Expanded, 2)
             .try_lower_scene_texture_table("fn f() { _ = textureSampleBias(scene_textures[0], s, uv, 1.0); }")
             .expect_err("a read of the table by other text");

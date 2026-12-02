@@ -4,8 +4,8 @@
 //! Every frame, before any pass runs, the table is refreshed from the
 //! scene's texture store (SceneDB owns texture residency) and the materials'
 //! texture data rows (`helio_mats::MATERIAL_TEXTURE_DATA`), and published as
-//! [`helio_mats::MATERIAL_TEXTURES`]: one view per texture-store slot (a
-//! white texture where a slot is empty), the material sampler and the
+//! [`helio_mats::MATERIAL_TEXTURES`]: one view per physical slot of the texture store
+//! (a white texture where a slot is empty), the entry per virtual id, the material sampler and the
 //! per-material texture metadata (`helio_mats::MaterialTextureTable`).
 //! Every kind's drawers bind it through the materials api
 //! (`MaterialBindingConfig`), and beside it the texture-demand buffer the
@@ -116,15 +116,15 @@ impl Feature for MaterialsFeature {
     }
 }
 
-/// The material texture table kept in step with the scene: each texture
-/// store slot's texture in the table's slot of the same index (views cached
-/// by GPU texture identity, so a frame without changes binds nothing new),
+/// The material texture table kept in step with the scene from its texture store's
+/// change journal: the entry of each virtual id (what turns a row's handle into a
+/// physical slot) and the view of each physical slot that changed, so a frame
+/// without changes does nothing and one with changes costs what changed,
 /// and the materials' texture data rows (`helio_mats::MATERIAL_TEXTURE_DATA`,
 /// a SceneDB column: rebound only when SceneDB reallocates it).
 pub struct SceneMaterialTextures {
     scene: Option<GpuMirrorHandle>,
     store: Option<Arc<RwLock<TextureStore>>>,
-    features: wgpu::Features,
     table: MaterialTextureTable,
 }
 
@@ -140,7 +140,6 @@ impl SceneMaterialTextures {
         Self {
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
-            features: device.features(),
             table: MaterialTextureTable::new(device, queue, sampler, demand).with_feedback_layout(layout),
         }
     }
@@ -174,19 +173,12 @@ impl FrameInputPublisher for SceneMaterialTextures {
                 helio_core::Error::InvalidPassConfig("SceneDB texture store lock poisoned".into())
             })?
         };
-        if guard.slot_count() as usize > self.table.capacity() {
-            return Err(helio_core::Error::InvalidPassConfig(
-                "SceneDB texture slots exceed the device material binding capacity".into(),
-            ));
-        }
-        self.table.set_live_slots(guard.slot_count() as usize);
-        for slot in 0..self.table.capacity() {
-            self.table
-                .set(self.features, slot, guard.texture(slot as u32))
-                .map_err(|message| {
-                    helio_core::Error::InvalidPassConfig(format!("SceneDB {message}"))
-                })?;
-        }
+        // What changed since the last frame, from the store's journal: the entries
+        // of the ids that changed and the views of the physical slots that did.
+        // A frame in which the store did not change costs one comparison.
+        self.table
+            .sync(ctx.device, ctx.queue, &guard)
+            .map_err(|message| helio_core::Error::InvalidPassConfig(format!("SceneDB {message}")))?;
         Ok(())
     }
 

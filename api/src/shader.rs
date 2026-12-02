@@ -74,8 +74,8 @@ pub fn without_texture_demand(src: &str) -> String {
 
 /// [`without_texture_demand`], an error where the source is not one it understands.
 pub fn try_without_texture_demand(src: &str) -> Result<String, ShaderPatternError> {
-    const NONE: &str = "fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {}
-fn texture_demand_note_level(index: u32, level: f32) {}
+    const NONE: &str = "fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {}
+fn texture_demand_note_level(handle: u32, entry: SceneTextureEntry, level: f32) {}
 var<private> texture_demand_live: bool = true;";
     const NO_GUARD: &str = "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
 fn texture_feedback_begin(position: vec4<f32>) {}";
@@ -236,7 +236,7 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
     }
     let has_surface = src.contains("fn sample_texture(");
     let has_table = src.contains("fn scene_texture_sample(");
-    let has_read = src.contains("fn scene_texture_read(");
+    let has_read = src.contains("fn scene_texture_slot_read(");
     let mut out = src.to_owned();
     // The evaluator reads each slot at the stage's footprint through the slot's UV
     // transform, and notes that footprint (the explicit read notes what it is given).
@@ -252,8 +252,8 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
     // derivative rewrites below, which would zero them).
     rewrite(
         &mut out,
-        "texture_demand_note(handle, uv, dpdx(uv), dpdy(uv));",
-        "texture_demand_note(handle, uv, material_duv_dx, material_duv_dy);",
+        "texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));",
+        "texture_demand_note(handle, entry, uv, material_duv_dx, material_duv_dy);",
         has_table,
         &mut missing,
     );
@@ -595,7 +595,7 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
             assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
             assert!(lowered.contains("length(material_dn_dx) + length(material_dn_dy)"));
             assert!(lowered.contains("textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
-            assert!(lowered.contains("texture_demand_note(handle, uv, material_duv_dx, material_duv_dy);"));
+            assert!(lowered.contains("texture_demand_note(handle, entry, uv, material_duv_dx, material_duv_dy);"));
             assert!(lowered.contains("((uv.x) - (uv.x))"));
             assert!(lowered.contains("((uv.y) - (uv.y))"));
             for implicit in ["textureSample(", "dpdx", "dpdy", "fwidth"] {
@@ -625,6 +625,13 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
                 crate::TEXTURE_DEMAND_UNSEEN
             )),
             "TEXTURE_DEMAND_UNSEEN"
+        );
+        assert!(
+            wgsl.contains(&format!(
+                "const TEXTURE_DEMAND_VACANT_NAMED: u32 = 0x{:X}u;",
+                crate::TEXTURE_DEMAND_VACANT_NAMED
+            )),
+            "TEXTURE_DEMAND_VACANT_NAMED"
         );
     }
 
@@ -816,8 +823,8 @@ mod loud_rewrites {
             MATERIAL_SURFACE_SNIPPET.source
         );
         let moved = source.replace(
-            "texture_demand_note(handle, uv, dpdx(uv), dpdy(uv));",
-            "texture_demand_note(handle, uv, dpdx(uv * 1.0), dpdy(uv));",
+            "texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));",
+            "texture_demand_note(handle, entry, uv, dpdx(uv * 1.0), dpdy(uv));",
         );
         let error = try_explicit_gradients(&moved, true).expect_err("a note that did not lower");
         assert!(error.missing.iter().any(|text| text.contains("texture_demand_note(handle")), "{error}");

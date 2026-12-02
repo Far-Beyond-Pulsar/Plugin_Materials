@@ -272,8 +272,10 @@ pub fn build(
     });
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
     let mut entries = Vec::new();
-    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
-    // The preview's own table: nothing reads its demand back.
+    // The preview's own table: a handle is the index of its view (identity entries),
+    // and nothing reads its demand back.
+    let texture_entries = helio_mats::create_identity_entries(device, slots);
+    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries);
     let demand = helio_mats::create_demand_buffer(device, slots);
     binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {

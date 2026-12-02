@@ -56,13 +56,22 @@ impl MaterialBindingConfig {
         self.mode == MaterialBindingMode::BindingArray
     }
 
-    /// Bindings the table takes from `first_binding`: the sampler, then the
-    /// textures (one binding array, or one binding per texture).
+    /// Bindings the table takes from `first_binding`: the sampler, the
+    /// textures (one binding array, or one binding per texture), then the
+    /// entry buffer (`scene_texture_entries`, [`Self::entries_binding`]).
     pub fn binding_count(self) -> u32 {
         match self.mode {
-            MaterialBindingMode::BindingArray => 2,
-            MaterialBindingMode::Expanded => 1 + self.max_textures as u32,
+            MaterialBindingMode::BindingArray => 3,
+            MaterialBindingMode::Expanded => 2 + self.max_textures as u32,
         }
+    }
+
+    /// The binding of the texture entry buffer: the last of the table's own,
+    /// after the textures. Read-only storage, two words per virtual id
+    /// (`pulsar_scenedb::gpu::texture_entry`), visible to every stage that
+    /// reads the table.
+    pub fn entries_binding(self, first_binding: u32) -> u32 {
+        first_binding + self.binding_count() - 1
     }
 
     /// The table's layout from `first_binding`: the material sampler (one,
@@ -104,6 +113,16 @@ impl MaterialBindingConfig {
                 }
             }
         }
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: self.entries_binding(first_binding),
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(8),
+            },
+            count: None,
+        });
     }
 
     /// The table's bind group entries, in [`Self::append_layout_entries`]'
@@ -114,6 +133,7 @@ impl MaterialBindingConfig {
         first_binding: u32,
         texture_views: &'a [&'a wgpu::TextureView],
         sampler: &'a wgpu::Sampler,
+        texture_entries: &'a wgpu::Buffer,
     ) {
         // A binding array may be given only its first slots (a table that
         // binds partially, `MaterialTextureTable::bindings`); one binding
@@ -149,6 +169,10 @@ impl MaterialBindingConfig {
                 }
             }
         }
+        entries.push(wgpu::BindGroupEntry {
+            binding: self.entries_binding(first_binding),
+            resource: texture_entries.as_entire_binding(),
+        });
     }
 }
 
@@ -164,10 +188,17 @@ pub const TEXTURE_DEMAND_UNSEEN: u32 = u32::MAX;
 /// from the slot's first resident level.
 pub const TEXTURE_DEMAND_BIAS: i32 = 16;
 
-/// Bytes of a texture-demand buffer for a table of `slots` (one `u32` each):
-/// 16 KB for the largest table.
-pub const fn texture_demand_bytes(slots: usize) -> u64 {
-    slots as u64 * 4
+/// What an id's demand word holds when a read named it while it had no texture in
+/// video memory (evicted, or its first upload not whole): not a level, only "a view
+/// still names this texture, bring it back" (`TEXTURE_DEMAND_VACANT_NAMED` in
+/// `texture_demand.wgsl`, tested to agree). Below [`TEXTURE_DEMAND_UNSEEN`] and above
+/// every level, so a real measurement of the same id wins the `atomicMin`.
+pub const TEXTURE_DEMAND_VACANT_NAMED: u32 = u32::MAX - 1;
+
+/// Bytes of a texture-demand buffer for `ids` virtual ids (one `u32` each): 400 KB
+/// for a hundred thousand textures.
+pub const fn texture_demand_bytes(ids: usize) -> u64 {
+    ids as u64 * 4
 }
 
 impl MaterialBindingConfig {
@@ -402,7 +433,7 @@ pub struct MaterialTextureBindings<'a> {
     /// ([`crate::MATERIAL_TEXTURE_DATA`]; one zero row where the scene keeps
     /// none), read for a material with [`FLAG_TEXTURE_DATA`].
     pub material_textures: &'a wgpu::Buffer,
-    /// The table's views from slot 0: every slot, or where the device binds
+    /// The table's views from physical slot 0: every slot, or where the device binds
     /// texture arrays partially ([`helio_core::texture_table_binds_partially`])
     /// the slots the scene's textures occupy (at least one), which a binding
     /// array takes as it is (`MaterialBindingConfig::append_bind_group_entries`).
@@ -410,7 +441,11 @@ pub struct MaterialTextureBindings<'a> {
     pub texture_views: &'a [&'a wgpu::TextureView],
     /// The one sampler every texture is read through (`scene_sampler`).
     pub sampler: &'a wgpu::Sampler,
-    /// The texture-demand buffer, one `atomic<u32>` per table slot
+    /// The texture entries, two words per virtual id (`scene_texture_entries`): what
+    /// turns a row's handle into a physical slot, kept in step with the scene's
+    /// texture store from its change journal ([`MaterialTextureTable::sync`]).
+    pub entries: &'a wgpu::Buffer,
+    /// The texture-demand buffer, one `atomic<u32>` per virtual id
     /// ([`texture_demand_bytes`]), which the recording stages lower with the
     /// mip each slot is read at ([`TEXTURE_DEMAND_BIAS`]): a kind's feedback
     /// pass and the compute readers bind it beside the table
@@ -495,12 +530,12 @@ mod material_binding_tests {
 
     #[test]
     fn expanded_binding_count_is_bounded_by_the_bind_group() {
-        // 22 bindings: two of the reader's, the sampler and 19 textures; the
-        // device's two samplers do not bound it.
+        // 22 bindings: two of the reader's, the sampler, the entry buffer and 18 textures;
+        // the device's two samplers do not bound it.
         let config =
             MaterialBindingConfig::from_capabilities(wgpu::Features::empty(), limits(64, 2, 22));
         assert_eq!(config.mode, MaterialBindingMode::Expanded);
-        assert_eq!(config.max_textures, 19);
+        assert_eq!(config.max_textures, 18);
 
         let mut entries = Vec::new();
         config.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
@@ -508,7 +543,10 @@ mod material_binding_tests {
         assert_eq!(entries.len() as u32, config.binding_count());
         assert_eq!(entries.first().map(|entry| entry.binding), Some(2));
         assert!(matches!(entries[0].ty, wgpu::BindingType::Sampler(_)));
+        // The entry buffer is the last of the table's bindings, the 22nd of the group.
         assert_eq!(entries.last().map(|entry| entry.binding), Some(21));
+        assert_eq!(entries.last().map(|entry| entry.binding), Some(config.entries_binding(2)));
+        assert!(matches!(entries.last().unwrap().ty, wgpu::BindingType::Buffer { .. }));
         assert_eq!(
             entries
                 .iter()

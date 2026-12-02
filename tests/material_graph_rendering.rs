@@ -452,7 +452,8 @@ impl Gpu {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let view_refs = [&views[0], &views[1]];
         let mut entries = Vec::new();
-        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+        let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
+        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries);
         let demand = helio_mats::create_demand_buffer(&device, 2);
         binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
