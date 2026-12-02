@@ -152,6 +152,137 @@ impl MaterialBindingConfig {
     }
 }
 
+/// What a texture-demand word holds before any pixel read its slot
+/// (`TEXTURE_DEMAND_UNSEEN` in `material_surface.wgsl`): the host fills the
+/// buffer with it before each frame.
+pub const TEXTURE_DEMAND_UNSEEN: u32 = u32::MAX;
+
+/// The offset a texture-demand word adds to the level so a level finer than
+/// the slot's first resident one (negative) is an unsigned value
+/// (`TEXTURE_DEMAND_BIAS` in `material_surface.wgsl`, tested to agree). A
+/// word `w` below [`TEXTURE_DEMAND_UNSEEN`] means level `w - BIAS`, counted
+/// from the slot's first resident level.
+pub const TEXTURE_DEMAND_BIAS: i32 = 16;
+
+/// Bytes of a texture-demand buffer for a table of `slots` (one `u32` each):
+/// 16 KB for the largest table.
+pub const fn texture_demand_bytes(slots: usize) -> u64 {
+    slots as u64 * 4
+}
+
+impl MaterialBindingConfig {
+    /// The binding of the texture-demand buffer, after the table's own
+    /// ([`Self::binding_count`]): the drawer's `texture_demand` declaration
+    /// sits there (`material_surface.wgsl`).
+    pub fn demand_binding(self, first_binding: u32) -> u32 {
+        first_binding + self.binding_count()
+    }
+
+    /// The binding of the frame's depth for a feedback pass's guard
+    /// (`texture_feedback_depth`, `texture_feedback.wgsl`), after the demand
+    /// buffer.
+    pub fn feedback_depth_binding(self, first_binding: u32) -> u32 {
+        self.demand_binding(first_binding) + 1
+    }
+
+    /// The binding of the feedback pass's [`crate::feedback::TextureFeedbackParams`]
+    /// (`texture_feedback`), after the depth.
+    pub fn feedback_params_binding(self, first_binding: u32) -> u32 {
+        self.demand_binding(first_binding) + 2
+    }
+
+    /// The layout of a feedback pass's material group: the demand buffer
+    /// ([`Self::append_demand_layout_entry`]) and the guard's inputs, which only
+    /// the feedback pass binds (a shading pass's group stops at the table).
+    pub fn append_feedback_layout_entries(
+        self,
+        entries: &mut Vec<wgpu::BindGroupLayoutEntry>,
+        first_binding: u32,
+        visibility: wgpu::ShaderStages,
+    ) {
+        self.append_demand_layout_entry(entries, first_binding, visibility);
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: self.feedback_depth_binding(first_binding),
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: self.feedback_params_binding(first_binding),
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(
+                    std::mem::size_of::<crate::feedback::TextureFeedbackParams>() as u64,
+                ),
+            },
+            count: None,
+        });
+    }
+
+    /// The bind group entries of [`Self::append_feedback_layout_entries`]: the
+    /// table's demand buffer and feedback parameters
+    /// ([`MaterialTextureBindings`]) and `depth`, the frame's depth view.
+    pub fn append_feedback_bind_group_entries<'a>(
+        self,
+        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
+        first_binding: u32,
+        textures: &MaterialTextureBindings<'a>,
+        depth: &'a wgpu::TextureView,
+    ) {
+        self.append_demand_bind_group_entry(entries, first_binding, textures.demand);
+        entries.push(wgpu::BindGroupEntry {
+            binding: self.feedback_depth_binding(first_binding),
+            resource: wgpu::BindingResource::TextureView(depth),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: self.feedback_params_binding(first_binding),
+            resource: textures.feedback.as_entire_binding(),
+        });
+    }
+
+    /// The texture-demand buffer's layout entry ([`Self::demand_binding`]):
+    /// written by every stage that records the textures it reads
+    /// (`texture_demand.wgsl`: a feedback pass, a compute reader), so a
+    /// read-write storage buffer.
+    pub fn append_demand_layout_entry(
+        self,
+        entries: &mut Vec<wgpu::BindGroupLayoutEntry>,
+        first_binding: u32,
+        visibility: wgpu::ShaderStages,
+    ) {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: self.demand_binding(first_binding),
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(4),
+            },
+            count: None,
+        });
+    }
+
+    /// The texture-demand buffer's bind group entry
+    /// ([`MaterialTextureBindings::demand`]).
+    pub fn append_demand_bind_group_entry<'a>(
+        self,
+        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
+        first_binding: u32,
+        demand: &'a wgpu::Buffer,
+    ) {
+        entries.push(wgpu::BindGroupEntry {
+            binding: self.demand_binding(first_binding),
+            resource: demand.as_entire_binding(),
+        });
+    }
+}
+
 /// Material workflow discriminant.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +410,22 @@ pub struct MaterialTextureBindings<'a> {
     pub texture_views: &'a [&'a wgpu::TextureView],
     /// The one sampler every texture is read through (`scene_sampler`).
     pub sampler: &'a wgpu::Sampler,
+    /// The texture-demand buffer, one `atomic<u32>` per table slot
+    /// ([`texture_demand_bytes`]), which the recording stages lower with the
+    /// mip each slot is read at ([`TEXTURE_DEMAND_BIAS`]): a kind's feedback
+    /// pass and the compute readers bind it beside the table
+    /// ([`MaterialBindingConfig::append_demand_layout_entry`]); a shading pass
+    /// does not. The host resets it each frame and reads it back
+    /// ([`crate::TextureDemandPort`]).
+    pub demand: &'a wgpu::Buffer,
+    /// The feedback pass's parameters for this frame
+    /// ([`crate::feedback::TextureFeedbackParams`]: which texel of each block
+    /// it samples), a read-only storage buffer (a uniform buffer cannot share a group with the binding array) the table's publisher writes once a frame.
+    pub feedback: &'a wgpu::Buffer,
+    /// The texel of each block the feedback pass samples this frame (the
+    /// contents of [`Self::feedback`]), which the pass's viewport follows
+    /// ([`crate::feedback::viewport`]).
+    pub feedback_origin: [u32; 2],
     pub version: u64,
 }
 

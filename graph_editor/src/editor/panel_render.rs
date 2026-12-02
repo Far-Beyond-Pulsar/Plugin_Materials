@@ -199,6 +199,7 @@ impl ShaderEditorPanel {
                                             };
 
                                             h_flex()
+                                                .id(("compiler-entry", ix))
                                                 .w_full()
                                                 .h(px(56.0))
                                                 .px_2()
@@ -207,6 +208,15 @@ impl ShaderEditorPanel {
                                                 .border_b_1()
                                                 .border_color(cx.theme().border.opacity(0.1))
                                                 .hover(|s| s.bg(cx.theme().muted.opacity(0.06)))
+                                                // A report (naga quotes the shader around
+                                                // its error) is longer than the row: the row
+                                                // shows its first lines, a click copies it all.
+                                                .when(entry.detail.is_some(), |row| {
+                                                    let full = entry.detail.clone().unwrap_or_default();
+                                                    row.cursor_pointer().on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                                                    })
+                                                })
                                                 .child(
                                                     div()
                                                         .w(px(2.0))
@@ -261,21 +271,28 @@ impl ShaderEditorPanel {
                                                                 .text_color(cx.theme().foreground)
                                                                 .child(entry.message.clone()),
                                                         )
-                                                        .when(entry.detail.is_some(), |this| {
-                                                            this.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        cx.theme().muted_foreground,
-                                                                    )
-                                                                    .child(
-                                                                        entry
-                                                                            .detail
-                                                                            .clone()
-                                                                            .unwrap_or_default(),
-                                                                    ),
+                                                        // Each line of a report on one row line,
+                                                        // cut with an ellipsis: a wrapped report
+                                                        // would push the row's title out of it.
+                                                        .children(
+                                                            crate::features::compilation::compiler::clip_lines(
+                                                                &crate::features::compilation::compiler::row_summary(
+                                                                    entry.detail.as_deref().unwrap_or_default(),
+                                                                ),
+                                                                2,
+                                                                400,
                                                             )
-                                                        }),
+                                                            .lines()
+                                                            .map(|line| {
+                                                                div()
+                                                                    .w_full()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .child(line.to_string())
+                                                            })
+                                                            .collect::<Vec<_>>(),
+                                                        ),
                                                 )
                                                 .into_any_element()
                                         })

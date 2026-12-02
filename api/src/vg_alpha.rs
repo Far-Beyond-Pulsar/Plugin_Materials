@@ -18,6 +18,7 @@
 //! | `first` | `vga_materials`: `GpuMaterial` rows as `array<u32>` (24 words) |
 //! | `first + 1` | `vga_material_textures`: `MaterialTextureData` rows (88 words) |
 //! | `first + 2 ..` | the texture table (`MaterialBindingConfig::append_layout_entries`): `vga_sampler`, then the textures |
+//! | after them | `vga_demand` (`MaterialBindingConfig::append_demand_layout_entry`): the mip each slot is read at |
 
 use crate::{
     material::{MaterialBindingConfig, MaterialBindingMode, MaterialTextureBindings},
@@ -74,9 +75,11 @@ pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> 
                 s,
                 "@group({group}) @binding({}) var vga_textures: binding_array<texture_2d<f32>, {n}>;\n\
                  fn vga_sample_grad(i: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    \
+                     vga_demand_grad(i, dx, dy);\n    \
                      let k = min(i, {}u);\n    \
                      return textureSampleGrad(vga_textures[k], vga_sampler, uv, dx, dy);\n}}\n\
                  fn vga_sample_level(i: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {{\n    \
+                     vga_demand_level(i, lod);\n    \
                      let k = min(i, {}u);\n    \
                      return textureSampleLevel(vga_textures[k], vga_sampler, uv, lod);\n}}\n\
                  fn vga_tex_size(i: u32) -> vec2<f32> {{\n    \
@@ -95,7 +98,7 @@ pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> 
                     first + 3 + i as u32,
                 );
             }
-            let _ = writeln!(s, "fn vga_sample_grad(i: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    switch i {{");
+            let _ = writeln!(s, "fn vga_sample_grad(i: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    vga_demand_grad(i, dx, dy);\n    switch i {{");
             for i in 0..n {
                 let _ = writeln!(
                     s,
@@ -106,7 +109,7 @@ pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> 
                 s,
                 "        default: {{ return vec4<f32>(1.0); }}\n    }}\n}}"
             );
-            let _ = writeln!(s, "fn vga_sample_level(i: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {{\n    switch i {{");
+            let _ = writeln!(s, "fn vga_sample_level(i: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {{\n    vga_demand_level(i, lod);\n    switch i {{");
             for i in 0..n {
                 let _ = writeln!(
                     s,
@@ -133,6 +136,26 @@ pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> 
             );
         }
     }
+    // The mip each table slot is read at: the words `texture_demand.wgsl` notes
+    // for the materials' own readers. This evaluator names its own textures,
+    // so it records beside them, with the same encoding.
+    let _ = write!(
+        s,
+        "@group({group}) @binding({}) var<storage, read_write> vga_demand: array<atomic<u32>>;\n\
+         fn vga_demand_level(i: u32, level: f32) {{\n    \
+             let k = min(i, {}u);\n    \
+             if k >= arrayLength(&vga_demand) {{ return; }}\n    \
+             let word = u32(i32(clamp(floor(level), -{}.0, 30.0)) + {});\n    \
+             if word < atomicLoad(&vga_demand[k]) {{ atomicMin(&vga_demand[k], word); }}\n}}\n\
+         fn vga_demand_grad(i: u32, dx: vec2<f32>, dy: vec2<f32>) {{\n    \
+             let size = vga_tex_size(i);\n    \
+             let rho = max(length(dx * size), length(dy * size));\n    \
+             if rho > 0.0 && rho < 1.0e30 {{ vga_demand_level(i, log2(rho)); }}\n}}\n",
+        binding.demand_binding(first + 2),
+        n - 1,
+        crate::TEXTURE_DEMAND_BIAS,
+        crate::TEXTURE_DEMAND_BIAS
+    );
     s
 }
 
@@ -160,6 +183,7 @@ pub fn layout_entries(
         storage_entry(first + 1, visibility),
     ];
     binding.append_layout_entries(&mut entries, first + 2, visibility);
+    binding.append_demand_layout_entry(&mut entries, first + 2, visibility);
     entries
 }
 
@@ -186,6 +210,7 @@ pub fn bind_entries<'a>(
         textures.texture_views,
         textures.sampler,
     );
+    binding.append_demand_bind_group_entry(&mut entries, first + 2, textures.demand);
     entries
 }
 

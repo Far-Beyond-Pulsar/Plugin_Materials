@@ -27,6 +27,62 @@ pub const SPECULAR_AA_SNIPPET: helio_core::shader::ShaderSnippet =
 pub const MATERIAL_ROW_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use material_row", "../shaders/material_row.wgsl");
 
+/// `src` for a shading pass, which records nothing: its `texture_demand` and
+/// feedback-guard declarations are dropped and its `//!use texture_demand` and
+/// `//!use texture_feedback` lines become notes that record nothing and a guard
+/// that accepts, so every read in it stays as it is. A shader with a storage
+/// write has side effects, which switches off early depth rejection, so the
+/// shading passes never record: the kind's feedback pass does
+/// ([`TEXTURE_FEEDBACK_SNIPPET`], [`crate::feedback`]).
+pub fn without_texture_demand(src: &str) -> String {
+    const NONE: &str = "fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {}
+fn texture_demand_note_level(index: u32, level: f32) {}";
+    const NO_GUARD: &str = "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
+fn texture_feedback_begin(position: vec4<f32>) {}";
+    let kept: Vec<&str> = src
+        .lines()
+        .filter(|line| {
+            !line.contains("var<storage, read_write> texture_demand:")
+                && !line.contains("var texture_feedback_depth:")
+                && !line.contains("var<storage, read> texture_feedback:")
+        })
+        .collect();
+    kept.join("
+")
+        .replace(TEXTURE_DEMAND_SNIPPET.marker, NONE)
+        .replace(TEXTURE_FEEDBACK_SNIPPET.marker, NO_GUARD)
+}
+
+/// `src` with its `//!use texture_demand` and `//!use texture_feedback` lines
+/// replaced by the snippets' text. For a reader that lowers its texture table
+/// (`apply_webgpu_decal_bindings`) before the shader module resolves snippets:
+/// the lowering has to see the snippet's table reads, so the snippet goes in
+/// first.
+pub fn inline_texture_demand(src: &str) -> String {
+    src.replace(TEXTURE_DEMAND_SNIPPET.marker, TEXTURE_DEMAND_SNIPPET.source)
+        .replace(TEXTURE_FEEDBACK_SNIPPET.marker, TEXTURE_FEEDBACK_SNIPPET.source)
+}
+
+/// The texture demand note in WGSL (`//!use texture_demand`, with
+/// `material_row`): what every reader of the texture table calls with the mip
+/// it reads (`texture_demand_note`, `_note_level`). The reader declares the
+/// table's `texture_demand` binding after its textures
+/// ([`crate::MaterialBindingConfig::append_demand_layout_entry`]).
+pub const TEXTURE_DEMAND_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use texture_demand",
+    "../shaders/texture_demand.wgsl"
+);
+
+/// The guard of a texture feedback pass (`//!use texture_feedback`, with
+/// `texture_demand`): `texture_feedback_visible(position)`, whether a fragment
+/// of the low-resolution pass is the frame's visible surface, from the frame's
+/// depth. The reader declares `texture_feedback_depth` and `texture_feedback`
+/// after `texture_demand` ([`crate::MaterialBindingConfig::feedback_depth_binding`]).
+pub const TEXTURE_FEEDBACK_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use texture_feedback",
+    "../shaders/texture_feedback.wgsl"
+);
+
 /// Material evaluation in WGSL (`//!use material_surface`, with
 /// `material_row`, `specular_aa` and the frame's `frame_surface`): the
 /// texture metadata (`MaterialTextureSlot`/`MaterialTextureData`),
@@ -57,9 +113,11 @@ pub const MATERIAL_GRADIENTS_SNIPPET: helio_core::shader::ShaderSnippet = helio_
 /// drawer's material program resolves (`RadiantTemplate::compose` adds
 /// them itself). The frame's surface (`//!use frame_surface`) is the
 /// struct a material returns; a program opts into it with the others.
-pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     MATERIAL_ROW_SNIPPET,
+    TEXTURE_DEMAND_SNIPPET,
+    TEXTURE_FEEDBACK_SNIPPET,
     SPECULAR_AA_SNIPPET,
     MATERIAL_SURFACE_SNIPPET,
     MATERIAL_GRADIENTS_SNIPPET,
@@ -84,6 +142,19 @@ pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
 pub fn explicit_gradients(src: &str, max_textures: usize, bindless: bool) -> String {
     const GRAD: &str = "uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy)";
     let mut out = src
+        // The texture-demand note reads the stage's footprint through the
+        // slot's UV transform, as the sample does (before the generic
+        // derivative rewrites below, which would zero it).
+        .replace(
+            "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
+            "texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
+        )
+        // A material graph's reads (`material_graph_sample`) note the UV0
+        // gradients, as its samples are read at them.
+        .replace(
+            "texture_demand_note(index, uv, dpdx(uv), dpdy(uv));",
+            "texture_demand_note(index, uv, material_duv_dx, material_duv_dy);",
+        )
         .replace("dpdx(n)", "material_dn_dx")
         .replace("dpdy(n)", "material_dn_dy")
         // UV0's own gradients: what a graph chains its UV transforms'
@@ -246,6 +317,22 @@ fn rewrite_calls(source: &str, name: &str, rewrite: impl Fn(&[&str]) -> Option<S
     out
 }
 
+/// How many bindings past the expanded textures a reader's declaration of the
+/// demand buffer or the feedback guard sits
+/// ([`crate::MaterialBindingConfig::demand_binding`], `feedback_depth_binding`,
+/// `feedback_params_binding`), if `line` is one.
+fn past_textures(line: &str) -> Option<u32> {
+    if line.contains("texture_demand:") {
+        Some(0)
+    } else if line.contains("var texture_feedback_depth:") {
+        Some(1)
+    } else if line.contains("var<storage, read> texture_feedback:") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// Replace the texture table's binding array with one binding per texture.
 ///
 /// Finds the `scene_textures` binding array's declaration and puts
@@ -255,9 +342,20 @@ fn rewrite_calls(source: &str, name: &str, rewrite: impl Fn(&[&str]) -> Option<S
 /// `scene_sampler` binding is the same in both layouts, so it stays.
 fn expand_texture_table(src: &str, max_textures: usize) -> String {
     let mut source = String::with_capacity(src.len() + 64 * max_textures);
+    // The binding one past the expanded textures: where a reader's
+    // `texture_demand` declaration moves to (the binding array was one
+    // binding, the expanded table takes `max_textures`).
+    let mut after_textures = None;
     for line in src.lines() {
         if line.trim() == "enable wgpu_binding_array;" {
             // wgpu-only extension; baseline WebGPU rejects the directive.
+        } else if let (Some(past), Some(binding)) = (past_textures(line), after_textures) {
+            let open = line.find("@binding(").expect("texture_demand declaration without @binding");
+            let close = line[open..].find(')').expect("texture_demand declaration binding") + open;
+            source.push_str(&line[..open]);
+            source.push_str(&format!("@binding({}", binding + past));
+            source.push_str(&line[close..]);
+            source.push('\n');
         } else if line.contains("scene_textures:") && line.contains("binding_array<texture_2d") {
             let attribute = |name: &str| -> u32 {
                 let open = format!("@{name}(");
@@ -269,6 +367,7 @@ fn expand_texture_table(src: &str, max_textures: usize) -> String {
                     .unwrap_or_else(|| panic!("scene_textures declaration without @{name}: {line}"))
             };
             let (group, first) = (attribute("group"), attribute("binding"));
+            after_textures = Some(first + max_textures as u32);
             for index in 0..max_textures {
                 source.push_str(&format!(
                     "@group({group}) @binding({}) var scene_texture_{index}: texture_2d<f32>;\n",
@@ -299,6 +398,22 @@ fn expanded_sample_switch(selector: &str, max_textures: usize, fallback: &str) -
     switch
 }
 
+/// A `switch` over the expanded table returning a slot's width and height
+/// (`texture_demand_extent`), and zeros past it.
+fn expanded_extent_switch(selector: &str, max_textures: usize) -> String {
+    let mut switch = format!("switch {selector} {{
+");
+    for index in 0..max_textures {
+        switch.push_str(&format!(
+            "        case {index}u: {{ return textureDimensions(scene_texture_{index}); }}
+",
+        ));
+    }
+    switch.push_str("        default: { return vec2<u32>(0u); }
+    }");
+    switch
+}
+
 /// Replace native material binding arrays with baseline-WebGPU bindings.
 ///
 /// Browser WebGPU does not expose wgpu's `binding_array` WGSL extension. The
@@ -306,108 +421,94 @@ fn expanded_sample_switch(selector: &str, max_textures: usize, fallback: &str) -
 /// requiring a native-only feature. The native-only extension directive is
 /// removed together with the binding-array declaration.
 pub fn apply_webgpu_material_bindings(src: &str, max_textures: usize) -> String {
-    let mut source = expand_texture_table(src, max_textures).replace(
-        "return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);",
-        &expanded_sample_switch("slot.texture_index", max_textures, "fallback"),
-    );
-    // Blueprint graphs bind TextureSrc assets to fixed SceneDB texture slots
-    // at compile time. Lower those constant indices to the same individual
-    // bindings used by the WebGPU fallback path.
-    for index in 0..max_textures {
-        source = source.replace(
-            &format!("scene_textures[{index}u]"),
-            &format!("scene_texture_{index}"),
+    // A graph's reads are the helpers' (`material_graph_sample*`), whose
+    // gradients are taken before the switch, where control flow is uniform.
+    let graph = |call: &str, params: &str| {
+        let read = |sample: &str| format!("return {sample}(scene_textures[index], scene_sampler, uv{params});");
+        (read(call), expanded_graph_switch(call, params, max_textures))
+    };
+    let mut source = expand_texture_table(src, max_textures)
+        .replace(
+            "return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);",
+            &expanded_sample_switch("slot.texture_index", max_textures, "fallback"),
+        )
+        .replace(
+            "return textureDimensions(scene_textures[index]);",
+            &expanded_extent_switch("index", max_textures),
         );
+    for (call, params) in [
+        ("textureSample", ""),
+        ("textureSampleLevel", ", level"),
+        ("textureSampleGrad", ", dx, dy"),
+    ] {
+        let (from, to) = graph(call, params);
+        source = source.replace(&from, &to);
     }
-    lower_graph_texture_samples(&source, max_textures)
+    source
 }
 
-/// Graph WGSL indexes the scene texture table through `GpuMaterial` fields.
-/// Baseline WebGPU replaces that table with fixed bindings, so lower each
-/// graph sampling expression to a switch over those bindings.
-fn lower_graph_texture_samples(source: &str, max_textures: usize) -> String {
-    const GRAPH_FIELDS: [&str; 5] = [
-        "tex_base_color",
-        "tex_normal",
-        "tex_roughness",
-        "tex_emissive",
-        "tex_occlusion",
-    ];
-
-    let mut rewritten = String::with_capacity(source.len());
-    let mut helpers = std::collections::BTreeSet::new();
-    let mut cursor = 0;
-    while cursor < source.len() {
-        let next = [
-            "textureSample(",
-            "textureSampleLevel(",
-            "textureSampleGrad(",
-        ]
-        .into_iter()
-        .filter_map(|name| {
-            source[cursor..]
-                .find(name)
-                .map(|offset| (cursor + offset, name))
-        })
-        .min_by_key(|(offset, _)| *offset);
-        let Some((start, name)) = next else {
-            rewritten.push_str(&source[cursor..]);
-            break;
-        };
-        let Some((end, args)) = call_arguments(source, start + name.len() - 1) else {
-            rewritten.push_str(&source[cursor..]);
-            break;
-        };
-        let parts = split_wgsl_arguments(args);
-        let texture_field = parts
-            .first()
-            .map(|texture| strip_outer_parentheses(texture))
-            .and_then(|texture| texture.strip_prefix("scene_textures[material."))
-            .and_then(|field| field.strip_suffix(']'));
-        let reads_scene_sampler = parts
-            .get(1)
-            .is_some_and(|sampler| strip_outer_parentheses(sampler) == "scene_sampler");
-        let variant = match name {
-            "textureSample(" if parts.len() == 3 => Some(("pulsar_graph_sample", 1)),
-            "textureSampleLevel(" if parts.len() == 4 => Some(("pulsar_graph_sample_level", 2)),
-            "textureSampleGrad(" if parts.len() == 5 => Some(("pulsar_graph_sample_grad", 3)),
-            _ => None,
-        };
-        if let (Some(texture_field), true, Some((helper, helper_index))) =
-            (texture_field, reads_scene_sampler, variant)
-        {
-            if GRAPH_FIELDS.contains(&texture_field) && max_textures > 0 {
-                rewritten.push_str(&source[cursor..start]);
-                let mut call = format!("{helper}(material.{texture_field}, {}", parts[2]);
-                for arg in parts.iter().skip(3) {
-                    call.push_str(", ");
-                    call.push_str(arg);
-                }
-                call.push(')');
-                rewritten.push_str(&call);
-                helpers.insert(helper_index);
-            } else {
-                rewritten.push_str(&source[cursor..end]);
-            }
-        } else {
-            rewritten.push_str(&source[cursor..end]);
-        }
-        cursor = end;
+/// The body of a material graph read helper (`material_graph_sample`,
+/// `_level`, `_grad`) over the expanded table: a switch on `index`.
+fn expanded_graph_switch(call: &str, params: &str, max_textures: usize) -> String {
+    let mut body = String::new();
+    if call == "textureSample" {
+        // No implicit derivative inside a switch: take them first.
+        body.push_str("let dx = dpdx(uv);\n    let dy = dpdy(uv);\n    ");
     }
-
-    if helpers.is_empty() {
-        return rewritten;
-    }
-    let mut generated = String::new();
-    for helper in helpers {
-        generated.push_str(&graph_sample_helper(helper, max_textures));
-    }
-    if let Some(position) = rewritten.find("fn radiant_eval_surface") {
-        rewritten.insert_str(position, &generated);
+    let (call, params) = if call == "textureSample" {
+        ("textureSampleGrad", ", dx, dy")
     } else {
-        rewritten.push_str(&generated);
+        (call, params)
+    };
+    body.push_str("switch index {\n");
+    for texture in 0..max_textures {
+        body.push_str(&format!(
+            "        case {texture}u: {{ return {call}(scene_texture_{texture}, scene_sampler, uv{params}); }}\n"
+        ));
     }
-    rewritten
+    body.push_str("        default: { return vec4<f32>(1.0); }\n    }");
+    body
+}
+
+/// The group and binding a reader's WGSL declares its `texture_demand` buffer at
+/// (`@group(g) @binding(b) var<storage, read_write> texture_demand`), for the
+/// test every drawer has that its declaration is where its layout puts the
+/// buffer ([`crate::MaterialBindingConfig::demand_binding`]).
+pub fn declared_demand_binding(wgsl: &str) -> Option<(u32, u32)> {
+    let line = wgsl
+        .lines()
+        .find(|line| line.contains("var<storage, read_write> texture_demand:"))?;
+    let number = |attribute: &str| -> Option<u32> {
+        let open = line.find(attribute)? + attribute.len();
+        line[open..][..line[open..].find(')')?].trim().parse().ok()
+    };
+    Some((number("@group(")?, number("@binding(")?))
+}
+
+/// A material graph's texture reads, routed through the materials' helpers
+/// (`material_graph_sample`, `_level` and `_grad` in `material_surface.wgsl`):
+/// each `textureSample*(scene_textures[i], scene_sampler, ..)` of the graph's
+/// WGSL becomes `material_graph_sample*(i, ..)`, which notes the texture's
+/// demand as `sample_texture` does and reads it all the same. The graph's
+/// own format is untouched: this runs on the WGSL the compiler emits.
+pub fn route_graph_texture_samples(source: &str) -> String {
+    fn route(args: &[&str], helper: &str, arguments: usize) -> Option<String> {
+        if args.len() != arguments {
+            return None;
+        }
+        let texture = strip_outer_parentheses(args[0]);
+        let index = texture.strip_prefix("scene_textures[")?.strip_suffix(']')?;
+        let mut call = format!("{helper}({index}");
+        for arg in &args[2..] {
+            call.push_str(", ");
+            call.push_str(arg);
+        }
+        call.push(')');
+        Some(call)
+    }
+    let source = rewrite_calls(source, "textureSample(", |args| route(args, "material_graph_sample", 3));
+    let source = rewrite_calls(&source, "textureSampleLevel(", |args| route(args, "material_graph_sample_level", 4));
+    rewrite_calls(&source, "textureSampleGrad(", |args| route(args, "material_graph_sample_grad", 5))
 }
 
 fn call_arguments(source: &str, open: usize) -> Option<(usize, &str)> {
@@ -472,41 +573,6 @@ fn strip_outer_parentheses(mut expression: &str) -> &str {
     expression
 }
 
-fn graph_sample_helper(kind: usize, max_textures: usize) -> String {
-    let (name, params, sample) = match kind {
-        1 => (
-            "pulsar_graph_sample",
-            "slot: u32, uv: vec2<f32>",
-            "textureSampleGrad(TEXTURE, SAMPLER, uv, dx, dy)",
-        ),
-        2 => (
-            "pulsar_graph_sample_level",
-            "slot: u32, uv: vec2<f32>, level: f32",
-            "textureSampleLevel(TEXTURE, SAMPLER, uv, level)",
-        ),
-        _ => (
-            "pulsar_graph_sample_grad",
-            "slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>",
-            "textureSampleGrad(TEXTURE, SAMPLER, uv, dx, dy)",
-        ),
-    };
-    let mut helper = format!("fn {name}({params}) -> vec4<f32> {{\n");
-    if kind == 1 {
-        helper.push_str("    let dx = dpdx(uv);\n    let dy = dpdy(uv);\n");
-    }
-    helper.push_str("    switch slot {\n");
-    for index in 0..max_textures {
-        helper.push_str(&format!(
-            "        case {index}u: {{ return {}; }}\n",
-            sample
-                .replace("TEXTURE", &format!("scene_texture_{index}"))
-                .replace("SAMPLER", "scene_sampler")
-        ));
-    }
-    helper.push_str("        default: { return vec4<f32>(1.0); }\n    }\n}\n");
-    helper
-}
-
 /// Replace a kind's scene texture table with baseline-WebGPU bindings, for
 /// a reader that samples it by a plain `u32` index.
 ///
@@ -515,15 +581,22 @@ fn graph_sample_helper(kind: usize, max_textures: usize) -> String {
 /// `texture_index` rather than a material slot and sample with
 /// `textureSampleLevel` (compute has no implicit derivatives).
 pub fn apply_webgpu_decal_bindings(src: &str, max_textures: usize) -> String {
-    expand_texture_table(src, max_textures).replace(
-        "return textureSampleLevel(scene_textures[texture_index], scene_sampler, uv, 0.0);",
-        &expanded_sample_switch("texture_index", max_textures, "vec4<f32>(1.0)"),
-    )
+    expand_texture_table(src, max_textures)
+        .replace(
+            "return textureSampleLevel(scene_textures[texture_index], scene_sampler, uv, 0.0);",
+            &expanded_sample_switch("texture_index", max_textures, "vec4<f32>(1.0)"),
+        )
+        .replace(
+            "return textureDimensions(scene_textures[index]);",
+            &expanded_extent_switch("index", max_textures),
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_webgpu_decal_bindings, apply_webgpu_material_bindings};
+    use super::{
+        apply_webgpu_decal_bindings, apply_webgpu_material_bindings, route_graph_texture_samples,
+    };
 
     #[test]
     fn expands_material_binding_arrays() {
@@ -549,8 +622,10 @@ fn sample_texture(slot: MaterialTextureSlot, uv: vec2<f32>, fallback: vec4<f32>)
         assert!(fixed.contains("default: { return fallback; }"));
     }
 
+    /// A graph's reads go through the demand-noting helpers, in every form,
+    /// and the expanded table reads them by a switch.
     #[test]
-    fn lowers_graph_material_indices_for_expanded_bindings() {
+    fn graph_reads_are_routed_through_the_demand_helpers() {
         let source = r#"
 @group(1) @binding(2) var scene_sampler: sampler;
 @group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 2>;
@@ -558,20 +633,34 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
     let a = textureSample((scene_textures[material.tex_base_color]), scene_sampler, uv);
     let b = textureSampleLevel(scene_textures[material.tex_normal], scene_sampler, uv, 2.0);
     let c = textureSampleGrad(scene_textures[material.tex_roughness], scene_sampler, uv, vec2<f32>(1.0), vec2<f32>(1.0));
-    return a + b + c;
+    let d = textureSample(other, scene_sampler, uv);
+    return a + b + c + d;
 }
 "#;
-        let fixed = apply_webgpu_material_bindings(source, 2);
-
-        assert!(!fixed.contains("binding_array"));
-        assert!(!fixed.contains("scene_textures[material."));
-        assert!(fixed.contains("pulsar_graph_sample(material.tex_base_color, uv)"));
-        assert!(fixed.contains("let dx = dpdx(uv);"));
-        assert!(fixed.contains("textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy)"));
-        assert!(fixed.contains("pulsar_graph_sample_level(material.tex_normal, uv, 2.0)"));
-        assert!(fixed.contains(
-            "pulsar_graph_sample_grad(material.tex_roughness, uv, vec2<f32>(1.0), vec2<f32>(1.0))"
+        let routed = route_graph_texture_samples(source);
+        assert!(routed.contains("material_graph_sample(material.tex_base_color, uv)"), "{routed}");
+        assert!(routed.contains("material_graph_sample_level(material.tex_normal, uv, 2.0)"));
+        assert!(routed.contains(
+            "material_graph_sample_grad(material.tex_roughness, uv, vec2<f32>(1.0), vec2<f32>(1.0))"
         ));
+        // A read of something that is not the table is left alone.
+        assert!(routed.contains("textureSample(other, scene_sampler, uv)"));
+        assert!(!routed.contains("scene_textures[material."));
+
+        // The helpers, as `material_surface.wgsl` defines them, lowered for the
+        // expanded table: no table index is left.
+        let helpers = format!(
+            "{}{}",
+            crate::TEXTURE_DEMAND_SNIPPET.source,
+            crate::MATERIAL_SURFACE_SNIPPET.source
+        );
+        let fixed = apply_webgpu_material_bindings(
+            &format!("{routed}{helpers}"),
+            2,
+        );
+        assert!(!fixed.contains("scene_textures["), "{fixed}");
+        assert!(fixed.contains("case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"));
+        assert!(fixed.contains("case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"));
     }
 
     /// A compute stage's lowering: the evaluator reads at the stage's
@@ -636,6 +725,70 @@ fn sample_decal_texture(texture_index: u32, uv: vec2<f32>) -> vec4<f32> {
             "case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, 0.0); }"
         ));
         assert!(fixed.contains("default: { return vec4<f32>(1.0); }"));
+    }
+
+    /// The demand word's encoding is the shader's and the host's at once:
+    /// the constants repeated in WGSL agree with the Rust ones.
+    #[test]
+    fn texture_demand_constants_agree_with_the_shader() {
+        let wgsl = crate::TEXTURE_DEMAND_SNIPPET.source;
+        assert!(
+            wgsl.contains(&format!(
+                "const TEXTURE_DEMAND_BIAS: i32 = {};",
+                crate::TEXTURE_DEMAND_BIAS
+            )),
+            "TEXTURE_DEMAND_BIAS"
+        );
+        assert!(
+            wgsl.contains(&format!(
+                "const TEXTURE_DEMAND_UNSEEN: u32 = 0x{:X}u;",
+                crate::TEXTURE_DEMAND_UNSEEN
+            )),
+            "TEXTURE_DEMAND_UNSEEN"
+        );
+    }
+
+    /// A stage without implicit derivatives notes the demand at the
+    /// gradients it set (through the slot's transform), not at zero.
+    #[test]
+    fn explicit_gradients_note_demand_at_the_stage_gradients() {
+        use super::explicit_gradients;
+        let lowered = explicit_gradients(crate::MATERIAL_SURFACE_SNIPPET.source, 4, true);
+        assert!(lowered.contains("texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
+        assert!(!lowered.contains("dpdx(uv)"));
+    }
+
+    /// Where the table is expanded into one binding per texture the demand
+    /// buffer moves past the last of them, and its extent query reads the
+    /// bindings by a switch.
+    #[test]
+    fn expanded_tables_move_the_demand_binding_past_the_textures() {
+        let source = r#"
+enable wgpu_binding_array;
+@group(1) @binding(2) var scene_sampler: sampler;
+@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 2>;
+@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
+fn texture_demand_extent(index: u32) -> vec2<u32> {
+    return textureDimensions(scene_textures[index]);
+}
+"#;
+        let fixed = apply_webgpu_material_bindings(source, 2);
+        // Sampler at 2, textures at 3 and 4: the demand buffer at 5, where
+        // `MaterialBindingConfig::demand_binding` puts it.
+        assert!(fixed.contains("@group(1) @binding(5) var<storage, read_write> texture_demand"), "{fixed}");
+        let config = crate::MaterialBindingConfig {
+            mode: crate::MaterialBindingMode::Expanded,
+            max_textures: 2,
+        };
+        assert_eq!(config.demand_binding(2), 5);
+        assert!(fixed.contains("case 1u: { return textureDimensions(scene_texture_1); }"));
+        assert!(!fixed.contains("scene_textures["));
+        // Binding arrays keep it right after the array.
+        let array = crate::MaterialBindingConfig {
+            mode: crate::MaterialBindingMode::BindingArray,
+            max_textures: 2,
+        };
+        assert_eq!(array.demand_binding(2), 4);
     }
 
     /// A sample at a UV two texture transforms derive from the mesh UV reads

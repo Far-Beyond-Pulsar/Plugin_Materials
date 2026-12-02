@@ -19,6 +19,7 @@ enable wgpu_binding_array;
 //!use material_row
 //!use specular_aa
 //!use material_surface
+//!use texture_demand
 //!use frame_surface
 
 // The viewer's clock: its frame, and the time graph `time` nodes read (the
@@ -33,6 +34,7 @@ struct ViewerClock {
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
 @group(1) @binding(2) var scene_sampler: sampler;
 @group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
+@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
 
 struct ViewerUniforms {
     view_proj: mat4x4<f32>,
@@ -266,6 +268,7 @@ pub fn build(
     };
     let mut layout_entries = Vec::new();
     binding.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
+    binding.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
     let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("graph material textures layout"),
         entries: &layout_entries,
@@ -273,6 +276,9 @@ pub fn build(
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
     let mut entries = Vec::new();
     binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+    // The preview's own table: nothing reads its demand back.
+    let demand = helio_mats::create_demand_buffer(device, slots);
+    binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("graph material textures"),
         layout: &textures_layout,

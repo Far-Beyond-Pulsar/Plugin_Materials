@@ -127,10 +127,11 @@ fn connected_outputs_override_defaults() {
         graph_material_assignments(&graph, 0),
         graph_material_assignments(&graph, 1)
     );
-    assert!(source.contains("scene_textures[material.tex_base_color]"));
-    assert!(source.contains(", scene_sampler,"));
+    // The graph's reads go through the helpers that note their demand.
+    assert!(source.contains("material_graph_sample"));
+    assert!(source.contains("material.tex_base_color"));
+    assert!(!source.contains("scene_textures["));
     assert!(!source.contains("scene_samplers"));
-    assert!(!source.contains("scene_textures[1u]"));
     assert!(!source.contains("texture_sampler"));
     assert!(!source.contains("test.png"));
     assert!(source.contains("let uv = input.tex_coords"));
@@ -151,7 +152,8 @@ fn every_texture_sampling_variant_reads_the_material_sampler() {
             .insert("texture".into(), serde_json::json!("test.png"));
         graph.nodes.insert("texture".into(), texture);
         let source = adapted(&graph, 1);
-        assert!(source.contains(", scene_sampler,"), "{kind}: {source}");
+        // Every variant reads through the helpers, which read the table's one sampler.
+        assert!(source.contains("material_graph_sample"), "{kind}: {source}");
         assert!(!source.contains("texture_sampler"), "{kind}: {source}");
     }
 }
@@ -191,7 +193,7 @@ fn texture_asset_names_cannot_rewrite_shader_identifiers() {
         material_graph::compile_material_graph(&graph, &HashMap::from([("normal".into(), 1)]))
             .unwrap();
     assert!(source.contains("let normal = input.world_normal;"));
-    assert!(source.contains("scene_textures[material.tex_normal]"));
+    assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
 }
 
 #[test]
@@ -211,7 +213,7 @@ fn overlapping_asset_names_are_not_replaced_inside_each_other() {
             !source.contains("folder/"),
             "corrupted texture expression: {source}"
         );
-        assert!(source.contains("scene_textures[material.tex_normal]"));
+        assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
     }
 }
 
@@ -223,12 +225,14 @@ enable wgpu_binding_array;
 //!use material_row
 //!use specular_aa
 //!use material_surface
+//!use texture_demand
 //!use frame_surface
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
 @group(1) @binding(2) var scene_sampler: sampler;
 @group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
+@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -359,6 +363,7 @@ impl Gpu {
         };
         let mut layout_entries = Vec::new();
         binding_config.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
+        binding_config.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
         let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &layout_entries,
@@ -451,6 +456,8 @@ impl Gpu {
         let view_refs = [&views[0], &views[1]];
         let mut entries = Vec::new();
         binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler);
+        let demand = helio_mats::create_demand_buffer(&device, 2);
+        binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(1),
@@ -805,7 +812,7 @@ fn transformed_sample_suite(bindless: bool) {
     // Slot 0's right texel (255, 255, 0, 128) at the left edge.
     close(pixels[0], [1.0, 1.0, 0.0, 128.0 / 255.0]);
     // Its read takes the transform's gradients (`uv_transform_gradients`).
-    assert!(adapted(&graph, 0).contains("textureSampleGrad("));
+    assert!(adapted(&graph, 0).contains("material_graph_sample_grad("));
 }
 
 #[test]
@@ -859,7 +866,7 @@ fn a_transformed_sample_chains_its_gradients_where_a_stage_has_no_derivatives() 
     assert!(lowered.contains("= material_duv_dx;"), "{lowered}");
     let sample = lowered
         .lines()
-        .find(|line| line.contains("textureSampleGrad(") && line.contains("scene_textures["))
+        .find(|line| line.contains("material_graph_sample_grad("))
         .expect("the sample reads at explicit gradients");
     assert!(
         sample.contains("_ddx") && sample.contains("_ddy"),

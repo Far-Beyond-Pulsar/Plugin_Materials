@@ -8,7 +8,8 @@
 //! white texture where a slot is empty), the material sampler and the
 //! per-material texture metadata (`helio_mats::MaterialTextureTable`).
 //! Every kind's drawers bind it through the materials api
-//! (`MaterialBindingConfig`), so a material's texture index means the same
+//! (`MaterialBindingConfig`), and beside it the texture-demand buffer the
+//! drawers' `sample_texture` writes (`helio_mats::TextureDemandPort`), so a material's texture index means the same
 //! texture to a mesh, the voxel terrain, a decal or a sprite.
 //!
 //! How others do it: Bevy's material plugin prepares its bindless material
@@ -33,7 +34,7 @@ use helio_core::{FrameInputContext, FrameInputPublisher, ResourceRegistry};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeDescriptor};
 use helio_frame_api::diagnostics::PerfOverlayMode;
 use helio_frame_api::{host_kind, FrameNode, Slot, HOST_INPUTS};
-use helio_mats::{MaterialSampler, MaterialTextureTable, MATERIAL_TEXTURES};
+use helio_mats::{MaterialSampler, MaterialTextureTable, TextureDemandPort, MATERIAL_TEXTURES};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, TextureStore};
 
 /// The materials' feature: the texture table ([`SceneMaterialTextures`]).
@@ -97,6 +98,7 @@ impl Feature for MaterialsFeature {
                         build.env.queue,
                         build.env.setting::<GpuMirrorHandle>(),
                         build.env.setting::<MaterialSampler>(),
+                        build.env.setting::<TextureDemandPort>(),
                     );
                     build.graph.add_frame_input_publisher(Box::new(table));
                     Ok(())
@@ -128,12 +130,13 @@ impl SceneMaterialTextures {
         queue: &wgpu::Queue,
         scene: Option<&GpuMirrorHandle>,
         sampler: Option<&MaterialSampler>,
+        demand: Option<&TextureDemandPort>,
     ) -> Self {
         Self {
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
             features: device.features(),
-            table: MaterialTextureTable::new(device, queue, sampler),
+            table: MaterialTextureTable::new(device, queue, sampler, demand),
         }
     }
 }
@@ -143,7 +146,9 @@ impl FrameInputPublisher for SceneMaterialTextures {
         "Materials: texture table"
     }
 
-    fn update(&mut self, _ctx: &FrameInputContext<'_>) -> helio_core::Result<()> {
+    fn update(&mut self, ctx: &FrameInputContext<'_>) -> helio_core::Result<()> {
+        // Which texel of each block the kinds' feedback passes sample this frame.
+        self.table.set_feedback_frame(ctx.queue, ctx.frame_num);
         if let Some(scene) = &self.scene {
             let rows = scene
                 .store()
@@ -183,6 +188,11 @@ impl FrameInputPublisher for SceneMaterialTextures {
         frame.write(
             helio_mats::material_textures(),
             self.table.bindings(),
+            "Materials",
+        );
+        frame.write(
+            helio_mats::feedback::frame_key(),
+            self.table.feedback_frame(),
             "Materials",
         );
     }

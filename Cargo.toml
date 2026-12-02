@@ -33,6 +33,10 @@ helio-mats = { workspace = true, features = ["instances"] }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 # The renderer config the materials' settings go into.
 helio = { workspace = true }
+# The scene derivation the host part installs (`SceneDerivation`).
+helio-core = { workspace = true }
+# The scene derivation's buffers (`texture_demand`) and the demand test's device.
+wgpu = { workspace = true }
 helio_component = { workspace = true }
 plugin_editor_api = { workspace = true }
 pulsar_scenedb = { workspace = true }
@@ -48,7 +52,6 @@ meshes_plugin = { workspace = true }
 engine_state = { workspace = true }
 pulsar_world_registry = { workspace = true }
 psgc = { workspace = true }
-wgpu = { workspace = true }
 pollster = "=0.4.0"
 bytemuck = { workspace = true }
 image = { workspace = true }

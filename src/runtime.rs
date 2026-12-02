@@ -1,6 +1,7 @@
 //! What the materials plugin registers for a game (and the editor): every
 //! runtime contribution, grouped by the engine seam it plugs into.
 
+use engine_backend::subsystems::render::helio_renderer::RenderHostPartRegistration;
 use engine_backend::subsystems::render::RenderFeatureRegistration;
 use helio_component::asset_component::{
     AssetCompose, AssetLoaderRegistration, AssetReloadRegistration,
@@ -40,6 +41,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         features: materials_component::render_features,
         configure: configure_renderer,
+    });
+
+    // The renderer's demand port and the per-frame feedback that reads the
+    // mip each texture is sampled at back to the texture residency.
+    p.add(RenderHostPartRegistration {
+        origin: p.origin(),
+        name: "materials",
+        new: || Box::new(crate::texture_demand::MaterialsHostPart::new()),
     });
 
     // ── Assets ──────────────────────────────────────────────────────────

@@ -26,6 +26,9 @@
 //   `scene_textures`, a binding array of N 2D textures, at the next binding
 //   (`MaterialBindingConfig::append_layout_entries`).
 //
+// Every texture read also notes the mip it is read at (`texture_demand_note`, the
+// `//!use texture_demand` snippet, whose `texture_demand` binding the drawer declares).
+//
 // Textures are read with implicit derivatives (`textureSample`), as a
 // fragment stage reads them. A compute stage (a visibility buffer's shade, a
 // ray hit's surface) has none: it lowers its composed program with
@@ -72,12 +75,30 @@ fn select_uv(slot: MaterialTextureSlot, base_uv: vec2<f32>) -> vec2<f32> {
     return material_uv_transform(slot.offset_scale, slot.rotation, base_uv);
 }
 
+// A material graph's own texture reads (a compiled graph names a slot of the
+// material row, `material.tex_*`, and reads it here): the same note as
+// `sample_texture`'s, so a user's graph keeps its textures resident like any
+// other material's.
+fn material_graph_sample(index: u32, uv: vec2<f32>) -> vec4<f32> {
+    texture_demand_note(index, uv, dpdx(uv), dpdy(uv));
+    return textureSample(scene_textures[index], scene_sampler, uv);
+}
+fn material_graph_sample_level(index: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    texture_demand_note_level(index, level);
+    return textureSampleLevel(scene_textures[index], scene_sampler, uv, level);
+}
+fn material_graph_sample_grad(index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    texture_demand_note(index, uv, dx, dy);
+    return textureSampleGrad(scene_textures[index], scene_sampler, uv, dx, dy);
+}
+
 /// Sample texture from bindless array, or return fallback if MATERIAL_NO_TEXTURE
 fn sample_texture(slot: MaterialTextureSlot, base_uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
     if slot.texture_index == MATERIAL_NO_TEXTURE {
         return fallback;
     }
     let uv = select_uv(slot, base_uv);
+    texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));
     return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
 }
 

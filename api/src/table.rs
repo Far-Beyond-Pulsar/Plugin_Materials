@@ -10,12 +10,98 @@
 //! feature (`helio-pass-materials`) keeps one in step with the scene's
 //! texture store and publishes it as [`crate::MATERIAL_TEXTURES`].
 
-use crate::{MaterialBindingConfig, MaterialRow, MaterialSampler, MaterialTextureBindings};
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    MaterialBindingConfig, MaterialRow, MaterialSampler, MaterialTextureBindings,
+    TEXTURE_DEMAND_UNSEEN,
+};
+
+/// How the host reaches a table's texture-demand buffer
+/// ([`MaterialTextureBindings::demand`]) without naming the table: the host
+/// part of the plugin makes a port and puts it in the renderer's config, the
+/// table (made when the graph is built) publishes its buffer into it, and the
+/// host's per-frame derivation reads the buffer from it (to copy it back and
+/// reset it). A renderer without a port has a table that keeps its buffer to
+/// itself: the kinds' feedback passes write to it and nobody reads.
+///
+/// The feedback passes run on some frames only ([`crate::feedback::PERIOD`]);
+/// the port says which frames wrote the buffer, so the host copies and resets
+/// it once per measurement and never reads a frame's emptiness as demand.
+#[derive(Clone, Default)]
+pub struct TextureDemandPort {
+    buffer: Arc<Mutex<Option<wgpu::Buffer>>>,
+    measurements: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TextureDemandPort {
+    /// The current table's demand buffer, once a table has been built.
+    pub fn buffer(&self) -> Option<wgpu::Buffer> {
+        self.buffer.lock().ok()?.clone()
+    }
+
+    /// How many feedback passes have drawn so far (`feedback::FeedbackFrame::note_drawn`,
+    /// called by a pass that encoded draws). The host copies and resets the buffer
+    /// when this moved since the copy it made last: a frame in which no pass drew
+    /// (not a frame the passes run in, no feedback pass in the preset, every one
+    /// returning early or still compiling its pipeline) wrote nothing, and an empty
+    /// copy would read as "nothing is needed".
+    pub fn measurements(&self) -> u64 {
+        self.measurements.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn publish(&self, buffer: &wgpu::Buffer) {
+        if let Ok(mut slot) = self.buffer.lock() {
+            *slot = Some(buffer.clone());
+        }
+    }
+
+    /// The counter a table's passes count their draws in.
+    pub(crate) fn counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.measurements.clone()
+    }
+}
 
 /// Words of one `MaterialTextureData` row (seven 48-byte slots and a 16-byte
 /// parameter vector, `material_surface.wgsl`).
 pub const MATERIAL_TEXTURE_DATA_WORDS: usize =
     std::mem::size_of::<crate::MaterialTextureData>() / 4;
+
+/// A texture-demand buffer for `slots` table slots, every word
+/// [`TEXTURE_DEMAND_UNSEEN`]: what a table owns, and what a host that binds
+/// the materials' shaders without a table (a test) binds.
+pub fn create_demand_buffer(device: &wgpu::Device, slots: usize) -> wgpu::Buffer {
+    let demand = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material texture demand"),
+        size: crate::texture_demand_bytes(slots),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    {
+        let words: Vec<u8> = (0..slots).flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes()).collect();
+        demand
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("a buffer mapped at creation")
+            .copy_from_slice(&words);
+    }
+    demand.unmap();
+    demand
+}
+
+/// A feedback-parameters buffer for frame 0 ([`crate::feedback::TextureFeedbackParams`]):
+/// what a table owns, and what a host that binds the materials' shaders without
+/// a table (a test) binds.
+pub fn create_feedback_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Material texture feedback parameters"),
+        contents: bytemuck::bytes_of(&crate::feedback::TextureFeedbackParams::for_sample(0)),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}
 
 /// A material texture table: one view per slot, its sampler and metadata.
 pub struct MaterialTextureTable {
@@ -32,6 +118,15 @@ pub struct MaterialTextureTable {
     /// The scene's texture data rows and their buffer's epoch
     /// ([`Self::set_texture_data`]).
     texture_data: Option<(wgpu::Buffer, u64)>,
+    /// One `atomic<u32>` per slot: the mip each slot was read at this frame
+    /// (`texture_demand`, [`MaterialTextureBindings::demand`]).
+    demand: wgpu::Buffer,
+    /// The feedback pass's parameters for this frame (a read-only storage buffer,
+    /// [`crate::feedback::TextureFeedbackParams`]) and the origin they hold.
+    feedback: wgpu::Buffer,
+    feedback_origin: [u32; 2],
+    /// Feedback passes that drew, counted for the host (see [`TextureDemandPort`]).
+    drawn: Arc<std::sync::atomic::AtomicU64>,
     /// One entry per slot; never resized, so the views' addresses are
     /// stable until an entry is replaced (then `view_refs` is rebuilt).
     slots: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
@@ -50,11 +145,13 @@ pub struct MaterialTextureTable {
 
 impl MaterialTextureTable {
     /// An empty table as large as `device` binds ([`MaterialBindingConfig`]),
-    /// read with `sampler` (the default sampler without).
+    /// read with `sampler` (the default sampler without). Its demand buffer
+    /// is published to `port`.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sampler: Option<&MaterialSampler>,
+        port: Option<&TextureDemandPort>,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let binding = MaterialBindingConfig::for_device(device);
@@ -92,12 +189,21 @@ impl MaterialTextureTable {
             ),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let demand = create_demand_buffer(device, binding.max_textures);
+        let feedback = create_feedback_buffer(device);
+        if let Some(port) = port {
+            port.publish(&demand);
+        }
         let mut table = Self {
             _fallback_texture: fallback_texture,
             fallback_view,
             sampler,
             empty_texture_data,
             texture_data: None,
+            demand,
+            feedback,
+            feedback_origin: crate::feedback::origin(0),
+            drawn: port.map(TextureDemandPort::counter).unwrap_or_default(),
             slots: vec![None; binding.max_textures],
             view_refs: Vec::with_capacity(binding.max_textures),
             partial: helio_core::texture_table_binds_partially(device.features()),
@@ -194,6 +300,30 @@ impl MaterialTextureTable {
         true
     }
 
+    /// Points the feedback pass at the texel of each block it samples in frame
+    /// `frame` (`crate::feedback::origin_of_frame`): writes the parameters its
+    /// guard reads (16 bytes, in the frames it runs in) and moves the origin the
+    /// pass's viewport follows ([`MaterialTextureBindings::feedback_origin`]),
+    /// which is [`crate::feedback::INACTIVE`] in the frames it does not run in.
+    pub fn set_feedback_frame(&mut self, queue: &wgpu::Queue, frame: u64) {
+        let origin = crate::feedback::origin_of_frame(frame);
+        if crate::feedback::is_active(origin) && origin != self.feedback_origin {
+            let params = crate::feedback::TextureFeedbackParams {
+                origin,
+                decimate: crate::feedback::DECIMATE,
+                _pad: 0,
+            };
+            queue.write_buffer(&self.feedback, 0, bytemuck::bytes_of(&params));
+        }
+        self.feedback_origin = origin;
+    }
+
+    /// What the feedback passes of this frame count their draws in
+    /// ([`crate::feedback::FeedbackFrame`]), published beside the table.
+    pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame<'_> {
+        crate::feedback::FeedbackFrame::new(&self.drawn)
+    }
+
     /// The table as drawers bind it: every slot, or where the device binds
     /// arrays partially the first [`Self::set_live_slots`] ones (a drawer's
     /// layout and shader keep the full capacity).
@@ -210,6 +340,9 @@ impl MaterialTextureTable {
                 .map_or(&self.empty_texture_data, |(buffer, _)| buffer),
             texture_views: &self.view_refs[..bound],
             sampler: &self.sampler,
+            demand: &self.demand,
+            feedback: &self.feedback,
+            feedback_origin: self.feedback_origin,
             version: self.version,
         }
     }
@@ -253,7 +386,7 @@ impl MaterialStandIn {
             usage: wgpu::BufferUsages::STORAGE,
         });
         Self {
-            table: MaterialTextureTable::new(device, queue, None),
+            table: MaterialTextureTable::new(device, queue, None, None),
             rows,
         }
     }
