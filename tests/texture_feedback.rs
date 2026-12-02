@@ -238,6 +238,29 @@ struct Inputs {
     params: wgpu::Buffer,
 }
 
+/// The frame depth a scene draws into and measures against: a texture of its
+/// own (`extent` square, `layers` deep) or one the scenes of the other eyes
+/// share, and the layer that is this scene's.
+struct DepthSpec {
+    extent: u32,
+    layers: u32,
+    layer: u32,
+    shared: Option<wgpu::Texture>,
+}
+
+impl DepthSpec {
+    /// A one-layer depth of `extent` pixels a side (larger than `FRAME`: the
+    /// frame is the corner of it, as under dynamic resolution).
+    fn own(extent: u32) -> Self {
+        Self { extent, layers: 1, layer: 0, shared: None }
+    }
+
+    /// A depth array of `layers` eyes, FRAME pixels a side, for the scene of `layer`.
+    fn eyes(depth: &wgpu::Texture, layer: u32) -> Self {
+        Self { extent: FRAME, layers: depth.depth_or_array_layers(), layer, shared: Some(depth.clone()) }
+    }
+}
+
 /// A scene drawn and measured: a depth prepass of `quads`, then the feedback
 /// pass over them, once per entry of `frames` (the pass's frame number, so its
 /// sampled texel). Each frame returns the demand words it recorded.
@@ -250,6 +273,8 @@ struct Scene {
     empty_group: wgpu::BindGroup,
     group: wgpu::BindGroup,
     depth: wgpu::Texture,
+    /// The layer of `depth` this scene is the frame of (an eye).
+    layer: u32,
     demand: wgpu::Buffer,
     params: wgpu::Buffer,
     quads: usize,
@@ -263,6 +288,19 @@ impl Scene {
         feedback_layout: feedback::FeedbackLayout,
         feedback_config: feedback::FeedbackConfig,
         inputs: Option<Inputs>,
+    ) -> Self {
+        Self::build(gpu, bindless, quads, feedback_layout, feedback_config, inputs, DepthSpec::own(FRAME))
+    }
+
+    /// A scene whose frame depth is `depth` (see [`DepthSpec`]).
+    fn build(
+        gpu: Gpu,
+        bindless: bool,
+        quads: &[Quad],
+        feedback_layout: feedback::FeedbackLayout,
+        feedback_config: feedback::FeedbackConfig,
+        inputs: Option<Inputs>,
+        depth_spec: DepthSpec,
     ) -> Self {
         let device = &gpu.device;
         let config = binding(bindless);
@@ -385,19 +423,22 @@ impl Scene {
             cache: None,
         });
 
-        let depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("frame depth"),
-            size: wgpu::Extent3d {
-                width: FRAME,
-                height: FRAME,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let layer = depth_spec.layer;
+        let depth = depth_spec.shared.unwrap_or_else(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("frame depth"),
+                size: wgpu::Extent3d {
+                    width: depth_spec.extent,
+                    height: depth_spec.extent,
+                    depth_or_array_layers: depth_spec.layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         });
         let (views, demand, params) = match inputs {
             Some(inputs) => (inputs.views, inputs.demand, inputs.params),
@@ -420,7 +461,7 @@ impl Scene {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let depth_view = depth.create_view(&Default::default());
+        let depth_view = feedback::eye_depth_view(&depth, layer);
         let textures = helio_mats::MaterialTextureBindings {
             material_textures: &rows,
             texture_views: &view_refs,
@@ -462,6 +503,7 @@ impl Scene {
             empty_group,
             group,
             depth,
+            layer,
             demand,
             params,
         }
@@ -489,7 +531,7 @@ impl Scene {
     /// The depth prepass and the feedback pass over it, sampling the texel `origin` of
     /// each block, into `encoder`. The parameters buffer must hold that origin.
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, origin: [u32; 2]) {
-        let depth_view = self.depth.create_view(&Default::default());
+        let depth_view = feedback::eye_depth_view(&self.depth, self.layer);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("prepass"),
@@ -506,6 +548,8 @@ impl Scene {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            // The frame is the corner of a depth that may be larger (dynamic resolution).
+            pass.set_viewport(0.0, 0.0, FRAME as f32, FRAME as f32, 0.0, 1.0);
             pass.set_pipeline(&self.prepass);
             pass.set_bind_group(0, &self.empty_group, &[]);
             pass.draw(0..4, 0..self.quads as u32);
@@ -771,6 +815,217 @@ fn every_pixel_is_sampled_within_a_cycle_of_runs() {
         assert_eq!(first, second);
     });
     eprintln!("coverage: {ran} run(s)");
+}
+
+/// Under dynamic resolution the frame is the corner of a larger depth (the pass is
+/// given the frame's size, the attachment is the depth's). The pass must measure
+/// what it measures with a depth of the frame's own size: the same levels, the same
+/// hidden surfaces, word for word, at every sample, whatever the depth's size
+/// (a multiple of the frame's, and one that is not a multiple of the block).
+#[test]
+fn a_depth_larger_than_the_frame_is_read_inside_the_frames_size() {
+    let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
+    let scenes: [(&str, Vec<Quad>); 2] = [
+        (
+            "exact levels",
+            vec![
+                quad([0, 0, 24, 24], 0.5, 1),
+                quad([32, 0, 50, 18], 0.5, 2),
+                quad([0, 32, 32, 64], 0.5, 3),
+                // Against the frame's last column and row, where the guard reads a neighbour.
+                quad([32, 32, 64, 64], 0.5, 5),
+            ],
+        ),
+        ("visibility", hidden_and_visible_scene().to_vec()),
+    ];
+    let devices = [gpu(false), gpu(true)];
+    let mut ran = 0;
+    for divisor in DIVISORS {
+        for pattern in PATTERNS {
+            for bindless in [true, false] {
+                for (name, quads) in &scenes {
+                    let Some(device) = devices[usize::from(bindless)].as_ref() else { continue };
+                    let copy = || Gpu { device: device.device.clone(), queue: device.queue.clone() };
+                    for extent in [FRAME * 2, FRAME + 5] {
+                        let own = Scene::new(copy(), bindless, quads, layout(divisor), config(pattern), None);
+                        let larger = Scene::build(
+                            copy(),
+                            bindless,
+                            quads,
+                            layout(divisor),
+                            config(pattern),
+                            None,
+                            DepthSpec::own(extent),
+                        );
+                        assert_eq!(larger.depth.width(), extent);
+                        for sample in 0..u64::from(layout(divisor).block_texels()) {
+                            assert_eq!(
+                                own.frame(sample),
+                                larger.frame(sample),
+                                "{name}, 1/{divisor} {pattern:?}, a depth of {extent} under a frame of {FRAME}, sample {sample}"
+                            );
+                        }
+                        ran += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran > 0 || !require_gpu());
+    eprintln!("depth larger than the frame: {ran} GPU run(s)");
+}
+
+// ── A frame of several eyes (a depth array) ──────────────────────────────────
+
+/// The quads of each eye. Eye 0 sees slot 1 small and near the corner, in front of
+/// everything at depth 0.9, and slot 2 far and small; eye 1 sees slot 1 large and
+/// far behind, slot 3 in front of it (a texture eye 0 never draws, at a place where
+/// eye 0's depth is nearer than it: reading eye 0's layer for eye 1 hides it).
+fn eye_quads() -> [Vec<Quad>; 2] {
+    [
+        vec![quad([0, 0, 32, 32], 0.9, 1), Quad { uv_scale: 1.5, ..quad([40, 40, 48, 48], 0.5, 2) }],
+        vec![
+            Quad { uv_scale: 1.5, ..quad([0, 0, 64, 64], 0.3, 1) },
+            Quad { uv_scale: 1.5, ..quad([8, 8, 24, 24], 0.5, 3) },
+        ],
+    ]
+}
+
+/// Slots 1 and 3 and 2 as the union of both eyes names them: slot 1 at the finer
+/// of the eyes' levels (256 texels over 32 pixels is level 3, 384 over 64 level 2),
+/// slot 2 (eye 0 only, 384 texels over 8 pixels: level 5) and slot 3 (eye 1 only,
+/// 384 over 16: level 4). The UVs of these three quads span 1.5 textures so that no level sits on a
+/// power of two, where a helper lane's rounding could tip it.
+const UNION: [(usize, i32); 3] = [(1, 2), (2, 5), (3, 4)];
+
+/// Both eyes' scenes over one depth array, one demand buffer and one parameter
+/// buffer: what a multiview frame's two layers are.
+fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) -> Option<[Scene; 2]> {
+    let first = gpu(bindless)?;
+    let depth = first.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("multiview frame depth"),
+        size: wgpu::Extent3d { width: FRAME, height: FRAME, depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let views = first.slots();
+    let demand = helio_mats::create_demand_buffer(&first.device, SLOTS);
+    let params = helio_mats::create_feedback_buffer(&first.device);
+    let quads = eye_quads();
+    let make = |eye: usize| {
+        Scene::build(
+            Gpu { device: first.device.clone(), queue: first.queue.clone() },
+            bindless,
+            &quads[eye],
+            layout(divisor),
+            config(pattern),
+            Some(Inputs { views: views.clone(), demand: demand.clone(), params: params.clone() }),
+            DepthSpec::eyes(&depth, eye as u32),
+        )
+    };
+    Some([make(0), make(1)])
+}
+
+/// Runs the eyes' passes in one submission against one reset demand buffer; `eyes`
+/// names which draw, in order.
+fn run_eyes(scenes: &[Scene; 2], eyes: &[usize], origin: [u32; 2]) -> Vec<u32> {
+    let first = &scenes[0];
+    let params = TextureFeedbackParams::new(origin, first.layout, first.config);
+    first.gpu.queue.write_buffer(&first.params, 0, bytemuck::bytes_of(&params));
+    first.gpu.queue.write_buffer(&first.demand, 0, &vec![0xFFu8; SLOTS * 4]);
+    let mut encoder = first.gpu.device.create_command_encoder(&Default::default());
+    for eye in eyes {
+        scenes[*eye].encode(&mut encoder, origin);
+    }
+    first.gpu.queue.submit([encoder.finish()]);
+    first.gpu.read(&first.demand)
+}
+
+/// Two layers, near and far textures in each, one demand buffer the eyes both
+/// feed: a texture seen in one eye only is still demanded, a texture both see is
+/// at the finer level of the two (the buffer is a union), and each eye is judged
+/// against its own layer's depth (eye 1's slot 3 sits under eye 0's nearer
+/// surface in layer 0, and would be hidden if layer 0 were read for it).
+#[test]
+fn both_eyes_feed_one_union_and_a_texture_one_eye_sees_is_demanded() {
+    let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
+    let mut ran = 0;
+    for divisor in DIVISORS {
+        for pattern in PATTERNS {
+            for bindless in [true, false] {
+                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else { continue };
+                for sample in 0..u64::from(scenes[0].layout.block_texels()) {
+                    let origin = feedback::origin(pattern, divisor, sample);
+                    let context = format!("1/{divisor} {pattern:?} bindless={bindless} sample {sample}");
+                    // Both eyes in one measurement: the union.
+                    let both = run_eyes(&scenes, &[0, 1], origin);
+                    for (slot, expected) in UNION {
+                        assert_eq!(level(both[slot]), expected, "slot {slot}, {context}");
+                    }
+                    assert_eq!(both[4], UNSEEN, "{context}");
+                    // Eye 0 alone never names slot 3; eye 1 alone never names slot 2.
+                    let left = run_eyes(&scenes, &[0], origin);
+                    assert_eq!(left[3], UNSEEN, "slot 3 is eye 1's only, {context}");
+                    assert_eq!(level(left[1]), 3, "eye 0 sees slot 1 at level 3, {context}");
+                    assert_eq!(level(left[2]), 5, "{context}");
+                    let right = run_eyes(&scenes, &[1], origin);
+                    assert_eq!(right[2], UNSEEN, "slot 2 is eye 0's only, {context}");
+                    assert_eq!(level(right[1]), 2, "eye 1 sees slot 1 at level 2, {context}");
+                    assert_eq!(level(right[3]), 4, "{context}");
+                    ran += 1;
+                }
+            }
+        }
+    }
+    assert!(ran > 0 || !require_gpu());
+    eprintln!("multiview union: {ran} GPU run(s)");
+}
+
+/// The clock's eyes drive the passes: one eye a run, the run's texel, the demand a
+/// host would read and reset after each run. Over the bound the clock promises, the
+/// measurements name every texture of both eyes at the levels the union has, and a
+/// texture only the second eye shows is named within `2 * eyes - 1` runs.
+#[test]
+fn the_clocks_eyes_measure_every_eye_within_the_bound() {
+    let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
+    let mut ran = 0;
+    for divisor in DIVISORS {
+        for pattern in PATTERNS {
+            for bindless in [true, false] {
+                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else { continue };
+                let mut clock = feedback::FeedbackClock::default();
+                let mut measured = [i32::MAX; SLOTS];
+                let mut first_seen = [None; SLOTS];
+                let bound = 2 * 2 - 1;
+                for run in 0..(scenes[0].layout.block_texels() as usize + 1) * 2 {
+                    let (origin, eye) = clock.advance_eyes(scenes[0].layout, scenes[0].config, 2);
+                    assert!(feedback::is_active(origin));
+                    let words = run_eyes(&scenes, &[eye as usize], origin);
+                    for (slot, word) in words.iter().enumerate() {
+                        if *word != UNSEEN {
+                            measured[slot] = measured[slot].min(level(*word));
+                            first_seen[slot].get_or_insert(run);
+                        }
+                    }
+                    ran += 1;
+                }
+                for (slot, expected) in UNION {
+                    assert_eq!(measured[slot], expected, "slot {slot} 1/{divisor} {pattern:?} bindless={bindless}");
+                    assert!(
+                        first_seen[slot].unwrap() < bound,
+                        "slot {slot} was first noted by run {:?}, past the bound of {bound}",
+                        first_seen[slot]
+                    );
+                }
+            }
+        }
+    }
+    assert!(ran > 0 || !require_gpu());
+    eprintln!("clock eyes: {ran} GPU run(s)");
 }
 
 // ── The whole path, over a real frame ────────────────────────────────────────

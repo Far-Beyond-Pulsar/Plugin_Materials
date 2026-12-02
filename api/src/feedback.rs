@@ -21,6 +21,18 @@
 //! thin surface is not missed for good; the host's demand logic holds a mip a
 //! few seconds, which is what that rotation needs.
 //!
+//! The guard's depth is the frame's after the opaque geometry (the pass runs in
+//! `Slot::Feedback`, before the overlay phase), so a surface that a **later
+//! phase's** surface covers (water drawn in `Phase::Overlay`) is judged against
+//! the depth without it. That only ever over-asks: the covered texture is noted
+//! as visible, so it is held finer than an opaque overlay needs and never
+//! coarser than what is seen. It is left so on purpose: the overlay kinds draw
+//! translucent surfaces that show what is below them, and a correct guard needs
+//! their depth, which means running the slot after the overlay phase (a change
+//! of Helio's preset order that also moves the feedback behind lighting) or a
+//! second depth read per pass, for a texture or two held finer under an opaque
+//! overlay.
+//!
 //! The settings (`texture_feedback`, `helio_pass_materials::TEXTURE_FEEDBACK_SETTINGS`)
 //! become two typed values: [`FeedbackLayout`] (whether the passes exist and
 //! the resolution divisor: baked into the graph and the pipelines, a change
@@ -299,23 +311,46 @@ pub struct FeedbackClock {
 
 impl FeedbackClock {
     /// Counts one render and returns the texel the pass samples in it, or
-    /// [`INACTIVE`] where it does not run.
+    /// [`INACTIVE`] where it does not run (a frame of one view:
+    /// [`Self::advance_eyes`] with one eye).
     pub fn advance(&mut self, layout: FeedbackLayout, config: FeedbackConfig) -> [u32; 2] {
+        self.advance_eyes(layout, config, 1).0
+    }
+
+    /// [`Self::advance`] for a frame of `eyes` views that share one depth array
+    /// (one layer an eye; a single-pass stereo frame): the texel to sample and
+    /// the eye (layer) whose depth and camera the run measures, `([INACTIVE], 0)`
+    /// where the pass does not run. The eyes are swept the way the texels are,
+    /// by the same run counter, so the pass costs what a mono view's does and
+    /// the demand buffer (a union: both eyes feed one `atomicMin`) sees every
+    /// eye:
+    /// - the run counter walks `(divisor^2 + 1) * eyes` positions; position `p`
+    ///   samples sweep texel `p / eyes` and names eye `(p % eyes + s + s / eyes + s / eyes^2) % eyes` (`s = p / eyes`),
+    ///   so every (eye, texel) pair comes once in that many runs (the eye is a rotation of the group by a function of the texel), each group of
+    ///   `eyes` consecutive runs names every eye once (an eye is measured within
+    ///   `2 * eyes - 1` runs), and the eye changes with the texel's position too,
+    ///   so a consumer that takes every second or fourth run does not see one
+    ///   eye only;
+    /// - with one eye this is exactly [`Self::advance`]'s sweep.
+    pub fn advance_eyes(&mut self, layout: FeedbackLayout, config: FeedbackConfig, eyes: u32) -> ([u32; 2], u32) {
         let render = self.renders;
         self.renders += 1;
         if !layout.enabled {
-            return INACTIVE;
+            return (INACTIVE, 0);
         }
         let period = u64::from(config.period.clamp(1, MAX_PERIOD));
         if (render % (8 * period + 1)) % period != 0 {
-            return INACTIVE;
+            return (INACTIVE, 0);
         }
         let run = self.runs;
         self.runs += 1;
+        let eyes = u64::from(eyes.max(1));
         let texels = u64::from(layout.block_texels());
-        let position = run % (texels + 1);
-        let sample = if position == texels { texels / 2 } else { position };
-        origin(config.pattern, layout.divisor, sample)
+        let position = run % ((texels + 1) * eyes);
+        let step = position / eyes;
+        let eye = (position % eyes + step + step / eyes + step / (eyes * eyes)) % eyes;
+        let sample = if step == texels { texels / 2 } else { step };
+        (origin(config.pattern, layout.divisor, sample), eye as u32)
     }
 
     /// Renders counted.
@@ -377,6 +412,21 @@ pub fn depth_attachment(view: &wgpu::TextureView) -> wgpu::RenderPassDepthStenci
     }
 }
 
+/// One eye's depth of a frame whose depth is a layer array (single-pass
+/// stereo): a plain 2D view of layer `eye`. It is both the pass's attachment
+/// (a pass that is not multiview attaches one layer) and the guard's
+/// `texture_feedback_depth` (a 2D binding), so the guard needs no array form.
+/// A one-layer depth gives its only layer for eye 0.
+pub fn eye_depth_view(depth: &wgpu::Texture, eye: u32) -> wgpu::TextureView {
+    depth.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("Texture feedback eye depth"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: eye.min(depth.depth_or_array_layers().saturating_sub(1)),
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
 /// The depth state of a feedback pipeline: no test and no write. Visibility is
 /// the guard's (a test would run after the fragment's side effects), and the
 /// attachment is the frame's depth only because a pass needs one.
@@ -428,9 +478,18 @@ impl<'a> FeedbackFrame<'a> {
 
 /// Whether a feedback pass skips this frame, before it opens a render pass: the
 /// table says it is not a render the passes run in (the cadence, or the
-/// feedback is off), or the frame is a multiview one (VR: the depth is a
-/// two-layer array, which the guard's 2D binding cannot read, and one
-/// low-resolution pass cannot stand for both eyes).
+/// feedback is off), or the frame is a multiview one (a two-layer depth array).
+///
+/// A multiview frame is skipped because the drawers have no camera for an eye
+/// but the first: every shader reads `cameras[0]` (the camera buffer holds
+/// both eyes, 400 bytes apart, which a binding cannot offset to) and no pass
+/// selects by `view_index`, and Helio's single-pass stereo is not run by any
+/// host (`render_xr` draws an eye at a time into a one-layer depth, and the
+/// headset session draws each eye with a renderer of its own, so each has its
+/// own table, clock and demand: the passes measure there as in a mono frame).
+/// What a multiview frame needs once the shading passes pick a camera per view
+/// is built: [`FeedbackClock::advance_eyes`] sweeps the eyes and
+/// [`eye_depth_view`] reads a layer (`.agents/TEXTURE_STREAMING_PLAN.md`, M-1).
 ///
 /// A registry without a table runs (the stand-in table's origin is active).
 pub fn skips(registry: &helio_core::ResourceRegistry<'_>) -> bool {
@@ -621,6 +680,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The (origin, eye) of every run of a frame of `eyes` views.
+    fn eye_runs(layout: FeedbackLayout, config: FeedbackConfig, eyes: u32, runs: usize) -> Vec<([u32; 2], u32)> {
+        let mut clock = FeedbackClock::default();
+        let mut out = Vec::new();
+        while out.len() < runs {
+            let (origin, eye) = clock.advance_eyes(layout, config, eyes);
+            if is_active(origin) {
+                out.push((origin, eye));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn one_eye_is_the_sweep_the_clock_always_had() {
+        for pattern in [SamplePattern::Bayer, SamplePattern::Raster] {
+            for layout in layouts() {
+                let config = FeedbackConfig { pattern, ..Default::default() };
+                let (mut mono, mut eyed) = (FeedbackClock::default(), FeedbackClock::default());
+                for _ in 0..200 {
+                    let (origin, eye) = eyed.advance_eyes(layout, config, 1);
+                    assert_eq!(mono.advance(layout, config), origin);
+                    assert_eq!(eye, 0);
+                }
+                // A count of zero eyes is one.
+                assert_eq!(FeedbackClock::default().advance_eyes(layout, config, 0).1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn every_eye_is_measured_within_a_bounded_number_of_runs_at_every_divisor_and_eye_count() {
+        for pattern in [SamplePattern::Bayer, SamplePattern::Raster] {
+            for layout in layouts() {
+                let config = FeedbackConfig { pattern, ..Default::default() };
+                for eyes in [2u32, 3, 4, 6, 8] {
+                    let cycle = (layout.block_texels() as usize + 1) * eyes as usize;
+                    let runs = eye_runs(layout, config, eyes, 3 * cycle);
+                    // Each group of `eyes` consecutive runs (from the first) names every eye once.
+                    for group in runs.chunks_exact(eyes as usize) {
+                        let named: std::collections::HashSet<u32> = group.iter().map(|(_, eye)| *eye).collect();
+                        assert_eq!(named.len(), eyes as usize, "{pattern:?} {layout:?} {eyes} eyes: {group:?}");
+                    }
+                    // So the wait for an eye never passes `2 * eyes - 1` runs, from any run.
+                    for eye in 0..eyes {
+                        let mut last = None;
+                        for (at, (_, named)) in runs.iter().enumerate() {
+                            if *named == eye {
+                                if let Some(last) = last {
+                                    assert!(at - last <= 2 * eyes as usize - 1, "{layout:?} {eyes} eyes: eye {eye} waited {}", at - last);
+                                }
+                                last = Some(at);
+                            }
+                        }
+                    }
+                    // And every (eye, texel) pair comes within one cycle of runs, each once
+                    // (the block's middle texel twice, the cycle's one repeat).
+                    let mut seen = std::collections::HashMap::new();
+                    for (origin, eye) in &runs[..cycle] {
+                        *seen.entry((*eye, *origin)).or_insert(0u32) += 1;
+                    }
+                    assert_eq!(seen.len() as u32, eyes * layout.block_texels(), "{pattern:?} {layout:?} {eyes} eyes");
+                    assert!(seen.values().all(|count| *count <= 2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_consumer_of_every_second_to_fourth_run_is_never_pinned_to_one_eye() {
+        for layout in layouts() {
+            for eyes in [2u32, 3, 4] {
+                let runs = eye_runs(layout, FeedbackConfig::default(), eyes, 64 * eyes as usize);
+                for stride in [2usize, 3, 4] {
+                    // A consumer whose stride is a multiple of the whole cycle of runs sees one position by
+                    // construction (the same limit the texels have): a divisor of 1 with two eyes is 4 runs.
+                    if stride % ((layout.block_texels() as usize + 1) * eyes as usize) == 0 {
+                        continue;
+                    }
+                    let named: std::collections::HashSet<u32> =
+                        runs.iter().step_by(stride).take(4 * eyes as usize).map(|(_, eye)| *eye).collect();
+                    assert!(named.len() >= 2, "{layout:?} {eyes} eyes, every {stride}th run: {named:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eyes_follow_the_cadence_like_texels_do() {
+        // The eye counter is the run counter: a render the cadence skips moves neither.
+        let layout = FeedbackLayout::default();
+        let config = FeedbackConfig { period: 3, ..Default::default() };
+        let mut clock = FeedbackClock::default();
+        let named: Vec<u32> = (0..400)
+            .filter_map(|_| {
+                let (origin, eye) = clock.advance_eyes(layout, config, 2);
+                is_active(origin).then_some(eye)
+            })
+            .collect();
+        let expected: Vec<u32> = eye_runs(layout, FeedbackConfig::default(), 2, named.len())
+            .into_iter()
+            .map(|(_, eye)| eye)
+            .collect();
+        assert_eq!(named, expected);
     }
 
     #[test]
