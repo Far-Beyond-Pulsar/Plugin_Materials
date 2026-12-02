@@ -55,6 +55,10 @@ struct SceneTextureEntry {
     // The handle names the id's current texture identity (not released since, and
     // the id exists). A named id with physical 0 is a texture without video memory.
     named: bool,
+    // How the bound texture's texels become the value a read returns (`TEXTURE_MODE_*`).
+    // The entry's own field: only meaningful where `physical` is not 0 (the fallback and
+    // a texture without video memory are read plain whatever it says).
+    mode: u32,
 }
 
 // The entry of `handle`.
@@ -70,7 +74,26 @@ fn scene_texture_entry(handle: u32) -> SceneTextureEntry {
         select(0u, physical, bound),
         select(0u, words.y & TEXTURE_ENTRY_FIRST_LEVEL_MASK, bound),
         named,
+        (words.x >> TEXTURE_ENTRY_MODE_SHIFT) & 7u,
     );
+}
+
+// What a normal map read from two channels has for the mean normal's length (the alpha
+// of a BC7 normal map, which drives specular anti-aliasing): a BC5 group has no such
+// channel, so its spread is one (no widening). The one place that says so.
+const SCENE_NORMAL_RG_SPREAD: f32 = 1.0;
+
+// A texel read from `entry`'s texture, as the entry says it is read. A normal stored in
+// two channels (`TEXTURE_MODE_NORMAL_RG`, BC5) gets its third rebuilt, in the encoding
+// every consumer of a normal map decodes (`* 2 - 1`): the same vec4 layout a BC7 normal
+// map gives, with the spread constant in alpha. Every other mode is the texel itself.
+// Applied to what the texture unit returned, so a read stays in uniform control flow.
+fn scene_texture_decode(entry: SceneTextureEntry, texel: vec4<f32>) -> vec4<f32> {
+    if entry.mode == TEXTURE_MODE_NORMAL_RG && entry.physical != 0u {
+        let xy = texel.rg * 2.0 - 1.0;
+        return vec4<f32>(texel.rg, sqrt(max(0.0, 1.0 - dot(xy, xy))) * 0.5 + 0.5, SCENE_NORMAL_RG_SPREAD);
+    }
+    return texel;
 }
 
 // Whether `handle` names an id of the table (`NONE` and anything past the entries do
@@ -112,17 +135,20 @@ fn scene_texture_extent(handle: u32) -> vec2<u32> {
 
 // Implicit derivatives: a fragment stage.
 fn scene_texture_read(handle: u32, uv: vec2<f32>) -> vec4<f32> {
-    return scene_texture_slot_read(scene_texture_entry(handle).physical, uv);
+    let entry = scene_texture_entry(handle);
+    return scene_texture_decode(entry, scene_texture_slot_read(entry.physical, uv));
 }
 
 // An explicit level.
 fn scene_texture_read_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
-    return scene_texture_slot_read_level(scene_texture_entry(handle).physical, uv, level);
+    let entry = scene_texture_entry(handle);
+    return scene_texture_decode(entry, scene_texture_slot_read_level(entry.physical, uv, level));
 }
 
 // Explicit gradients: any stage.
 fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    return scene_texture_slot_read_grad(scene_texture_entry(handle).physical, uv, dx, dy);
+    let entry = scene_texture_entry(handle);
+    return scene_texture_decode(entry, scene_texture_slot_read_grad(entry.physical, uv, dx, dy));
 }
 
 // ── Reads that note the mip they read (`texture_demand.wgsl`) ───────────────
@@ -132,21 +158,21 @@ fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f
 fn scene_texture_sample(handle: u32, uv: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
     texture_demand_note(handle, entry, uv, dpdx(uv), dpdy(uv));
-    return scene_texture_slot_read(entry.physical, uv);
+    return scene_texture_decode(entry, scene_texture_slot_read(entry.physical, uv));
 }
 
 // An explicit level (`textureSampleLevel`).
 fn scene_texture_sample_level(handle: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
     texture_demand_note_level(handle, entry, level);
-    return scene_texture_slot_read_level(entry.physical, uv, level);
+    return scene_texture_decode(entry, scene_texture_slot_read_level(entry.physical, uv, level));
 }
 
 // Explicit gradients (`textureSampleGrad`).
 fn scene_texture_sample_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
     texture_demand_note(handle, entry, uv, dx, dy);
-    return scene_texture_slot_read_grad(entry.physical, uv, dx, dy);
+    return scene_texture_decode(entry, scene_texture_slot_read_grad(entry.physical, uv, dx, dy));
 }
 
 // Notes an explicit level without reading (a stage that only records: the voxel

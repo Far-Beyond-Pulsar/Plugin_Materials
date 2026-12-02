@@ -25,6 +25,13 @@
 //!    reconstructs the third when the entry says so (never, here: the branch itself
 //!    is the cost).
 //!
+//! 6. `shared read without mode` (phase D1b's baseline): the entry fetch and the table read of
+//!    the shared read as it was before the mode, written out here from `scene_texture_entry`
+//!    and `scene_texture_slot_read`.
+//! 7. `shared read, entries say normal-from-RG` (phase D1b): candidate 2 over entries whose
+//!    mode is 1, the branch taken on every read (an upper bound: a pixel reads one normal map).
+//!    2 over 6 is the cost of the mode branch itself.
+//!
 //! The entry buffer holds a million ids (8 MB) and the four handles name ids spread
 //! over it, so the fetch is from four distinct cache lines of a large buffer (as a
 //! scene whose materials name few textures a draw reads them), not from an
@@ -156,6 +163,18 @@ fn class_read(vid: u32, uv: vec2<f32>) -> vec4<f32> {
     return combine(class_read(VID_0, uv), class_read(VID_1, uv), class_read(VID_2, uv), class_read(VID_3, uv));
 }
 
+// 6. The shared read as it was before phase D1b: the entry fetch of `scene_texture_entry` and the
+// table read, no mode (the baseline the mode branch is measured against).
+fn plain_shared(vid: u32, uv: vec2<f32>) -> vec4<f32> {
+    let entry = scene_texture_entry(handle_of(vid));
+    return scene_texture_slot_read(entry.physical, uv);
+}
+
+@fragment fn frag_shared_plain(input: Quad) -> @location(0) vec4<f32> {
+    let uv = input.uv;
+    return combine(plain_shared(VID_0, uv), plain_shared(VID_1, uv), plain_shared(VID_2, uv), plain_shared(VID_3, uv));
+}
+
 // 5. The entry's mode: a normal in two channels rebuilds the third.
 fn mode_read(vid: u32, uv: vec2<f32>) -> vec4<f32> {
     let word = entry_of(handle_of(vid));
@@ -180,15 +199,19 @@ enum Candidate {
     Entry,
     EntrySampler,
     EntryMode,
+    SharedPlain,
+    SharedNormal,
 }
 
 impl Candidate {
-    const ALL: [Candidate; 5] = [
+    const ALL: [Candidate; 7] = [
         Self::Today,
         Self::Shared,
         Self::Entry,
         Self::EntrySampler,
         Self::EntryMode,
+        Self::SharedPlain,
+        Self::SharedNormal,
     ];
 
     fn name(self) -> &'static str {
@@ -198,6 +221,8 @@ impl Candidate {
             Self::Entry => "3. entry fetch + table read",
             Self::EntrySampler => "4. entry fetch + sampler switch (D2)",
             Self::EntryMode => "5. entry fetch + mode branch (D1)",
+            Self::SharedPlain => "6. shared read without mode (before D1b)",
+            Self::SharedNormal => "7. shared read, entries say normal-from-RG",
         }
     }
 
@@ -208,6 +233,8 @@ impl Candidate {
             Self::Entry => "frag_entry",
             Self::EntrySampler => "frag_entry_sampler",
             Self::EntryMode => "frag_entry_mode",
+            Self::SharedPlain => "frag_shared_plain",
+            Self::SharedNormal => "frag_shared",
         }
     }
 }
@@ -421,21 +448,38 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     });
     queue.write_buffer(&entries, 0, bytemuck::cast_slice(&words));
 
-    let mut bind_entries = Vec::new();
+    // The same entries with mode 1 (a normal from two channels) in every one: what the
+    // shared read costs when the branch is taken.
+    let normal_entries = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture entries, normal from two channels"),
+        size: u64::from(IDS) * 8,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    for vid in VIDS {
+        words[(vid * 2) as usize] |= 1 << 27;
+    }
+    queue.write_buffer(&normal_entries, 0, bytemuck::cast_slice(&words));
+
     // The table's own entry binding (2) holds the bench's entries: the shared read and
     // the hand-written candidates fetch from the same buffer.
-    binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, &entries);
-    for (index, extra) in extra.iter().enumerate() {
-        bind_entries.push(wgpu::BindGroupEntry {
-            binding: FIRST_EXTRA_SAMPLER + index as u32,
-            resource: wgpu::BindingResource::Sampler(extra),
-        });
-    }
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &table_layout,
-        entries: &bind_entries,
-    });
+    let make_group = |entries: &wgpu::Buffer| {
+        let mut bind_entries = Vec::new();
+        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, entries);
+        for (index, extra) in extra.iter().enumerate() {
+            bind_entries.push(wgpu::BindGroupEntry {
+                binding: FIRST_EXTRA_SAMPLER + index as u32,
+                resource: wgpu::BindingResource::Sampler(extra),
+            });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &table_layout,
+            entries: &bind_entries,
+        })
+    };
+    let group = make_group(&entries);
+    let group_normal = make_group(&normal_entries);
 
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: None,
@@ -508,7 +552,8 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
                 multiview_mask: None,
             });
             pass.set_pipeline(&shading[index]);
-            pass.set_bind_group(0, &group, &[]);
+            let entries = if Candidate::ALL[index] == Candidate::SharedNormal { &group_normal } else { &group };
+            pass.set_bind_group(0, entries, &[]);
             pass.draw(0..4, 0..layers);
         }
         encoder.resolve_query_set(&queries, 0..2, &resolve, 0);
@@ -572,6 +617,14 @@ fn table_read_candidates() {
                 spread
             );
         }
+        let (shared_plain, shared_normal) = (results[5].1, results[6].1);
+        eprintln!(
+            "  D1b mode branch: shared read with the branch (mode 0) over without it: {:+.4} ms = {:+.2} % of the shading pass; with the branch taken (mode 1, every read): {:+.4} ms = {:+.2} %",
+            shared - shared_plain,
+            (shared - shared_plain) / shared_plain * 100.0,
+            shared_normal - shared_plain,
+            (shared_normal - shared_plain) / shared_plain * 100.0
+        );
         let entry = results[2].1;
         eprintln!(
             "  GATE entry fetch over today: {:+.4} ms = {:+.2} % of the shading pass (limit 5 %); over the shared read: {:+.2} %",

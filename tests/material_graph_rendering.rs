@@ -285,6 +285,39 @@ fn material_input(input: VertexOutput) -> MaterialInput {
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The device holds BC5 and BC7 (the normal map fixtures need it).
+    has_bc: bool,
+}
+
+/// The format a normal map fixture is stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalForm {
+    /// Uncompressed: the texels as authored (the reference).
+    Rgba8,
+    /// BC7: three channels and the mean normal's length in alpha (the default).
+    Bc7,
+    /// BC5: two channels; the entry says so and the shared read rebuilds the third.
+    Bc5,
+}
+
+/// Four unit normals of a 4 x 4 normal map, one per column, in texel encoding
+/// (`n * 0.5 + 0.5`), every row alike: tilts toward +X, -X, +Y and -Y of different
+/// strengths, and no two the same.
+fn fixture_normals() -> [[f32; 3]; 4] {
+    [[0.5, -0.25], [-0.4, 0.3], [0.2, 0.6], [-0.6, -0.5]].map(|[x, y]: [f32; 2]| {
+        let z = (1.0 - x * x - y * y).sqrt();
+        [x, y, z]
+    })
+}
+
+fn fixture_rgba() -> Vec<u8> {
+    let normals = fixture_normals();
+    (0..16)
+        .flat_map(|texel| {
+            let [x, y, z] = normals[texel % 4];
+            [x, y, z].map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8).into_iter().chain([255])
+        })
+        .collect()
 }
 impl Gpu {
     fn new(bindless: bool) -> Self {
@@ -309,13 +342,20 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
+        let has_bc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
+            required_features: if has_bc {
+                features | wgpu::Features::TEXTURE_COMPRESSION_BC
+            } else {
+                features
+            },
             required_limits: adapter.limits(),
             ..Default::default()
         }))
         .unwrap();
-        Self { device, queue }
+        Self { device, queue, has_bc }
     }
 
     fn render(&self, graph: &GraphDescription, slot: u32, bindless: bool) -> Vec<[f32; 4]> {
@@ -328,6 +368,52 @@ impl Gpu {
         slot: u32,
         bindless: bool,
         missing_uvs: bool,
+    ) -> Vec<[f32; 4]> {
+        self.render_inner(graph, slot, bindless, missing_uvs, None)
+    }
+
+    /// `graph` drawn with `test.png` bound to the 4 x 4 unit-normal fixture
+    /// ([`fixture_normals`]) in `form`: as BC5 the texture's entry says
+    /// "normal from two channels", as every other form it is plain.
+    fn render_normals(&self, graph: &GraphDescription, bindless: bool, form: NormalForm) -> Vec<[f32; 4]> {
+        self.render_inner(graph, 1, bindless, false, Some(form))
+    }
+
+    /// The fixture's texture in `form`, every level.
+    fn normal_fixture(&self, form: NormalForm) -> wgpu::Texture {
+        use helio_component::cooked_texture::{cook_as, CookFormat, TextureUse};
+        use wgpu::util::DeviceExt;
+        let format = match form {
+            NormalForm::Rgba8 => CookFormat::Rgba8,
+            NormalForm::Bc7 => CookFormat::Bc7,
+            NormalForm::Bc5 => CookFormat::Bc5,
+        };
+        let cooked = cook_as(&fixture_rgba(), 4, 4, format, TextureUse::Normal).unwrap();
+        let data: Vec<u8> = cooked.mips().concat();
+        self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("normal map fixture"),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: cooked.mip_count(),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: cooked.wgpu_format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &data,
+        )
+    }
+
+    fn render_inner(
+        &self,
+        graph: &GraphDescription,
+        slot: u32,
+        bindless: bool,
+        missing_uvs: bool,
+        normals: Option<NormalForm>,
     ) -> Vec<[f32; 4]> {
         let probe = PROBE.replace(
             "let surface = radiant_eval_surface(material, textures, material_input(input));",
@@ -419,10 +505,17 @@ impl Gpu {
             view_formats: &[],
         });
         let mut views = Vec::new();
-        for pixels in [
-            vec![128, 128, 128, 255, 255, 255, 0, 128],
-            vec![255, 0, 0, 255, 0, 255, 0, 128],
-        ] {
+        // A normal map fixture takes slot 1 (slot 0 is a plain white texel); the
+        // two texel fixtures otherwise.
+        let fixtures: Vec<Vec<u8>> = if normals.is_some() {
+            Vec::new()
+        } else {
+            vec![
+                vec![128, 128, 128, 255, 255, 255, 0, 128],
+                vec![255, 0, 0, 255, 0, 255, 0, 128],
+            ]
+        };
+        for pixels in fixtures {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("two texel fixture"),
                 size: wgpu::Extent3d {
@@ -449,10 +542,37 @@ impl Gpu {
             );
             views.push(texture.create_view(&Default::default()));
         }
+        if let Some(form) = normals {
+            let white = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("white"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                white.as_image_copy(),
+                &[255; 4],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                white.size(),
+            );
+            views.push(white.create_view(&Default::default()));
+            views.push(self.normal_fixture(form).create_view(&Default::default()));
+        }
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let view_refs = [&views[0], &views[1]];
         let mut entries = Vec::new();
         let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
+        if normals == Some(NormalForm::Bc5) {
+            // What the owner writes when it binds a BC5 normal map: mode 1 in the entry of
+            // id 1 (physical slot 1, generation 0: the handle is 1).
+            use pulsar_scenedb::gpu::texture_entry::{TextureEntry, MODE_NORMAL_RG};
+            let entry = TextureEntry { physical: 1, mode: MODE_NORMAL_RG, ..Default::default() }.pack();
+            self.queue.write_buffer(&identity_entries, 8, bytemuck::cast_slice(&entry));
+        }
         binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries);
         let demand = helio_mats::create_demand_buffer(&device, 2);
         binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
@@ -728,6 +848,85 @@ fn a_normal_map_tilts_toward_the_axes_its_texels_name_on_the_gpu() {
     close(pixels[8], [third, -third, third, pixels[8][3]]);
     // Texel (0, 1, 0): x = -1, y = +1, z = -1.
     close(pixels[11], [-third, -third, -third, pixels[11][3]]);
+}
+
+/// The angle, in degrees, between two world normals read from the probe.
+fn angle_degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let length = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    (dot / (length(a) * length(b))).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// The most a BC7 or BC5 cook of the 4 x 4 fixture may bend a normal away from its uncompressed
+/// form, in degrees. Measured (the test prints `measured_*`, both binding modes alike): BC7
+/// 0.44, BC5 3.42 (the fixture is one block whose four distinct tilts span a wide range: BC5's
+/// palette of eight values a channel cannot hit all four, a worst case for it; the 64 x 64
+/// map of `texture_bc5_normals.rs` is the realistic one, BC5 2.31 against BC7 4.85), each plus
+/// a margin of a third.
+const BC7_NORMAL_TOLERANCE_DEGREES: f32 = 0.6;
+const BC5_NORMAL_TOLERANCE_DEGREES: f32 = 4.5;
+
+/// A normal map graph on a texture stored as BC7, as BC5 (read from two channels through
+/// the entry's mode) and uncompressed gives the same tilt: each column's world normal
+/// within the compression's error of the uncompressed one, and as far from the
+/// geometric normal as it.
+fn normal_forms_suite(bindless: bool) {
+    let gpu = Gpu::new(bindless);
+    if !gpu.has_bc {
+        assert!(
+            std::env::var("PULSAR_REQUIRE_GPU").map_or(true, |value| value != "1"),
+            "PULSAR_REQUIRE_GPU=1 and the adapter has no TEXTURE_COMPRESSION_BC"
+        );
+        eprintln!("no TEXTURE_COMPRESSION_BC; skipped");
+        return;
+    }
+    let graph = normal_map_graph();
+    let reference = gpu.render_normals(&graph, bindless, NormalForm::Rgba8);
+    let bc7 = gpu.render_normals(&graph, bindless, NormalForm::Bc7);
+    let bc5 = gpu.render_normals(&graph, bindless, NormalForm::Bc5);
+    let mut measured = [0.0_f32; 2];
+    for column in 0..4 {
+        let (r, a, b) = (reference[8 + column], bc7[8 + column], bc5[8 + column]);
+        let geometric = [0.0, 1.0, 0.0, 1.0];
+        assert!(
+            angle_degrees(r, geometric) > 5.0,
+            "column {column}: the fixture bends the normal: {r:?}"
+        );
+        let (error_bc7, error_bc5) = (angle_degrees(r, a), angle_degrees(r, b));
+        measured[0] = measured[0].max(error_bc7);
+        measured[1] = measured[1].max(error_bc5);
+        // The same tilt: the angle from the geometric normal agrees with the reference's.
+        for (name, got, tolerance) in [("bc7", a, BC7_NORMAL_TOLERANCE_DEGREES), ("bc5", b, BC5_NORMAL_TOLERANCE_DEGREES)] {
+            let (tilt, wanted) = (angle_degrees(got, geometric), angle_degrees(r, geometric));
+            assert!(
+                (tilt - wanted).abs() < tolerance,
+                "column {column}: {name} tilts {tilt} degrees, the uncompressed map {wanted}"
+            );
+        }
+    }
+    eprintln!(
+        "bindless={bindless}: measured_bc7_max_error_degrees={:.3} measured_bc5_max_error_degrees={:.3}",
+        measured[0], measured[1]
+    );
+    for (name, error, tolerance) in [
+        ("bc7", measured[0], BC7_NORMAL_TOLERANCE_DEGREES),
+        ("bc5", measured[1], BC5_NORMAL_TOLERANCE_DEGREES),
+    ] {
+        assert!(
+            error < tolerance,
+            "{name}: {error} degrees from the uncompressed normal map"
+        );
+    }
+}
+
+#[test]
+fn a_bc5_normal_map_graph_tilts_like_bc7_and_uncompressed_expanded() {
+    normal_forms_suite(false);
+}
+
+#[test]
+fn a_bc5_normal_map_graph_tilts_like_bc7_and_uncompressed_bindless() {
+    normal_forms_suite(true);
 }
 
 /// `uv -> texture_transform -> ...`: the node the import companion writes
