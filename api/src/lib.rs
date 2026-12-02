@@ -25,6 +25,7 @@ pub mod instance;
 pub mod material;
 pub mod radiant;
 pub mod row;
+pub mod scene_table;
 pub mod shader;
 pub mod table;
 pub mod templates;
@@ -46,8 +47,9 @@ pub use radiant::{
 };
 pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};
 pub use row::{MaterialRow, MATERIALS};
+pub use scene_table::SCENE_TEXTURE_TABLE_SNIPPET;
 pub use shader::{
-    apply_webgpu_decal_bindings, apply_webgpu_material_bindings, declared_demand_binding,
+    declared_demand_binding,
     inline_texture_demand, try_explicit_gradients, try_without_texture_demand, without_texture_demand,
     ShaderPatternError,
     route_graph_texture_samples,

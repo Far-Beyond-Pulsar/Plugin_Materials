@@ -1,8 +1,11 @@
 // Texture demand: the mip each texture-table slot is read at, for the host's
 // texture residency (helio-mats `TEXTURE_DEMAND_SNIPPET`).
-// Every reader of the scene texture table (the materials' `sample_texture` and
-// a graph's reads; a kind's own drawer) notes what it reads through this; it
-// needs `scene_textures` and `texture_demand` declared by the reader.
+// Every read of the scene texture table notes what it reads through this, from
+// inside the table's one read API (`scene_texture_table.wgsl`: `scene_texture_sample*`),
+// so a kind cannot forget; a reader includes both snippets and declares
+// `texture_demand` (`//!declare texture_demand(group, first_binding)`,
+// `MaterialBindingConfig::lower_scene_texture_table`). The note asks the table
+// for the texture's extent (`scene_texture_extent`).
 //
 // Which programs record, and where: a shading pass (the G-buffer, forward,
 // transparent, shadow depth) does NOT: a shader with a storage write has side
@@ -38,14 +41,6 @@ override TEXTURE_DEMAND_FOOTPRINT: f32 = 1.0;
 const TEXTURE_DEMAND_BIAS: i32 = 16;
 const TEXTURE_DEMAND_UNSEEN: u32 = 0xFFFFFFFFu;
 
-// Width and height of slot `index`'s bound view (no level count: GLES has no
-// `textureQueryLevels`, and the host clamps the level to the chain anyway) (a function of
-// its own so the baseline-WebGPU lowering, which has no binding array to
-// index, replaces just this one line with a switch).
-fn texture_demand_extent(index: u32) -> vec2<u32> {
-    return textureDimensions(scene_textures[index]);
-}
-
 // Records that slot `index` is read with the UV footprint `duv_dx`, `duv_dy`
 // (what the texture unit is given: UV per pixel, along two axes).
 fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) {
@@ -55,7 +50,7 @@ fn texture_demand_note(index: u32, uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec
     // The footprint in texels of the view's first level: WGSL has no
     // textureQueryLod, and the bound view's dimensions are the slot's first
     // resident level, the reference the host adds its first-level offset to.
-    let extent = texture_demand_extent(index);
+    let extent = scene_texture_extent(index);
     let size = vec2<f32>(extent) * TEXTURE_DEMAND_FOOTPRINT;
     let rho_x = length(duv_dx * size);
     let rho_y = length(duv_dy * size);

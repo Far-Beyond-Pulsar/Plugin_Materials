@@ -54,8 +54,9 @@ impl std::fmt::Display for ShaderPatternError {
 
 impl std::error::Error for ShaderPatternError {}
 
-/// `src` for a shading pass, which records nothing: its `texture_demand` and
-/// feedback-guard declarations are dropped and its `//!use texture_demand` and
+/// `src` for a shading pass, which records nothing: its `//!declare texture_demand` and
+/// `//!declare texture_feedback` directives (the declarations of the demand buffer and the
+/// feedback guard, [`crate::MaterialBindingConfig::lower_scene_texture_table`]) are dropped and its `//!use texture_demand` and
 /// `//!use texture_feedback` lines become notes that record nothing and a guard
 /// that accepts, so every read in it stays as it is. A shader with a storage
 /// write has side effects, which switches off early depth rejection, so the
@@ -63,9 +64,9 @@ impl std::error::Error for ShaderPatternError {}
 /// ([`TEXTURE_FEEDBACK_SNIPPET`], [`crate::feedback`]).
 ///
 /// The source must be one the rewrite understands: the `//!use texture_demand`
-/// line and the declaration of the `texture_demand` binding together (and, with
-/// a `//!use texture_feedback` line, the declarations of the guard's two
-/// bindings). A source that is not panics, naming the text it did not find: use
+/// line, with the buffer declared by its directive and not written by hand (and, with
+/// a `//!use texture_feedback` line, the guard's declarations by its directive). A
+/// source that is not panics, naming the text it did not find: use
 /// [`try_without_texture_demand`] to handle that.
 pub fn without_texture_demand(src: &str) -> String {
     try_without_texture_demand(src).unwrap_or_else(|error| panic!("{error}"))
@@ -78,15 +79,15 @@ fn texture_demand_note_level(index: u32, level: f32) {}
 var<private> texture_demand_live: bool = true;";
     const NO_GUARD: &str = "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
 fn texture_feedback_begin(position: vec4<f32>) {}";
-    // The declarations a shading pass drops (the snippets' own text).
-    const DECLARATIONS: [&str; 3] = [
-        "var<storage, read_write> texture_demand:",
-        "var texture_feedback_depth:",
-        "var<storage, read> texture_feedback:",
+    // The directives a shading pass drops: the declarations of what only a recording
+    // pass binds.
+    const DECLARATIONS: [&str; 2] = [
+        "//!declare texture_demand",
+        "//!declare texture_feedback",
     ];
     let kept: Vec<&str> = src
         .lines()
-        .filter(|line| !DECLARATIONS.iter().any(|declaration| line.contains(declaration)))
+        .filter(|line| !DECLARATIONS.iter().any(|declaration| line.trim_start().starts_with(declaration)))
         .collect();
     let mut missing = Vec::new();
     // The note's functions are the marker's: without it the program's notes would
@@ -94,9 +95,8 @@ fn texture_feedback_begin(position: vec4<f32>) {}";
     if !src.contains(TEXTURE_DEMAND_SNIPPET.marker) {
         missing.push(format!("`{}`", TEXTURE_DEMAND_SNIPPET.marker));
     }
-    // A declaration of a binding the pass drops that is still there (its text
-    // moved: another binding qualifier, a line break) would be bound by a layout
-    // that has no such entry. A program with a marker and no declaration (the
+    // A declaration of a binding the pass drops that is still there (written by hand
+    // instead of by its directive) would be bound by a layout that has no such entry. A program with a marker and no declaration (the
     // shadow depth program binds no demand buffer at all) is fine.
     let code: String = kept
         .iter()
@@ -127,10 +127,9 @@ fn texture_feedback_begin(position: vec4<f32>) {}";
 }
 
 /// `src` with its `//!use texture_demand` and `//!use texture_feedback` lines
-/// replaced by the snippets' text. For a reader that lowers its texture table
-/// (`apply_webgpu_decal_bindings`) before the shader module resolves snippets:
-/// the lowering has to see the snippet's table reads, so the snippet goes in
-/// first.
+/// replaced by the snippets' text: a recording reader's program is self-contained
+/// where the kind builds its module without the materials' snippet list (a
+/// shading pass's counterpart is [`without_texture_demand`]).
 pub fn inline_texture_demand(src: &str) -> String {
     src.replace(TEXTURE_DEMAND_SNIPPET.marker, TEXTURE_DEMAND_SNIPPET.source)
         .replace(TEXTURE_FEEDBACK_SNIPPET.marker, TEXTURE_FEEDBACK_SNIPPET.source)
@@ -164,8 +163,8 @@ pub const TEXTURE_FEEDBACK_SNIPPET: helio_core::shader::ShaderSnippet = helio_co
 /// the surface a G-buffer texel and a ray's hit both hold);
 /// `material_at` (a row, or the stand-in), `material_texture_data`,
 /// `sample_texture` and `default_pbr_surface`. The reader declares the
-/// table's bindings as `materials`, `material_textures`, `scene_textures`
-/// and `scene_sampler` (see the file's header).
+/// table's bindings as `materials` and `material_textures`, and the texture
+/// table by directive ([`crate::scene_table`]; see the file's header).
 pub const MATERIAL_SURFACE_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
     "//!use material_surface",
     "../shaders/material_surface.wgsl"
@@ -186,27 +185,26 @@ pub const MATERIAL_GRADIENTS_SNIPPET: helio_core::shader::ShaderSnippet = helio_
 /// drawer's material program resolves (`RadiantTemplate::compose` adds
 /// them itself). The frame's surface (`//!use frame_surface`) is the
 /// struct a material returns; a program opts into it with the others.
-pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     MATERIAL_ROW_SNIPPET,
     TEXTURE_DEMAND_SNIPPET,
+    crate::scene_table::SCENE_TEXTURE_TABLE_SNIPPET,
     TEXTURE_FEEDBACK_SNIPPET,
     SPECULAR_AA_SNIPPET,
     MATERIAL_SURFACE_SNIPPET,
     MATERIAL_GRADIENTS_SNIPPET,
 ];
 
-/// A composed material program (`RadiantTemplate::compose`, and for a
-/// device without binding arrays `apply_webgpu_material_bindings` first)
-/// lowered for a stage without implicit derivatives: every texture read of
-/// the evaluator (`sample_texture`) at the gradients the stage set
-/// (`//!use material_gradients`, through each slot's UV transform), a
-/// material graph's own reads at `material_duv_dx` / `_dy`, specular
-/// anti-aliasing's normal derivatives as `material_dn_dx` / `_dy`, and any
-/// other derivative a graph takes (a screen-space DDX node) as zero: a
-/// compute stage has no neighbouring invocations of the same surface.
-/// `max_textures` and `bindless` are the program's material binding
-/// ([`crate::MaterialBindingConfig`]).
+/// A composed material program (`RadiantTemplate::compose`, which has already
+/// lowered the scene texture table for its device) lowered for a stage without
+/// implicit derivatives: every texture read of the evaluator (`sample_texture`) at
+/// the gradients the stage set (`//!use material_gradients`, through each slot's UV
+/// transform), a material graph's own reads at `material_duv_dx` / `_dy`, specular
+/// anti-aliasing's normal derivatives as `material_dn_dx` / `_dy`, and any other
+/// derivative a graph takes (a screen-space DDX node) as zero: a compute stage has
+/// no neighbouring invocations of the same surface. `bindless` is the program's
+/// material binding ([`crate::MaterialBindingConfig::uses_binding_arrays`]).
 ///
 /// The one lowering every compute evaluator of materials uses (virtual
 /// geometry's visibility-buffer shade: a pixel's analytic derivatives; the
@@ -214,23 +212,19 @@ pub const MATERIAL_SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
 /// textures alike on the raster, in a visibility buffer and at a hit.
 ///
 /// The lowering matches the text of the material snippets
-/// ([`MATERIAL_SURFACE_SNIPPET`], [`SPECULAR_AA_SNIPPET`], the expanded
-/// binding's helpers): a source that holds a function it lowers and not the
-/// text it expects of it panics, naming the text ([`try_explicit_gradients`]
-/// returns the error). A rewrite that found nothing would leave the note at a
-/// footprint of zero, which the demand ignores, and lose the demand quietly.
-pub fn explicit_gradients(src: &str, max_textures: usize, bindless: bool) -> String {
-    try_explicit_gradients(src, max_textures, bindless).unwrap_or_else(|error| panic!("{error}"))
+/// ([`MATERIAL_SURFACE_SNIPPET`], [`SPECULAR_AA_SNIPPET`], the scene texture
+/// table's own, [`crate::SCENE_TEXTURE_TABLE_SNIPPET`]): a source that holds a function
+/// it lowers and not the text it expects of it panics, naming the text
+/// ([`try_explicit_gradients`] returns the error). A rewrite that found nothing would
+/// leave the note at a footprint of zero, which the demand ignores, and lose the demand
+/// quietly.
+pub fn explicit_gradients(src: &str, bindless: bool) -> String {
+    try_explicit_gradients(src, bindless).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// [`explicit_gradients`], an error where the source holds a function it lowers
 /// without the text it expects of it.
-pub fn try_explicit_gradients(
-    src: &str,
-    max_textures: usize,
-    bindless: bool,
-) -> Result<String, ShaderPatternError> {
-    const GRAD: &str = "uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy)";
+pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, ShaderPatternError> {
     let mut missing: Vec<String> = Vec::new();
     // `from` -> `to`, which must be found when `required`.
     fn rewrite(out: &mut String, from: &str, to: &str, required: bool, missing: &mut Vec<String>) {
@@ -241,25 +235,26 @@ pub fn try_explicit_gradients(
         }
     }
     let has_surface = src.contains("fn sample_texture(");
-    let has_graph_reads = src.contains("fn material_graph_sample(");
+    let has_table = src.contains("fn scene_texture_sample(");
+    let has_read = src.contains("fn scene_texture_read(");
     let mut out = src.to_owned();
-    // The texture-demand note reads the stage's footprint through the
-    // slot's UV transform, as the sample does (before the generic
-    // derivative rewrites below, which would zero it).
+    // The evaluator reads each slot at the stage's footprint through the slot's UV
+    // transform, and notes that footprint (the explicit read notes what it is given).
     rewrite(
         &mut out,
-        "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
-        "texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
+        "return scene_texture_sample(slot.texture_index, uv);",
+        "return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
         has_surface,
         &mut missing,
     );
-    // A material graph's reads (`material_graph_sample`) note the UV0
-    // gradients, as its samples are read at them.
+    // Any other implicit read of the table (a material graph's, through
+    // `material_graph_sample`) notes and reads at UV0's gradients (before the generic
+    // derivative rewrites below, which would zero them).
     rewrite(
         &mut out,
-        "texture_demand_note(index, uv, dpdx(uv), dpdy(uv));",
-        "texture_demand_note(index, uv, material_duv_dx, material_duv_dy);",
-        has_graph_reads,
+        "texture_demand_note(handle, uv, dpdx(uv), dpdy(uv));",
+        "texture_demand_note(handle, uv, material_duv_dx, material_duv_dy);",
+        has_table,
         &mut missing,
     );
     // Specular anti-aliasing's normal derivatives.
@@ -270,29 +265,12 @@ pub fn try_explicit_gradients(
     // gradients from ([`uv_transform_gradients`]).
     rewrite(&mut out, "dpdx(input.tex_coords)", "material_duv_dx", false, &mut missing);
     rewrite(&mut out, "dpdy(input.tex_coords)", "material_duv_dy", false, &mut missing);
-    // The expanded binding's graph helper (`pulsar_graph_sample`).
-    let expanded_graph = has_graph_reads && !bindless;
-    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", expanded_graph, &mut missing);
-    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", expanded_graph, &mut missing);
-    if bindless {
-        rewrite(
-            &mut out,
-            "textureSample(scene_textures[slot.texture_index], scene_sampler, uv)",
-            &format!("textureSampleGrad(scene_textures[slot.texture_index], scene_sampler, {GRAD})"),
-            has_surface,
-            &mut missing,
-        );
-    } else {
-        for index in 0..max_textures {
-            rewrite(
-                &mut out,
-                &format!("textureSampleLevel(scene_texture_{index}, scene_sampler, uv, 0.0)"),
-                &format!("textureSampleGrad(scene_texture_{index}, scene_sampler, {GRAD})"),
-                has_surface,
-                &mut missing,
-            );
-        }
-    }
+    // The expanded table's implicit read takes its derivatives before its switch
+    // (`MaterialBindingConfig::lower_scene_texture_table`); a bindless one is a
+    // `textureSample`, which the generic rewrite below makes a gradient read.
+    let expanded_read = has_read && !bindless;
+    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", expanded_read, &mut missing);
+    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", expanded_read, &mut missing);
     if !missing.is_empty() {
         return Err(ShaderPatternError {
             rewrite: "explicit_gradients",
@@ -437,159 +415,6 @@ fn rewrite_calls(source: &str, name: &str, rewrite: impl Fn(&[&str]) -> Option<S
     out
 }
 
-/// How many bindings past the expanded textures a reader's declaration of the
-/// demand buffer or the feedback guard sits
-/// ([`crate::MaterialBindingConfig::demand_binding`], `feedback_depth_binding`,
-/// `feedback_params_binding`), if `line` is one.
-fn past_textures(line: &str) -> Option<u32> {
-    if line.contains("texture_demand:") {
-        Some(0)
-    } else if line.contains("var texture_feedback_depth:") {
-        Some(1)
-    } else if line.contains("var<storage, read> texture_feedback:") {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-/// Replace the texture table's binding array with one binding per texture.
-///
-/// Finds the `scene_textures` binding array's declaration and puts
-/// `scene_texture_{i}` at its group and binding `+ i` in its place
-/// ([`crate::MaterialBindingConfig::append_layout_entries`]' expanded
-/// layout), and drops the native-only extension directive. The one
-/// `scene_sampler` binding is the same in both layouts, so it stays.
-fn expand_texture_table(src: &str, max_textures: usize) -> String {
-    let mut source = String::with_capacity(src.len() + 64 * max_textures);
-    // The binding one past the expanded textures: where a reader's
-    // `texture_demand` declaration moves to (the binding array was one
-    // binding, the expanded table takes `max_textures`).
-    let mut after_textures = None;
-    for line in src.lines() {
-        if line.trim() == "enable wgpu_binding_array;" {
-            // wgpu-only extension; baseline WebGPU rejects the directive.
-        } else if let (Some(past), Some(binding)) = (past_textures(line), after_textures) {
-            let open = line.find("@binding(").expect("texture_demand declaration without @binding");
-            let close = line[open..].find(')').expect("texture_demand declaration binding") + open;
-            source.push_str(&line[..open]);
-            source.push_str(&format!("@binding({}", binding + past));
-            source.push_str(&line[close..]);
-            source.push('\n');
-        } else if line.contains("scene_textures:") && line.contains("binding_array<texture_2d") {
-            let attribute = |name: &str| -> u32 {
-                let open = format!("@{name}(");
-                line.find(&open)
-                    .and_then(|start| {
-                        let rest = &line[start + open.len()..];
-                        rest[..rest.find(')')?].trim().parse().ok()
-                    })
-                    .unwrap_or_else(|| panic!("scene_textures declaration without @{name}: {line}"))
-            };
-            let (group, first) = (attribute("group"), attribute("binding"));
-            after_textures = Some(first + max_textures as u32);
-            for index in 0..max_textures {
-                source.push_str(&format!(
-                    "@group({group}) @binding({}) var scene_texture_{index}: texture_2d<f32>;\n",
-                    first + index as u32,
-                ));
-            }
-        } else {
-            source.push_str(line);
-            source.push('\n');
-        }
-    }
-    source
-}
-
-/// A `switch` over the expanded table returning
-/// `textureSampleLevel(scene_texture_{i}, scene_sampler, uv, 0.0)` for
-/// `selector`, and `fallback` past it.
-fn expanded_sample_switch(selector: &str, max_textures: usize, fallback: &str) -> String {
-    let mut switch = format!("switch {selector} {{\n");
-    for index in 0..max_textures {
-        switch.push_str(&format!(
-            "        case {index}u: {{ return textureSampleLevel(scene_texture_{index}, scene_sampler, uv, 0.0); }}\n",
-        ));
-    }
-    switch.push_str(&format!(
-        "        default: {{ return {fallback}; }}\n    }}"
-    ));
-    switch
-}
-
-/// A `switch` over the expanded table returning a slot's width and height
-/// (`texture_demand_extent`), and zeros past it.
-fn expanded_extent_switch(selector: &str, max_textures: usize) -> String {
-    let mut switch = format!("switch {selector} {{
-");
-    for index in 0..max_textures {
-        switch.push_str(&format!(
-            "        case {index}u: {{ return textureDimensions(scene_texture_{index}); }}
-",
-        ));
-    }
-    switch.push_str("        default: { return vec2<u32>(0u); }
-    }");
-    switch
-}
-
-/// Replace native material binding arrays with baseline-WebGPU bindings.
-///
-/// Browser WebGPU does not expose wgpu's `binding_array` WGSL extension. The
-/// fixed bindings and switch preserve every material texture slot without
-/// requiring a native-only feature. The native-only extension directive is
-/// removed together with the binding-array declaration.
-pub fn apply_webgpu_material_bindings(src: &str, max_textures: usize) -> String {
-    // A graph's reads are the helpers' (`material_graph_sample*`), whose
-    // gradients are taken before the switch, where control flow is uniform.
-    let graph = |call: &str, params: &str| {
-        let read = |sample: &str| format!("return {sample}(scene_textures[index], scene_sampler, uv{params});");
-        (read(call), expanded_graph_switch(call, params, max_textures))
-    };
-    let mut source = expand_texture_table(src, max_textures)
-        .replace(
-            "return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);",
-            &expanded_sample_switch("slot.texture_index", max_textures, "fallback"),
-        )
-        .replace(
-            "return textureDimensions(scene_textures[index]);",
-            &expanded_extent_switch("index", max_textures),
-        );
-    for (call, params) in [
-        ("textureSample", ""),
-        ("textureSampleLevel", ", level"),
-        ("textureSampleGrad", ", dx, dy"),
-    ] {
-        let (from, to) = graph(call, params);
-        source = source.replace(&from, &to);
-    }
-    source
-}
-
-/// The body of a material graph read helper (`material_graph_sample`,
-/// `_level`, `_grad`) over the expanded table: a switch on `index`.
-fn expanded_graph_switch(call: &str, params: &str, max_textures: usize) -> String {
-    let mut body = String::new();
-    if call == "textureSample" {
-        // No implicit derivative inside a switch: take them first.
-        body.push_str("let dx = dpdx(uv);\n    let dy = dpdy(uv);\n    ");
-    }
-    let (call, params) = if call == "textureSample" {
-        ("textureSampleGrad", ", dx, dy")
-    } else {
-        (call, params)
-    };
-    body.push_str("switch index {\n");
-    for texture in 0..max_textures {
-        body.push_str(&format!(
-            "        case {texture}u: {{ return {call}(scene_texture_{texture}, scene_sampler, uv{params}); }}\n"
-        ));
-    }
-    body.push_str("        default: { return vec4<f32>(1.0); }\n    }");
-    body
-}
-
 /// The group and binding a reader's WGSL declares its `texture_demand` buffer at
 /// (`@group(g) @binding(b) var<storage, read_write> texture_demand`), for the
 /// test every drawer has that its declaration is where its layout puts the
@@ -693,62 +518,34 @@ fn strip_outer_parentheses(mut expression: &str) -> &str {
     expression
 }
 
-/// Replace a kind's scene texture table with baseline-WebGPU bindings, for
-/// a reader that samples it by a plain `u32` index.
-///
-/// Same idea as [`apply_webgpu_material_bindings`], for readers (the decal
-/// collect compute shader, sprites) that index the table with a plain
-/// `texture_index` rather than a material slot and sample with
-/// `textureSampleLevel` (compute has no implicit derivatives).
-pub fn apply_webgpu_decal_bindings(src: &str, max_textures: usize) -> String {
-    expand_texture_table(src, max_textures)
-        .replace(
-            "return textureSampleLevel(scene_textures[texture_index], scene_sampler, uv, 0.0);",
-            &expanded_sample_switch("texture_index", max_textures, "vec4<f32>(1.0)"),
-        )
-        .replace(
-            "return textureDimensions(scene_textures[index]);",
-            &expanded_extent_switch("index", max_textures),
-        )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_webgpu_decal_bindings, apply_webgpu_material_bindings, route_graph_texture_samples,
-    };
+    use super::route_graph_texture_samples;
+    use crate::{MaterialBindingConfig, MaterialBindingMode};
 
-    #[test]
-    fn expands_material_binding_arrays() {
-        let source = r#"
-enable wgpu_binding_array;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 2>;
-fn sample_texture(slot: MaterialTextureSlot, uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
-    return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
-}
-"#;
-        let fixed = apply_webgpu_material_bindings(source, 2);
-
-        assert!(!fixed.contains("binding_array"));
-        assert!(!fixed.contains("enable wgpu_binding_array"));
-        // The one sampler stays where it is; the textures follow it.
-        assert!(fixed.contains("@group(1) @binding(2) var scene_sampler: sampler;"));
-        assert!(fixed.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
-        assert!(fixed.contains("@group(1) @binding(4) var scene_texture_1: texture_2d<f32>;"));
-        assert!(fixed.contains(
-            "case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, 0.0); }"
-        ));
-        assert!(fixed.contains("default: { return fallback; }"));
+    fn expanded(max_textures: usize) -> MaterialBindingConfig {
+        MaterialBindingConfig { mode: MaterialBindingMode::Expanded, max_textures }
     }
 
-    /// A graph's reads go through the demand-noting helpers, in every form,
-    /// and the expanded table reads them by a switch.
+    fn native(max_textures: usize) -> MaterialBindingConfig {
+        MaterialBindingConfig { mode: MaterialBindingMode::BindingArray, max_textures }
+    }
+
+    /// The materials' own snippets, as a composed program holds them.
+    fn snippets() -> String {
+        format!(
+            "//!declare scene_texture_table(1, 2)\n{}\n{}\n{}\n",
+            crate::TEXTURE_DEMAND_SNIPPET.source,
+            crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
+            crate::MATERIAL_SURFACE_SNIPPET.source
+        )
+    }
+
+    /// A graph's reads go through the table's one read API, in every form, and
+    /// the expanded table reads them by a switch.
     #[test]
     fn graph_reads_are_routed_through_the_demand_helpers() {
         let source = r#"
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 2>;
 fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
     let a = textureSample((scene_textures[material.tex_base_color]), scene_sampler, uv);
     let b = textureSampleLevel(scene_textures[material.tex_normal], scene_sampler, uv, 2.0);
@@ -767,17 +564,9 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
         assert!(routed.contains("textureSample(other, scene_sampler, uv)"));
         assert!(!routed.contains("scene_textures[material."));
 
-        // The helpers, as `material_surface.wgsl` defines them, lowered for the
-        // expanded table: no table index is left.
-        let helpers = format!(
-            "{}{}",
-            crate::TEXTURE_DEMAND_SNIPPET.source,
-            crate::MATERIAL_SURFACE_SNIPPET.source
-        );
-        let fixed = apply_webgpu_material_bindings(
-            &format!("{routed}{helpers}"),
-            2,
-        );
+        // The helpers call the table's read API, whose own text is the only one that
+        // names the table, and which the expanded table lowers: no table index is left.
+        let fixed = expanded(2).lower_scene_texture_table(&format!("{routed}{}", snippets()));
         assert!(!fixed.contains("scene_textures["), "{fixed}");
         assert!(fixed.contains("case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"));
         assert!(fixed.contains("case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"));
@@ -791,61 +580,31 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
     #[test]
     fn explicit_gradients_leave_no_implicit_derivative() {
         use super::explicit_gradients;
-        let source = r#"
-fn sample_texture(slot: MaterialTextureSlot, uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
-    texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));
-    return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
-}
-fn aa(n: vec3<f32>) -> f32 { return length(dpdx(n)) + length(dpdy(n)); }
-fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {
-    let a = textureSample(scene_textures[material.tex_base_color], scene_sampler, uv * 2.0);
-    return a.x + fwidth(uv.x) + dpdxFine(uv.y);
-}
-"#;
-        let bindless = explicit_gradients(source, 4, true);
-        assert!(bindless.contains("textureSampleGrad(scene_textures[slot.texture_index], scene_sampler, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy))"));
-        assert!(bindless.contains("length(material_dn_dx) + length(material_dn_dy)"));
-        assert!(bindless.contains("textureSampleGrad(scene_textures[material.tex_base_color], scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
-        assert!(bindless.contains("((uv.x) - (uv.x))"));
-        assert!(bindless.contains("((uv.y) - (uv.y))"));
-        let expanded = explicit_gradients(&apply_webgpu_material_bindings(source, 2), 2, false);
-        for text in [&bindless, &expanded] {
+        let source = format!(
+            r#"{}
+fn aa(n: vec3<f32>) -> f32 {{ return length(dpdx(n)) + length(dpdy(n)); }}
+fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
+    let a = textureSample(other, scene_sampler, uv * 2.0);
+    return a.x + fwidth(uv.x) + dpdxFine(uv.y) + material_graph_sample(material.tex_base_color, uv).x;
+}}
+"#,
+            snippets()
+        );
+        for (binding, bindless) in [(native(4), true), (expanded(2), false)] {
+            let lowered = explicit_gradients(&binding.lower_scene_texture_table(&source), bindless);
+            assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
+            assert!(lowered.contains("length(material_dn_dx) + length(material_dn_dy)"));
+            assert!(lowered.contains("textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
+            assert!(lowered.contains("texture_demand_note(handle, uv, material_duv_dx, material_duv_dy);"));
+            assert!(lowered.contains("((uv.x) - (uv.x))"));
+            assert!(lowered.contains("((uv.y) - (uv.y))"));
             for implicit in ["textureSample(", "dpdx", "dpdy", "fwidth"] {
-                assert!(
-                    !text.contains(implicit),
-                    "{implicit} left:
-{text}"
-                );
+                assert!(!lowered.contains(implicit), "{implicit} left ({}):\n{lowered}", bindless);
             }
         }
-        assert!(expanded.contains("textureSampleGrad(scene_texture_1, scene_sampler, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy))"));
-    }
-
-    #[test]
-    fn expands_decal_binding_arrays() {
-        let source = r#"
-enable wgpu_binding_array;
-@group(1) @binding(0) var scene_sampler: sampler;
-@group(1) @binding(1) var scene_textures: binding_array<texture_2d<f32>, 256>;
-fn sample_decal_texture(texture_index: u32, uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(scene_textures[texture_index], scene_sampler, uv, 0.0);
-}
-"#;
-        let fixed = apply_webgpu_decal_bindings(source, 2);
-
-        // The extension directive and the binding array must be gone —
-        // baseline WebGPU rejects both.
-        assert!(!fixed.contains("binding_array"));
-        assert!(!fixed.contains("enable wgpu_binding_array"));
-        // The one sampler stays; the textures follow it.
-        assert!(fixed.contains("@group(1) @binding(0) var scene_sampler: sampler;"));
-        assert!(fixed.contains("@group(1) @binding(1) var scene_texture_0"));
-        assert!(fixed.contains("@group(1) @binding(2) var scene_texture_1"));
-        assert!(!fixed.contains("scene_sampler_"));
-        assert!(fixed.contains(
-            "case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, 0.0); }"
-        ));
-        assert!(fixed.contains("default: { return vec4<f32>(1.0); }"));
+        let expanded = explicit_gradients(&expanded(2).lower_scene_texture_table(&source), false);
+        assert!(expanded.contains("textureSampleGrad(scene_texture_1, scene_sampler, uv, dx, dy)"));
+        assert!(expanded.contains("let dx = material_duv_dx;"));
     }
 
     /// The demand word's encoding is the shader's and the host's at once:
@@ -874,42 +633,9 @@ fn sample_decal_texture(texture_index: u32, uv: vec2<f32>) -> vec4<f32> {
     #[test]
     fn explicit_gradients_note_demand_at_the_stage_gradients() {
         use super::explicit_gradients;
-        let lowered = explicit_gradients(crate::MATERIAL_SURFACE_SNIPPET.source, 4, true);
-        assert!(lowered.contains("texture_demand_note(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
+        let lowered = explicit_gradients(&format!("{}\n{}", crate::SCENE_TEXTURE_TABLE_SNIPPET.source, crate::MATERIAL_SURFACE_SNIPPET.source), true);
+        assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
         assert!(!lowered.contains("dpdx(uv)"));
-    }
-
-    /// Where the table is expanded into one binding per texture the demand
-    /// buffer moves past the last of them, and its extent query reads the
-    /// bindings by a switch.
-    #[test]
-    fn expanded_tables_move_the_demand_binding_past_the_textures() {
-        let source = r#"
-enable wgpu_binding_array;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 2>;
-@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
-fn texture_demand_extent(index: u32) -> vec2<u32> {
-    return textureDimensions(scene_textures[index]);
-}
-"#;
-        let fixed = apply_webgpu_material_bindings(source, 2);
-        // Sampler at 2, textures at 3 and 4: the demand buffer at 5, where
-        // `MaterialBindingConfig::demand_binding` puts it.
-        assert!(fixed.contains("@group(1) @binding(5) var<storage, read_write> texture_demand"), "{fixed}");
-        let config = crate::MaterialBindingConfig {
-            mode: crate::MaterialBindingMode::Expanded,
-            max_textures: 2,
-        };
-        assert_eq!(config.demand_binding(2), 5);
-        assert!(fixed.contains("case 1u: { return textureDimensions(scene_texture_1); }"));
-        assert!(!fixed.contains("scene_textures["));
-        // Binding arrays keep it right after the array.
-        let array = crate::MaterialBindingConfig {
-            mode: crate::MaterialBindingMode::BindingArray,
-            max_textures: 2,
-        };
-        assert_eq!(array.demand_binding(2), 4);
     }
 
     /// A sample at a UV two texture transforms derive from the mesh UV reads
@@ -952,7 +678,7 @@ fn texture_demand_extent(index: u32) -> vec2<u32> {
         );
 
         // `explicit_gradients` reads UV0's own gradients as the stage's.
-        let lowered = super::explicit_gradients("let g = dpdx(input.tex_coords);", 1, true);
+        let lowered = super::explicit_gradients("let g = dpdx(input.tex_coords);", true);
         assert_eq!(lowered, "let g = material_duv_dx;");
     }
 }
@@ -993,9 +719,10 @@ impl SpecularAa {
 mod loud_rewrites {
     use super::*;
 
-    const DEMAND_DECL: &str = "@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;";
-    const DEPTH_DECL: &str = "@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;";
-    const PARAMS_DECL: &str = "@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;";
+    const DEMAND_DECL: &str = "//!declare texture_demand(1, 2)";
+    const GUARD_DECL: &str = "//!declare texture_feedback(1, 2)";
+    /// A declaration written by hand: what the directive replaced.
+    const HAND_DECL: &str = "@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;";
 
     fn program(demand: bool, demand_decl: bool, guard: bool, guard_decls: bool) -> String {
         let mut lines = vec!["fn main() {}"];
@@ -1009,8 +736,7 @@ mod loud_rewrites {
             lines.push(DEMAND_DECL);
         }
         if guard_decls {
-            lines.push(DEPTH_DECL);
-            lines.push(PARAMS_DECL);
+            lines.push(GUARD_DECL);
         }
         lines.join("\n")
     }
@@ -1019,7 +745,7 @@ mod loud_rewrites {
     fn a_program_the_rewrite_understands_loses_its_declarations_and_notes_nothing() {
         for (guard, decls) in [(false, false), (true, true)] {
             let out = without_texture_demand(&program(true, true, guard, decls));
-            assert!(!out.contains("texture_demand:") && !out.contains("var texture_feedback_depth"));
+            assert!(!out.contains("//!declare"), "{out}");
             assert!(out.contains("fn texture_demand_note(") && out.contains("{}"));
             assert_eq!(out.contains("fn texture_feedback_begin("), guard);
         }
@@ -1027,8 +753,9 @@ mod loud_rewrites {
 
     #[test]
     fn a_program_whose_text_moved_is_an_error_not_a_program_that_records() {
-        // A declaration the rewrite does not recognise (it moved to another binding
-        // qualifier, or its line broke), and a program without the marker.
+        // A declaration written by hand instead of by its directive (the rewrite cannot
+        // drop what it does not recognise: split over lines, or with other spacing), and
+        // a program without the marker.
         let moved_demand = "//!use texture_demand
 @group(1) @binding(4) var<storage, read_write>
     texture_demand: array<atomic<u32>>;";
@@ -1038,7 +765,8 @@ mod loud_rewrites {
         for (source, what) in [
             (moved_demand.to_owned(), "a declaration split over two lines"),
             (moved_depth.to_owned(), "a declaration with another spacing"),
-            (DEMAND_DECL.to_owned(), "a declaration and no marker"),
+            (format!("//!use texture_demand\n{HAND_DECL}"), "a hand-written declaration"),
+            (HAND_DECL.to_owned(), "a declaration and no marker"),
             (program(false, false, false, false), "nothing"),
         ] {
             let error = try_without_texture_demand(&source).expect_err(what);
@@ -1062,28 +790,44 @@ mod loud_rewrites {
     #[test]
     fn the_materials_own_snippets_lower_in_both_binding_modes() {
         let source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             TEXTURE_DEMAND_SNIPPET.source,
+            crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
             SPECULAR_AA_SNIPPET.source,
             MATERIAL_SURFACE_SNIPPET.source
         );
-        assert!(try_explicit_gradients(&source, 4, true).is_ok());
-        assert!(try_explicit_gradients(&apply_webgpu_material_bindings(&source, 4), 4, false).is_ok());
+        let native = crate::MaterialBindingConfig {
+            mode: crate::MaterialBindingMode::BindingArray,
+            max_textures: 4,
+        };
+        let expanded = crate::MaterialBindingConfig {
+            mode: crate::MaterialBindingMode::Expanded,
+            max_textures: 4,
+        };
+        assert!(try_explicit_gradients(&native.lower_scene_texture_table(&source), true).is_ok());
+        assert!(try_explicit_gradients(&expanded.lower_scene_texture_table(&source), false).is_ok());
     }
 
     #[test]
     fn text_that_moved_out_of_a_lowered_function_is_an_error() {
-        let source = MATERIAL_SURFACE_SNIPPET.source;
-        let moved = source.replace(
-            "texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));",
-            "texture_demand_note(slot.texture_index, uv, dpdx(uv * 1.0), dpdy(uv));",
+        let source = format!(
+            "{}\n{}",
+            crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
+            MATERIAL_SURFACE_SNIPPET.source
         );
-        let error = try_explicit_gradients(&moved, 4, true).expect_err("a note that did not lower");
-        assert!(error.missing.iter().any(|text| text.contains("texture_demand_note(slot.texture_index")), "{error}");
+        let moved = source.replace(
+            "texture_demand_note(handle, uv, dpdx(uv), dpdy(uv));",
+            "texture_demand_note(handle, uv, dpdx(uv * 1.0), dpdy(uv));",
+        );
+        let error = try_explicit_gradients(&moved, true).expect_err("a note that did not lower");
+        assert!(error.missing.iter().any(|text| text.contains("texture_demand_note(handle")), "{error}");
         // A source with none of the functions is not an input the checks apply to.
-        assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", 1, true).is_ok());
-        // The sample the bindless form lowers moved.
-        let moved = source.replace("textureSample(scene_textures[slot.texture_index], scene_sampler, uv)", "textureSample(scene_textures[slot.texture_index], scene_sampler, uv + vec2(0.0))");
-        assert!(try_explicit_gradients(&moved, 4, true).is_err());
+        assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", true).is_ok());
+        // The evaluator's read moved.
+        let moved = source.replace(
+            "return scene_texture_sample(slot.texture_index, uv);",
+            "return scene_texture_sample(slot.texture_index, uv + vec2(0.0));",
+        );
+        assert!(try_explicit_gradients(&moved, true).is_err());
     }
 }

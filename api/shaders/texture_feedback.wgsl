@@ -14,7 +14,8 @@
 // (`helio_mats::MaterialBindingConfig::feedback_depth_binding`,
 // `feedback_params_binding`):
 //   `texture_feedback_depth`: texture_depth_2d, the frame's depth, and
-//   `texture_feedback`: the frame's `TextureFeedbackParams` (read-only storage: a uniform buffer cannot share a group with the binding array).
+//   `texture_feedback`: the frame's `TextureFeedbackParams` (read-only storage: a uniform buffer cannot share a group with the binding array; the struct is `texture_feedback_params.wgsl`).
+// Both come from the directive `//!declare texture_feedback(group, first_binding)`.
 //
 // Alignment: the pass's viewport (`helio_mats::feedback::viewport_for`) puts the
 // centre of low-resolution pixel `i` on the centre of the frame's texel
@@ -23,23 +24,6 @@
 // rasteriser's interpolation rounds. `origin` moves through the `decimate x
 // decimate` texels of a block run by run, so every pixel of the frame is
 // sampled within `decimate ^ 2 + 1` runs.
-
-// `helio_mats::feedback::TextureFeedbackParams` (32 bytes).
-struct TextureFeedbackParams {
-    // The texel of each block the pass samples this run.
-    origin: vec2<u32>,
-    // The block's side: the low-resolution pixel's size in the frame's.
-    decimate: u32,
-    _pad0: u32,
-    // Relative precision of a depth value (a Depth32Float's, after the
-    // rasteriser's interpolation): a fragment this close to the frame's depth,
-    // as a fraction of it, is the same surface (`FeedbackConfig::depth_epsilon`).
-    depth_epsilon: f32,
-    // How much of the frame surface's own depth change across a pixel the guard
-    // allows on top (`FeedbackConfig::depth_slope_scale`).
-    depth_slope_scale: f32,
-    _pad1: vec2<u32>,
-}
 
 // The texel of the frame the pixel at `position` (a fragment's `@builtin(position)`
 // in the feedback pass) stands for. The pass's viewport starts at or after the

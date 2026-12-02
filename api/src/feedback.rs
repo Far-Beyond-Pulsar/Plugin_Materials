@@ -223,13 +223,6 @@ pub fn fragment_constants_for(layout: FeedbackLayout) -> [(&'static str, f64); 1
     [(FOOTPRINT_CONSTANT, 1.0 / f64::from(layout.divisor))]
 }
 
-/// [`fragment_constants_for`] the default layout: a kind that has not adopted
-/// [`FeedbackLayout`] draws at [`DECIMATE`] and logs an error where the table
-/// asks for another ([`note_drawn`]).
-pub fn fragment_constants() -> [(&'static str, f64); 1] {
-    fragment_constants_for(FeedbackLayout::default())
-}
-
 /// What the feedback pass's guard reads (`TextureFeedbackParams` in
 /// `texture_feedback.wgsl`).
 #[repr(C)]
@@ -397,11 +390,6 @@ pub fn viewport_for(
     ]
 }
 
-/// [`viewport_for`] the default layout (see [`fragment_constants`]).
-pub fn viewport(frame_width: u32, frame_height: u32, origin: [u32; 2]) -> [f32; 4] {
-    viewport_for(FeedbackLayout::default(), frame_width, frame_height, origin)
-}
-
 /// The depth attachment of a feedback pass: the frame's depth, read-only (the
 /// pass also samples it, which a read-only attachment allows).
 pub fn depth_attachment(view: &wgpu::TextureView) -> wgpu::RenderPassDepthStencilAttachment<'_> {
@@ -517,12 +505,6 @@ pub fn note_drawn_at(registry: &helio_core::ResourceRegistry<'_>, divisor: u32) 
         }
         frame.note_drawn();
     }
-}
-
-/// [`note_drawn_at`] the default resolution, for a kind that has not adopted
-/// [`FeedbackLayout`] (it draws at [`DECIMATE`]).
-pub fn note_drawn(registry: &helio_core::ResourceRegistry<'_>) {
-    note_drawn_at(registry, DECIMATE);
 }
 
 fn log_mismatch(table: u32, pass: u32) {
@@ -871,8 +853,6 @@ mod tests {
                 }
             }
         }
-        // The default layout's entry point.
-        assert_eq!(viewport(64, 64, [1, 3]), viewport_for(FeedbackLayout::default(), 64, 64, [1, 3]));
     }
 
     #[test]
@@ -921,7 +901,7 @@ mod tests {
         assert_eq!(params.decimate, 4);
         assert_eq!((params.depth_epsilon, params.depth_slope_scale), (1.0e-5, 0.5));
         // The WGSL declares the same fields in the same order.
-        let wgsl = crate::TEXTURE_FEEDBACK_SNIPPET.source;
+        let wgsl = include_str!("../shaders/texture_feedback_params.wgsl");
         let fields = [
             "origin: vec2<u32>",
             "decimate: u32",

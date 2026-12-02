@@ -482,8 +482,9 @@ fn adapt_graph_wgsl(generated: &str, textures: TextureSource) -> Result<String, 
     // gradients, so a stage without derivatives reads it at its own mip.
     let mut source = helio_mats::shader::uv_transform_gradients(generated, "uv", GRAPH_DUV);
     let chains_gradients = source.contains(GRAPH_DUV[0]);
-    bind_graph_texture_samplers(&mut source);
-    // The graph's texture reads note their demand like every material's.
+    // The graph's texture reads go through the materials' helpers (`material_graph_sample*`),
+    // which read the table through its one read API (the sampler PSGC names is not read:
+    // the table has the one) and note their demand like every material's.
     source = helio_mats::route_graph_texture_samples(&source);
     if let Some(start) = source.find("struct Uniforms {") {
         let end = source[start..]
@@ -558,40 +559,6 @@ specular_f0 = clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), 
     Ok(format!(
         "/*RADIANT_GRAPH_DECLARATIONS*/\n{source}\n/*RADIANT_GRAPH_BODY*/\n{body}"
     ))
-}
-
-/// Reads every graph texture sample of the scene texture table through the
-/// table's one sampler (`scene_sampler`), in place of the sampler PSGC names.
-fn bind_graph_texture_samplers(source: &mut String) {
-    for function in [
-        "textureSample(",
-        "textureSampleLevel(",
-        "textureSampleGrad(",
-    ] {
-        let mut search_from = 0;
-        while let Some(relative) = source[search_from..].find(function) {
-            let call_start = search_from + relative;
-            let args_start = call_start + function.len();
-            let Some(first_comma_rel) = source[args_start..].find(',') else {
-                break;
-            };
-            let first_comma = args_start + first_comma_rel;
-            let first_arg = source[args_start..first_comma]
-                .trim()
-                .trim_matches(['(', ')'])
-                .trim();
-            if !first_arg.starts_with("scene_textures[") {
-                search_from = first_comma + 1;
-                continue;
-            }
-            let Some(second_comma_rel) = source[first_comma + 1..].find(',') else {
-                break;
-            };
-            let second_comma = first_comma + 1 + second_comma_rel;
-            source.replace_range(first_comma + 1..second_comma, " scene_sampler");
-            search_from = second_comma + 1;
-        }
-    }
 }
 
 #[cfg(test)]

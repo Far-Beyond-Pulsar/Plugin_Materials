@@ -1,0 +1,369 @@
+//! The scene texture table in WGSL: the one read API every reader of the table
+//! calls ([`SCENE_TEXTURE_TABLE_SNIPPET`], `scene_texture_table.wgsl`), and the
+//! one generator that declares the table for a device and lowers it where the
+//! device has no binding arrays ([`MaterialBindingConfig::lower_scene_texture_table`]).
+//!
+//! Before this, twelve shader files each wrote the read (`scene_textures[slot]`
+//! under a sampler), each kind spelled the declarations by hand, and the
+//! baseline-WebGPU lowering was three string patterns, one per spelling. Now a
+//! kind writes `//!use scene_texture_table`, `//!use texture_demand` and a
+//! directive per declaration, calls `scene_texture_sample*`, and nothing else
+//! names the table: what a texture handle becomes is decided in this file's
+//! snippet, so a change to it (the indirection of phase C of
+//! `.agents/TEXTURE_STREAMING_NEXT_PLAN.md`: virtual ids, samplers per group,
+//! normals from two channels, tiled pages) is one WGSL file and one generator.
+//!
+//! # Directives
+//!
+//! A reader declares the table's bindings with a comment line the generator
+//! replaces, `first` being the table's first binding (its sampler):
+//!
+//! | directive | declares |
+//! |---|---|
+//! | `//!declare scene_texture_table(group, first)` | `scene_sampler`, `scene_textures` (a binding array, or one `scene_texture_<i>` per slot) and `SCENE_TEXTURE_CAPACITY` |
+//! | `//!declare texture_demand(group, first)` | the demand buffer at [`MaterialBindingConfig::demand_binding`] |
+//! | `//!declare texture_feedback(group, first)` | the feedback guard's parameters (`TextureFeedbackParams`) and depth at [`MaterialBindingConfig::feedback_params_binding`] and `feedback_depth_binding` |
+//! | `//!declare texture_demand_at(group, binding)` | the demand buffer at a binding of the reader's own (a reader whose demand group is not the table's: the voxel terrain) |
+//! | `//!declare texture_feedback_params(group, binding)` | `TextureFeedbackParams` alone, at a binding of the reader's own (a compute reader that follows the table's sweep and has no guard) |
+//!
+//! The two recording directives are what a shading pass drops
+//! ([`crate::without_texture_demand`]).
+
+use crate::material::{MaterialBindingConfig, MaterialBindingMode};
+use crate::shader::ShaderPatternError;
+
+/// The table's one read API in WGSL (`//!use scene_texture_table`, with
+/// `//!use texture_demand`): `scene_texture_sample`, `_sample_level`,
+/// `_sample_grad` (read and note the mip read), `scene_texture_read*` (the same
+/// reads noting nothing), `scene_texture_extent` and `scene_texture_valid`.
+pub const SCENE_TEXTURE_TABLE_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use scene_texture_table",
+    "../shaders/scene_texture_table.wgsl"
+);
+
+/// `TextureFeedbackParams` in WGSL (the one copy; [`crate::feedback::TextureFeedbackParams`]
+/// is its Rust side): emitted with every declaration of the parameters.
+const TEXTURE_FEEDBACK_PARAMS: &str = include_str!("../shaders/texture_feedback_params.wgsl");
+
+/// The prefix of a declaration directive.
+pub(crate) const DECLARE: &str = "//!declare ";
+
+/// The four statements of the snippet that name `scene_textures`, with what each
+/// becomes where the table is one binding per texture: the only text the
+/// lowering rewrites. `{case}` is the texture's own binding name.
+const PRIMITIVES: [Primitive; 4] = [
+    Primitive {
+        function: "fn scene_texture_extent(",
+        statement: "return textureDimensions(scene_textures[handle]);",
+        prelude: "",
+        case: "return textureDimensions({texture});",
+        fallback: "return vec2<u32>(0u);",
+    },
+    Primitive {
+        function: "fn scene_texture_read(",
+        statement: "return textureSample(scene_textures[handle], scene_sampler, uv);",
+        // No implicit derivative inside a switch: take them first.
+        prelude: "let dx = dpdx(uv);\n    let dy = dpdy(uv);\n    ",
+        case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
+        fallback: "return vec4<f32>(1.0);",
+    },
+    Primitive {
+        function: "fn scene_texture_read_level(",
+        statement: "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level);",
+        prelude: "",
+        case: "return textureSampleLevel({texture}, scene_sampler, uv, level);",
+        fallback: "return vec4<f32>(1.0);",
+    },
+    Primitive {
+        function: "fn scene_texture_read_grad(",
+        statement: "return textureSampleGrad(scene_textures[handle], scene_sampler, uv, dx, dy);",
+        prelude: "",
+        case: "return textureSampleGrad({texture}, scene_sampler, uv, dx, dy);",
+        fallback: "return vec4<f32>(1.0);",
+    },
+];
+
+struct Primitive {
+    function: &'static str,
+    statement: &'static str,
+    prelude: &'static str,
+    case: &'static str,
+    fallback: &'static str,
+}
+
+impl Primitive {
+    /// The statement as a `switch` on `handle` over `max_textures` bindings.
+    fn lowered(&self, max_textures: usize) -> String {
+        let mut switch = format!("{}switch handle {{\n", self.prelude);
+        for index in 0..max_textures {
+            let read = self.case.replace("{texture}", &format!("scene_texture_{index}"));
+            switch.push_str(&format!("        case {index}u: {{ {read} }}\n"));
+        }
+        switch.push_str(&format!("        default: {{ {} }}\n    }}", self.fallback));
+        switch
+    }
+}
+
+impl MaterialBindingConfig {
+    /// `src` with the table declared for this device and, where the device has no
+    /// binding arrays, its reads lowered to one binding per texture and a `switch`
+    /// on the handle: the one lowering of the scene texture table.
+    ///
+    /// 1. The `//!use scene_texture_table` marker, if present, becomes the snippet's
+    ///    text (a reader's program is not resolved against the snippets yet where
+    ///    the lowering has to see its reads).
+    /// 2. Each `//!declare` directive (see the module) becomes its declarations:
+    ///    in this device's mode, at the bindings [`Self::binding_count`],
+    ///    [`Self::demand_binding`] and [`Self::feedback_depth_binding`] give, so a
+    ///    layout and a declaration cannot disagree.
+    /// 3. Where the table is expanded: the native-only `enable wgpu_binding_array;`
+    ///    goes, and the snippet's four statements that name `scene_textures` become
+    ///    switches.
+    ///
+    /// A source that holds a function it lowers without the text it expects of it,
+    /// or reads the table by other text where it is expanded, panics, naming it
+    /// ([`Self::try_lower_scene_texture_table`] returns the error): a lowering that
+    /// quietly did nothing would leave a pipeline that does not compile on a
+    /// baseline device, or one that reads nothing.
+    pub fn lower_scene_texture_table(self, src: &str) -> String {
+        self.try_lower_scene_texture_table(src)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`Self::lower_scene_texture_table`], an error where the source is not one
+    /// it understands.
+    pub fn try_lower_scene_texture_table(self, src: &str) -> Result<String, ShaderPatternError> {
+        let mut missing = Vec::new();
+        let marker = SCENE_TEXTURE_TABLE_SNIPPET.marker;
+        let expanded = self.mode == MaterialBindingMode::Expanded;
+        let mut out = String::with_capacity(src.len() + 64 * self.max_textures);
+        let text = src.replace(marker, SCENE_TEXTURE_TABLE_SNIPPET.source);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if expanded && trimmed == "enable wgpu_binding_array;" {
+                // wgpu-only extension; baseline WebGPU rejects the directive.
+                continue;
+            }
+            if let Some(directive) = trimmed.strip_prefix(DECLARE) {
+                match self.declaration(directive) {
+                    Ok(declarations) => out.push_str(&declarations),
+                    Err(error) => missing.push(error),
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if expanded {
+            for primitive in &PRIMITIVES {
+                if !out.contains(primitive.function) {
+                    continue;
+                }
+                if out.contains(primitive.statement) {
+                    out = out.replace(primitive.statement, &primitive.lowered(self.max_textures));
+                } else {
+                    missing.push(format!("`{}` (in `{}`)", primitive.statement, primitive.function));
+                }
+            }
+            for line in out.lines() {
+                if line.split("//").next().unwrap_or("").contains("scene_textures[") {
+                    missing.push(format!("a read of the table by other text: `{}`", line.trim()));
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(out)
+        } else {
+            Err(ShaderPatternError {
+                rewrite: "lower_scene_texture_table",
+                missing,
+            })
+        }
+    }
+
+    /// The WGSL a directive (`scene_texture_table(1, 2)`) declares.
+    fn declaration(self, directive: &str) -> Result<String, String> {
+        let demand = |group: u32, binding: u32| {
+            format!(
+                "@group({group}) @binding({binding}) var<storage, read_write> texture_demand: array<atomic<u32>>;\n"
+            )
+        };
+        let params = |group: u32, binding: u32| {
+            format!(
+                "{TEXTURE_FEEDBACK_PARAMS}\n@group({group}) @binding({binding}) var<storage, read> texture_feedback: TextureFeedbackParams;\n"
+            )
+        };
+        let bad = || format!("a directive it does not know: `{DECLARE}{directive}`");
+        let (name, rest) = directive.split_once('(').ok_or_else(bad)?;
+        let numbers: Vec<u32> = rest
+            .trim()
+            .strip_suffix(')')
+            .ok_or_else(bad)?
+            .split(',')
+            .map(|number| number.trim().parse().map_err(|_| bad()))
+            .collect::<Result<_, _>>()?;
+        let [group, first] = numbers[..] else {
+            return Err(bad());
+        };
+        let mut s = String::new();
+        match name.trim() {
+            "scene_texture_table" => {
+                s.push_str(&format!("@group({group}) @binding({first}) var scene_sampler: sampler;\n"));
+                match self.mode {
+                    MaterialBindingMode::BindingArray => s.push_str(&format!(
+                        "@group({group}) @binding({}) var scene_textures: binding_array<texture_2d<f32>, {}>;\n",
+                        first + 1,
+                        self.max_textures
+                    )),
+                    MaterialBindingMode::Expanded => {
+                        for index in 0..self.max_textures as u32 {
+                            s.push_str(&format!(
+                                "@group({group}) @binding({}) var scene_texture_{index}: texture_2d<f32>;\n",
+                                first + 1 + index
+                            ));
+                        }
+                    }
+                }
+                s.push_str(&format!("const SCENE_TEXTURE_CAPACITY: u32 = {}u;\n", self.max_textures));
+            }
+            "texture_demand" => s.push_str(&demand(group, self.demand_binding(first))),
+            "texture_demand_at" => s.push_str(&demand(group, first)),
+            "texture_feedback" => {
+                s.push_str(&params(group, self.feedback_params_binding(first)));
+                s.push_str(&format!(
+                    "@group({group}) @binding({}) var texture_feedback_depth: texture_depth_2d;\n",
+                    self.feedback_depth_binding(first),
+                ));
+            }
+            "texture_feedback_params" => s.push_str(&params(group, first)),
+            _ => return Err(bad()),
+        }
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const READER: &str = "enable wgpu_binding_array;\n//!use scene_texture_table\n//!use texture_demand\n\
+        //!declare scene_texture_table(1, 2)\n//!declare texture_demand(1, 2)\n\
+        fn read(handle: u32, uv: vec2<f32>) -> vec4<f32> { return scene_texture_sample_level(handle, uv, 0.0); }\n";
+
+    fn config(mode: MaterialBindingMode, max_textures: usize) -> MaterialBindingConfig {
+        MaterialBindingConfig { mode, max_textures }
+    }
+
+    /// The table is declared where the layout puts it, in both modes, and the
+    /// demand buffer past it.
+    #[test]
+    fn declarations_are_where_the_layout_puts_them() {
+        let array = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(READER);
+        assert!(array.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{array}");
+        assert!(array.contains("@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 8>;"));
+        assert!(array.contains("const SCENE_TEXTURE_CAPACITY: u32 = 8u;"));
+        assert!(array.contains("@group(1) @binding(4) var<storage, read_write> texture_demand:"));
+        assert!(array.contains("enable wgpu_binding_array;"));
+        assert_eq!(crate::declared_demand_binding(&array), Some((1, 4)));
+
+        let expanded = config(MaterialBindingMode::Expanded, 3).lower_scene_texture_table(READER);
+        assert!(expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{expanded}");
+        assert!(expanded.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
+        assert!(expanded.contains("@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;"));
+        // Sampler at 2, textures at 3 to 5: the demand buffer at 6.
+        assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 6)));
+        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 6);
+        assert!(!expanded.contains("binding_array") && !expanded.contains("enable wgpu_binding_array"));
+    }
+
+    /// Where the table is expanded the snippet's four statements are switches
+    /// over the bindings, and no read of the array is left.
+    #[test]
+    fn expanded_reads_are_switches_over_the_bindings() {
+        let lowered = config(MaterialBindingMode::Expanded, 2).lower_scene_texture_table(READER);
+        assert!(!lowered.contains("scene_textures["), "{lowered}");
+        assert!(lowered.contains("case 1u: { return textureDimensions(scene_texture_1); }"));
+        assert!(lowered.contains("case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"));
+        assert!(lowered.contains("case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"));
+        // The implicit read takes its derivatives before the switch.
+        assert!(lowered.contains("let dx = dpdx(uv);"));
+        assert!(lowered.contains("default: { return vec4<f32>(1.0); }"));
+        // The native table keeps the snippet as it is.
+        let native = config(MaterialBindingMode::BindingArray, 2).lower_scene_texture_table(READER);
+        assert!(native.contains("textureSample(scene_textures[handle], scene_sampler, uv)"));
+    }
+
+    /// Both modes' composed text parses and validates, with a reader that
+    /// records (the demand snippet, the table's own, the declarations).
+    #[test]
+    fn both_modes_validate() {
+        let program = format!(
+            "{}\n@compute @workgroup_size(1) fn main() {{\n    let a = scene_texture_sample_level(0u, vec2<f32>(0.5), 1.0) + scene_texture_sample_grad(1u, vec2<f32>(0.5), vec2<f32>(0.01), vec2<f32>(0.01)) + vec4<f32>(vec2<f32>(scene_texture_extent(1u)), 0.0, 0.0);\n    \
+             if scene_texture_valid(2u) {{ _ = scene_texture_read_level(1u, vec2<f32>(0.5), 0.0); }}\n    _ = a;\n}}\n",
+            READER.replace("//!use texture_demand", crate::TEXTURE_DEMAND_SNIPPET.source).replace(
+                "fn read(handle: u32, uv: vec2<f32>) -> vec4<f32> { return scene_texture_sample_level(handle, uv, 0.0); }",
+                ""
+            )
+        );
+        for binding in [
+            config(MaterialBindingMode::BindingArray, 4),
+            config(MaterialBindingMode::Expanded, 4),
+        ] {
+            let source = binding.lower_scene_texture_table(&program);
+            let module = naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{:?}: {}", binding.mode, e.emit_to_string(&source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{:?}: {}", binding.mode, e.emit_to_string(&source)));
+        }
+    }
+
+    /// The directives of a reader whose demand group is its own (the voxel terrain)
+    /// declare at the binding they are given, and the parameters come with their struct.
+    #[test]
+    fn a_readers_own_group_is_declared_where_it_says() {
+        let source = "//!declare texture_demand_at(3, 1)\n//!declare texture_feedback_params(3, 2)\n\
+            //!declare texture_feedback(1, 0)\n";
+        let lowered = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(source);
+        assert!(lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"), "{lowered}");
+        assert!(lowered.contains("@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"));
+        assert!(lowered.contains("struct TextureFeedbackParams {"));
+        // The table's bindings: sampler 0, textures 1, demand 2, then the guard's params 4 and depth 3.
+        assert!(lowered.contains("@group(1) @binding(4) var<storage, read> texture_feedback: TextureFeedbackParams;"));
+        assert!(lowered.contains("@group(1) @binding(3) var texture_feedback_depth: texture_depth_2d;"));
+        // A shading pass drops every one of them.
+        let program = format!("//!use texture_demand\n{source}");
+        let shading = crate::without_texture_demand(&program);
+        assert!(!shading.contains("//!declare"), "{shading}");
+    }
+
+    /// A directive the generator does not know, and a snippet whose text moved,
+    /// are errors, not a program that quietly misses a declaration.
+    #[test]
+    fn what_it_does_not_understand_is_an_error() {
+        let error = config(MaterialBindingMode::BindingArray, 2)
+            .try_lower_scene_texture_table("//!declare scene_samplers(1, 2)\n")
+            .expect_err("an unknown directive");
+        assert!(error.to_string().contains("scene_samplers"), "{error}");
+        let error = config(MaterialBindingMode::BindingArray, 2)
+            .try_lower_scene_texture_table("//!declare scene_texture_table(1)\n")
+            .expect_err("a directive with no binding");
+        assert_eq!(error.rewrite, "lower_scene_texture_table");
+
+        let moved = SCENE_TEXTURE_TABLE_SNIPPET.source.replace(
+            "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level);",
+            "return textureSampleLevel(scene_textures[handle], scene_sampler, uv, level + 0.0);",
+        );
+        let error = config(MaterialBindingMode::Expanded, 2)
+            .try_lower_scene_texture_table(&moved)
+            .expect_err("a statement that moved");
+        assert!(error.missing.iter().any(|text| text.contains("scene_texture_read_level")), "{error}");
+        let error = config(MaterialBindingMode::Expanded, 2)
+            .try_lower_scene_texture_table("fn f() { _ = textureSampleBias(scene_textures[0], s, uv, 1.0); }")
+            .expect_err("a read of the table by other text");
+        assert!(error.to_string().contains("other text"), "{error}");
+    }
+}

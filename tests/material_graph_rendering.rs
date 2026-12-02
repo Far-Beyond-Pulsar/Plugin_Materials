@@ -226,13 +226,13 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use frame_surface
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
-@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
+//!declare scene_texture_table(1, 2)
+//!declare texture_demand(1, 2)
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -344,15 +344,6 @@ impl Gpu {
         } else {
             probe
         };
-        let template = helio_mats::RadiantTemplateRegistry::new();
-        let mut source = template
-            .get(helio_mats::MATERIAL_CLASS_DEFAULT)
-            .unwrap()
-            .compose(&probe, &adapted(graph, slot), 2, &[]);
-        if !bindless {
-            source = helio_mats::apply_webgpu_material_bindings(&source, 2);
-        }
-        let device = &self.device;
         let binding_config = helio_mats::MaterialBindingConfig {
             mode: if bindless {
                 helio_mats::MaterialBindingMode::BindingArray
@@ -361,6 +352,12 @@ impl Gpu {
             },
             max_textures: 2,
         };
+        let template = helio_mats::RadiantTemplateRegistry::new();
+        let source = template
+            .get(helio_mats::MATERIAL_CLASS_DEFAULT)
+            .unwrap()
+            .compose(&probe, &adapted(graph, slot), binding_config, &[]);
+        let device = &self.device;
         let mut layout_entries = Vec::new();
         binding_config.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
         binding_config.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
@@ -858,7 +855,7 @@ fn a_transformed_sample_chains_its_gradients_where_a_stage_has_no_derivatives() 
         4,
         "{source}"
     );
-    let lowered = helio_mats::shader::explicit_gradients(&source, 2, true);
+    let lowered = helio_mats::shader::explicit_gradients(&source, true);
     assert!(
         !lowered.contains("dpdx(") && !lowered.contains("dpdy("),
         "{lowered}"

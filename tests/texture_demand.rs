@@ -234,13 +234,13 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use frame_surface
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
-@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
+//!declare scene_texture_table(1, 2)
+//!declare texture_demand(1, 2)
 
 const QUADS = array<vec2<u32>, {n}>({table});
 
@@ -362,19 +362,14 @@ struct Quad {{
         self.read(&demand)
     }
 
-    /// `program` composed with the materials' snippets and, where the device has
-    /// no binding arrays, lowered for the expanded table.
+    /// `program` composed with the materials' snippets and the table declared for the device (where it has
+    /// no binding arrays, lowered to the expanded table).
     fn compose(&self, program: &str, bindless: bool) -> String {
         let template = helio_mats::RadiantTemplateRegistry::new();
-        let source = template
+        template
             .get(helio_mats::MATERIAL_CLASS_DEFAULT)
             .unwrap()
-            .compose(program, "", SLOTS, &[]);
-        if bindless {
-            source
-        } else {
-            helio_mats::apply_webgpu_material_bindings(&source, SLOTS)
-        }
+            .compose(program, "", binding(bindless), &[])
     }
 
     /// Runs a compute `program` (entry `main`, one invocation) over the table
@@ -385,10 +380,10 @@ struct Quad {{
             r#"
 enable wgpu_binding_array;
 //!use texture_demand
+//!use scene_texture_table
 
-@group(0) @binding(0) var scene_sampler: sampler;
-@group(0) @binding(1) var scene_textures: binding_array<texture_2d<f32>, 256>;
-@group(0) @binding(2) var<storage, read_write> texture_demand: array<atomic<u32>>;
+//!declare scene_texture_table(0, 0)
+//!declare texture_demand(0, 0)
 
 @compute @workgroup_size(1) fn main() {{
 {body}
@@ -396,14 +391,8 @@ enable wgpu_binding_array;
 "#
         );
         // Resolved with the demand snippet alone (a compute stage has no
-        // materials), then lowered like a decal's table.
-        let resolved = helio_core_resolve(&program)
-            .replace("binding_array<texture_2d<f32>, 256>", &format!("binding_array<texture_2d<f32>, {SLOTS}>"));
-        let source = if bindless {
-            resolved
-        } else {
-            helio_mats::apply_webgpu_decal_bindings(&resolved, SLOTS)
-        };
+        // materials), then declared and lowered like every reader's table.
+        let source = binding(bindless).lower_scene_texture_table(&helio_core_resolve(&program));
         let views = self.slots();
         let (layout, group, demand) = self.table(bindless, &views, 0);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

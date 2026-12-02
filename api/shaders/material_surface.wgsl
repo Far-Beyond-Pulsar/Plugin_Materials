@@ -16,18 +16,17 @@
 // `time` supplies), so a material shades the same on a mesh, a terrain or a
 // portal's view.
 //
-// The drawer declares the material table's bindings under these names
-// (the WebGPU lowering, `apply_webgpu_material_bindings`, finds the texture
-// array by its name, so keep its declaration out of comments):
+// The drawer declares the material table's bindings under these names:
 //   `materials`, an array of GpuMaterial (`helio_mats::MATERIALS`);
 //   `material_textures`, an array of MaterialTextureData
 //   (`MaterialTextureBindings::material_textures`);
-//   `scene_sampler`, the one sampler every texture is read through, then
-//   `scene_textures`, a binding array of N 2D textures, at the next binding
-//   (`MaterialBindingConfig::append_layout_entries`).
+//   the texture table, by the directive `//!declare scene_texture_table(group, first_binding)`
+//   (`MaterialBindingConfig::lower_scene_texture_table` generates `scene_sampler` and
+//   `scene_textures` for the device's binding mode).
 //
-// Every texture read also notes the mip it is read at (`texture_demand_note`, the
-// `//!use texture_demand` snippet, whose `texture_demand` binding the drawer declares).
+// Every texture read goes through the table's one read API (the `scene_texture_table` snippet,
+// `scene_texture_sample*`), which also notes the mip it is read at (the
+// `texture_demand` snippet, whose `texture_demand` binding the drawer declares).
 //
 // Textures are read with implicit derivatives (`textureSample`), as a
 // fragment stage reads them. A compute stage (a visibility buffer's shade, a
@@ -76,30 +75,26 @@ fn select_uv(slot: MaterialTextureSlot, base_uv: vec2<f32>) -> vec2<f32> {
 }
 
 // A material graph's own texture reads (a compiled graph names a slot of the
-// material row, `material.tex_*`, and reads it here): the same note as
-// `sample_texture`'s, so a user's graph keeps its textures resident like any
+// material row, `material.tex_*`, and reads it here): the table's one read, which
+// notes like `sample_texture`'s, so a user's graph keeps its textures resident like any
 // other material's.
 fn material_graph_sample(index: u32, uv: vec2<f32>) -> vec4<f32> {
-    texture_demand_note(index, uv, dpdx(uv), dpdy(uv));
-    return textureSample(scene_textures[index], scene_sampler, uv);
+    return scene_texture_sample(index, uv);
 }
 fn material_graph_sample_level(index: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
-    texture_demand_note_level(index, level);
-    return textureSampleLevel(scene_textures[index], scene_sampler, uv, level);
+    return scene_texture_sample_level(index, uv, level);
 }
 fn material_graph_sample_grad(index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    texture_demand_note(index, uv, dx, dy);
-    return textureSampleGrad(scene_textures[index], scene_sampler, uv, dx, dy);
+    return scene_texture_sample_grad(index, uv, dx, dy);
 }
 
-/// Sample texture from bindless array, or return fallback if MATERIAL_NO_TEXTURE
+// A material texture slot's read, or `fallback` where it names no texture (`MATERIAL_NO_TEXTURE`)
 fn sample_texture(slot: MaterialTextureSlot, base_uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
     if slot.texture_index == MATERIAL_NO_TEXTURE {
         return fallback;
     }
     let uv = select_uv(slot, base_uv);
-    texture_demand_note(slot.texture_index, uv, dpdx(uv), dpdy(uv));
-    return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
+    return scene_texture_sample(slot.texture_index, uv);
 }
 
 // A row's `tex_*` slot with identity UVs.

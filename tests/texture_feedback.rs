@@ -104,16 +104,15 @@ enable wgpu_binding_array;
 //!use specular_aa
 //!use material_surface
 //!use texture_demand
+//!use scene_texture_table
 //!use texture_feedback
 //!use frame_surface
 
 @group(1) @binding(0) var<storage, read> materials: array<GpuMaterial>;
 @group(1) @binding(1) var<storage, read> material_textures: array<MaterialTextureData>;
-@group(1) @binding(2) var scene_sampler: sampler;
-@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 256>;
-@group(1) @binding(4) var<storage, read_write> texture_demand: array<atomic<u32>>;
-@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;
-@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;
+//!declare scene_texture_table(1, 2)
+//!declare texture_demand(1, 2)
+//!declare texture_feedback(1, 2)
 
 const RECTS = array<vec4<f32>, QUAD_COUNT>(RECT_TABLE);
 const DEPTHS = array<vec2<f32>, QUAD_COUNT>(DEPTH_TABLE);
@@ -331,12 +330,7 @@ impl Scene {
         let source = template
             .get(helio_mats::MATERIAL_CLASS_DEFAULT)
             .unwrap()
-            .compose(&program, "", SLOTS, &[]);
-        let source = if bindless {
-            source
-        } else {
-            helio_mats::apply_webgpu_material_bindings(&source, SLOTS)
-        };
+            .compose(&program, "", config, &[]);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("texture feedback test"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
