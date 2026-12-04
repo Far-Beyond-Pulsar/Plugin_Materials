@@ -575,9 +575,10 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
 
     // The table's own entry binding (2) holds the bench's entries: the shared read and
     // the hand-written candidates fetch from the same buffer.
+    let graph_textures = helio_mats::create_empty_graph_textures(&device);
     let make_group = |entries: &wgpu::Buffer| {
         let mut bind_entries = Vec::new();
-        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, entries);
+        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, entries, &graph_textures);
         for (index, extra) in extra.iter().enumerate() {
             bind_entries.push(wgpu::BindGroupEntry {
                 binding: FIRST_EXTRA_SAMPLER + index as u32,
@@ -614,7 +615,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     let alternative = sampler_of(2);
     let gradient_group = |entries: &wgpu::Buffer| {
         let mut bind_entries = Vec::new();
-        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sixteen, entries);
+        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sixteen, entries, &graph_textures);
         for (index, extra) in extra.iter().enumerate() {
             bind_entries.push(wgpu::BindGroupEntry {
                 binding: FIRST_EXTRA_SAMPLER + index as u32,
@@ -632,6 +633,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
             &view_refs,
             [&sampler, &alternative],
             entries,
+            &graph_textures,
         );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,

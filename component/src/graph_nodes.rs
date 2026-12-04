@@ -35,6 +35,21 @@ fn texture_transform() -> NodeMetadata {
         )
 }
 
+/// A colour multiplied channel by channel by a constant or computed tint: a
+/// texture under its material's colour factor.
+pub const COLOR_TINT: &str = "color_tint";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn color_tint() -> NodeMetadata {
+    NodeMetadata::new(COLOR_TINT, NodeTypes::pure, "Color")
+        .with_params(vec![
+            ParamInfo::new("color", "vec4<f32>"),
+            ParamInfo::new("tint", "vec4<f32>"),
+        ])
+        .with_return_type("vec4<f32>")
+        .with_source("color * tint")
+}
+
 /// The value an unwired input of a node of `kind` takes when the graph
 /// stores none, where the type's zero would be wrong (a texture transform's
 /// scale is 1): the node's identity. The graph editor places nodes with
@@ -46,6 +61,7 @@ pub fn input_defaults(kind: &str) -> &'static [(&'static str, &'static [f64])] {
             ("scale", &[1.0, 1.0]),
             ("rotation", &[0.0]),
         ],
+        COLOR_TINT => &[("tint", &[1.0, 1.0, 1.0, 1.0])],
         // A division or a remainder by the type's zero is infinite or undefined, and the compiler
         // rejects it where both sides are constants: the neutral operand is 1.
         "divide" | "modulo" => &[("b", &[1.0])],

@@ -38,16 +38,121 @@ pub fn texture_assets(graph: &psgc::GraphDescription) -> Result<Vec<String>, Str
             .ok_or_else(|| format!("Texture sample '{}' has no texture asset selected", node.id))?;
         assets.insert(asset.to_string());
     }
-    let mut assets: Vec<String> = assets.into_iter().collect();
-    // A texture-alpha mask takes ordinal 0, the row's base colour slot: the
-    // depth and shadow passes cut out with it (`material_cut_out`).
-    if let GraphMask::TextureAlpha { texture: mask, .. } = opacity_mask(graph) {
-        if let Some(at) = assets.iter().position(|asset| *asset == mask) {
-            let mask = assets.remove(at);
-            assets.insert(0, mask);
+    Ok(assets.into_iter().collect())
+}
+
+/// A graph's texture in one of the material row's roles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleTexture {
+    pub texture: String,
+    pub transform: helio_mats::TextureTransform,
+}
+
+/// The textures of `graph` that play the material row's own roles, in the
+/// row's order (base colour, normal, roughness and metalness, emissive,
+/// occlusion): what a reader that evaluates the material without running the
+/// graph samples (the depth and shadow cut-out, a debug view). A role is
+/// filled only by a texture that really plays it, read from the channels the
+/// row's evaluation reads; the graph itself reads its textures from its own
+/// list, so a role left empty loses nothing there.
+///
+/// A masked graph's base colour role is its mask texture: the cut-out passes
+/// test that slot's alpha (`material_cut_out`).
+pub fn role_textures(graph: &psgc::GraphDescription) -> [Option<RoleTexture>; 5] {
+    let Some(output) = graph.nodes.values().find(|n| n.node_type == "fragment_output") else {
+        return Default::default();
+    };
+    // The first texture sample feeding `pin`, with the component node it is
+    // read through, if one sits between it and the output side.
+    let sample_feeding = |pin: &str| -> Option<(&psgc::NodeInstance, Option<&str>)> {
+        let start = graph
+            .connections
+            .iter()
+            .find(|c| c.target_node == output.id && c.target_pin == pin)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = std::collections::VecDeque::from([(start.source_node.as_str(), None)]);
+        while let Some((id, component)) = pending.pop_front() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let node = graph.nodes.get(id)?;
+            if is_texture_sample(&node.node_type) {
+                return Some((node, component));
+            }
+            let component = node
+                .node_type
+                .starts_with("component_")
+                .then_some(node.node_type.as_str())
+                .or(component);
+            let mut feeds: Vec<_> = graph
+                .connections
+                .iter()
+                .filter(|c| c.target_node == id)
+                .collect();
+            feeds.sort_by(|a, b| a.target_pin.cmp(&b.target_pin));
+            pending.extend(feeds.into_iter().map(|c| (c.source_node.as_str(), component)));
         }
+        None
+    };
+    let role = |node: &psgc::NodeInstance| -> Option<RoleTexture> {
+        Some(RoleTexture {
+            texture: sample_texture_of(node)?.to_string(),
+            transform: sample_transform(graph, node).unwrap_or(helio_mats::TextureTransform::IDENTITY),
+        })
+    };
+    let any = |pin: &str| sample_feeding(pin).and_then(|(node, _)| role(node));
+    let channel = |pin: &str, wanted: &str| {
+        sample_feeding(pin)
+            .filter(|(_, component)| *component == Some(wanted))
+            .and_then(|(node, _)| role(node))
+    };
+    let base_color = match opacity_mask(graph) {
+        GraphMask::TextureAlpha { texture, transform } => Some(RoleTexture { texture, transform }),
+        _ => any("base_color"),
+    };
+    [
+        base_color,
+        any("normal"),
+        channel("roughness", "component_g").or_else(|| channel("metallic", "component_b")),
+        any("emissive_color"),
+        channel("ambient_occlusion", "component_r"),
+    ]
+}
+
+/// The texture asset a sample node names.
+fn sample_texture_of(node: &psgc::NodeInstance) -> Option<&str> {
+    node.properties
+        .get("texture")
+        .and_then(serde_json::Value::as_str)
+        .filter(|asset| !asset.trim().is_empty())
+}
+
+/// The transform `sample` reads the mesh UV through: identity with the UV pin
+/// unconnected or fed by the mesh UV, a constant texture transform of it, else
+/// `None` (a UV only the graph can compute).
+fn sample_transform(
+    graph: &psgc::GraphDescription,
+    sample: &psgc::NodeInstance,
+) -> Option<helio_mats::TextureTransform> {
+    let source_of = |node: &str, pin: &str| {
+        graph
+            .connections
+            .iter()
+            .find(|c| c.target_node == node && c.target_pin == pin)
+            .and_then(|c| graph.nodes.get(&c.source_node))
+    };
+    match source_of(&sample.id, "uv") {
+        None => Some(helio_mats::TextureTransform::IDENTITY),
+        Some(uv) if is_mesh_uv(uv) => Some(helio_mats::TextureTransform::IDENTITY),
+        Some(node) if node.node_type == crate::graph_nodes::TEXTURE_TRANSFORM => {
+            let wired = |pin: &str| source_of(&node.id, pin).is_some();
+            let from_mesh_uv = source_of(&node.id, "uv").is_some_and(is_mesh_uv);
+            (from_mesh_uv && !wired("offset") && !wired("scale") && !wired("rotation"))
+                .then(|| crate::graph_nodes::texture_transform_of(node))
+                .flatten()
+        }
+        Some(_) => None,
     }
-    Ok(assets)
 }
 
 /// What drives a graph's `opacity_mask` (its cut-out coverage), as the passes
@@ -59,8 +164,8 @@ pub enum GraphMask {
     /// The alpha of `texture` sampled at the mesh UV through `transform`
     /// (identity unless a constant texture transform node feeds the
     /// sample): the material row cuts out with it in every pass
-    /// (`FLAG_ALPHA_TEST`, ordinal 0, the slot's transform in the row's
-    /// texture data, which `material_cut_out` samples through).
+    /// (`FLAG_ALPHA_TEST`, the base colour role of [`role_textures`], which
+    /// `material_cut_out` samples through the row's texture data).
     TextureAlpha {
         texture: String,
         transform: helio_mats::TextureTransform,
@@ -105,26 +210,9 @@ pub fn opacity_mask(graph: &psgc::GraphDescription) -> GraphMask {
     else {
         return GraphMask::Other;
     };
-    // Sampled at the mesh UV (the pin unconnected or fed by the UV), or at
-    // the mesh UV through one texture transform of constant inputs.
-    let transform = match source_of(&sample.id, "uv") {
-        None => Some(helio_mats::TextureTransform::IDENTITY),
-        Some(uv) if is_mesh_uv(uv) => Some(helio_mats::TextureTransform::IDENTITY),
-        Some(node) if node.node_type == crate::graph_nodes::TEXTURE_TRANSFORM => {
-            let wired = |pin: &str| source_of(&node.id, pin).is_some();
-            let from_mesh_uv = source_of(&node.id, "uv").is_some_and(is_mesh_uv);
-            (from_mesh_uv && !wired("offset") && !wired("scale") && !wired("rotation"))
-                .then(|| crate::graph_nodes::texture_transform_of(node))
-                .flatten()
-        }
-        Some(_) => None,
-    };
-    let texture = sample
-        .properties
-        .get("texture")
-        .and_then(serde_json::Value::as_str)
-        .filter(|asset| !asset.trim().is_empty());
-    match (texture, transform) {
+    // Sampled at the mesh UV, or at the mesh UV through one texture transform
+    // of constant inputs.
+    match (sample_texture_of(sample), sample_transform(graph, sample)) {
         (Some(texture), Some(transform)) => GraphMask::TextureAlpha {
             texture: texture.to_string(),
             transform,
@@ -152,6 +240,53 @@ pub fn constant_opacity(graph: &psgc::GraphDescription) -> Option<f32> {
         .as_f64()
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))?;
     Some((opacity as f32).clamp(0.0, 1.0))
+}
+
+/// Output properties an importer or author sets that are no shader pin:
+/// `blend` (the surface blends by its base colour's alpha) and `alpha_cutoff`
+/// (what a texture-masked surface cuts out under).
+pub const BLEND: &str = "blend";
+pub const ALPHA_CUTOFF: &str = "alpha_cutoff";
+
+/// The cutoff of a texture-masked graph that authors none.
+pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
+
+fn output_property<'a>(
+    graph: &'a psgc::GraphDescription,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")?
+        .properties
+        .get(name)
+}
+
+/// The alpha a translucent graph's row blends with, `None` for an opaque
+/// one: its authored constant opacity below 1, or that opacity (1) where it
+/// declares [`BLEND`] and blends by its base colour texture alone.
+pub fn translucency(graph: &psgc::GraphDescription) -> Option<f32> {
+    let opacity = constant_opacity(graph);
+    let blends = output_property(graph, BLEND).is_some_and(|value| {
+        value.as_bool() == Some(true) || value.as_str().is_some_and(|text| text.trim() == "true")
+    });
+    if blends {
+        Some(opacity.unwrap_or(1.0))
+    } else {
+        opacity.filter(|opacity| *opacity < 1.0)
+    }
+}
+
+/// The alpha under which a texture-masked graph is cut out ([`ALPHA_CUTOFF`]).
+pub fn alpha_cutoff(graph: &psgc::GraphDescription) -> f32 {
+    output_property(graph, ALPHA_CUTOFF)
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .map_or(DEFAULT_ALPHA_CUTOFF, |cutoff| (cutoff as f32).clamp(0.0, 1.0))
 }
 
 /// Whether `graph` can emit light: its emissive output is fed by a node, or
@@ -380,34 +515,44 @@ fn number_array(value: &str) -> Option<serde_json::Value> {
 /// samples from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureSource {
-    /// A scene: the material row's texture fields (`tex_base_color`, ...), so
+    /// A scene: the material's own texture list
+    /// (`helio_mats::MATERIAL_GRAPH_TEXTURES`, as long as the graph needs), so
     /// the source holds graph-local ordinals only and stays independent of
     /// which scene slots the textures sit in.
-    MaterialRow,
+    MaterialList,
     /// A standalone viewer with no material row: its own densely bound table,
     /// each texture at its ordinal.
     Dense,
 }
 
 impl TextureSource {
-    /// The expression naming the table index of the texture at `ordinal`
-    /// (the row's `field`, or the ordinal itself).
-    fn index(self, ordinal: usize, field: &str) -> String {
+    /// The expression naming the table index of the texture at `ordinal`.
+    fn index(self, ordinal: u32) -> String {
         match self {
-            Self::MaterialRow => format!("material.{field}"),
+            Self::MaterialList => {
+                format!("material_graph_texture(material_graph_list, {ordinal}u)")
+            }
             Self::Dense => format!("{ordinal}u"),
+        }
+    }
+
+    /// Where the evaluating program finds the material's list.
+    fn list(self) -> &'static str {
+        match self {
+            Self::MaterialList => "material_tex.graph_textures",
+            Self::Dense => "0u",
         }
     }
 }
 
-/// Bind graph textures through `GpuMaterial` fields before code generation.
+/// Bind graph textures through the material's texture list before code generation.
 /// The map values are graph-local texture ordinals, not scene texture slots,
 /// so the compiled source and its pipeline key stay independent of residency.
 pub fn compile_material_graph(
     graph: &psgc::GraphDescription,
     texture_bindings: &std::collections::HashMap<String, u32>,
 ) -> Result<String, String> {
-    compile_material_graph_for(graph, texture_bindings, TextureSource::MaterialRow)
+    compile_material_graph_for(graph, texture_bindings, TextureSource::MaterialList)
 }
 
 /// [`compile_material_graph`] for the texture indices `source` names: the
@@ -419,12 +564,6 @@ pub fn compile_material_graph_for(
     source: TextureSource,
 ) -> Result<String, String> {
     let assets = texture_assets(graph)?;
-    if assets.len() > GRAPH_TEXTURE_FIELDS.len() {
-        return Err(format!(
-            "material graphs support at most {} sampled textures",
-            GRAPH_TEXTURE_FIELDS.len()
-        ));
-    }
     for asset in &assets {
         if !texture_bindings.contains_key(asset) {
             return Err(format!(
@@ -443,17 +582,9 @@ pub fn compile_material_graph_for(
             .and_then(serde_json::Value::as_str)
         {
             if let Some(ordinal) = texture_bindings.get(asset) {
-                let Some(field) = GRAPH_TEXTURE_FIELDS.get(*ordinal as usize) else {
-                    return Err(format!(
-                        "texture asset '{asset}' has unsupported graph-local texture ordinal {ordinal}"
-                    ));
-                };
                 node.properties.insert(
                     "texture".into(),
-                    serde_json::Value::String(format!(
-                        "scene_textures[{}]",
-                        source.index(*ordinal as usize, field)
-                    )),
+                    serde_json::Value::String(format!("scene_textures[{}]", source.index(*ordinal))),
                 );
             }
         }
@@ -463,15 +594,6 @@ pub fn compile_material_graph_for(
     adapt_graph_wgsl(&generated, source)
 }
 
-/// The material row's existing texture fields provide scene-local indirection
-/// for a graph's sampled textures.
-pub const GRAPH_TEXTURE_FIELDS: [&str; 5] = [
-    "tex_base_color",
-    "tex_normal",
-    "tex_roughness",
-    "tex_emissive",
-    "tex_occlusion",
-];
 
 /// UV0's gradients in the graph function, which a texture transform chain's
 /// gradients start from ([`helio_mats::shader::uv_transform_gradients`]).
@@ -514,7 +636,7 @@ fn adapt_graph_wgsl(generated: &str, textures: TextureSource) -> Result<String, 
     // `object_pos` is the world origin until a drawer provides the object's position: see
     // the N-6 issue in `.agents/TEXTURE_STREAMING_PLAN.md`.
     let mut replacement = String::from(
-        "fn pulsar_material_graph(material: GpuMaterial, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;\n    let camera_pos = input.view_position;\n    let object_pos = vec3<f32>(0.0);",
+        "fn pulsar_material_graph(material: GpuMaterial, material_graph_list: u32, input: MaterialInput) -> PulsarGraphOutput {\n    let frag_coord = input.clip_position;\n    let uv = input.tex_coords;\n    let normal = input.world_normal;\n    let world_pos = input.world_position;\n    let camera_pos = input.view_position;\n    let object_pos = vec3<f32>(0.0);",
     );
     if chains_gradients {
         // `explicit_gradients` reads these as `material_duv_dx` / `_dy`.
@@ -525,23 +647,15 @@ fn adapt_graph_wgsl(generated: &str, textures: TextureSource) -> Result<String, 
     }
     source = source.replace(
         "pulsar_material_graph(input)",
-        "pulsar_material_graph(material, input)",
+        "pulsar_material_graph(material, material_graph_list, input)",
     );
     source.replace_range(entry..=open, &replacement);
 
-    // A graph indexes the texture table with the row's texture fields as they are,
-    // and a field the row leaves unassigned is `MATERIAL_NO_TEXTURE` (`u32::MAX`),
-    // an index past any table: the graph reads the table's reserved white slot
-    // for it (`material_graph_texture_slot`).
-    let mut body = String::from("var graph_material = material;\n");
-    for (ordinal, field) in GRAPH_TEXTURE_FIELDS.iter().enumerate() {
-        body.push_str(&format!(
-            "graph_material.{field} = material_graph_texture_slot({});\n",
-            textures.index(ordinal, field)
-        ));
-    }
-    body.push_str(r#"let graph_surface = pulsar_material_graph(graph_material, input);
-albedo = graph_surface.base_color;
+    let mut body = format!(
+        "let graph_surface = pulsar_material_graph(material, {}, input);\n",
+        textures.list()
+    );
+    body.push_str(r#"albedo = graph_surface.base_color;
 // Preserve the connected RGBA color's alpha. The separate opacity input
 // modulates coverage and defaults to 1 when it is not connected.
 alpha = clamp(graph_surface.base_color.a, 0.0, 1.0) * clamp(graph_surface.opacity, 0.0, 1.0);

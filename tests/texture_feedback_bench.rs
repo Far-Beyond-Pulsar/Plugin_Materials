@@ -677,7 +677,8 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         },
     ];
     let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
-    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries);
+    let graph_textures = helio_mats::create_empty_graph_textures(&device);
+    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries, &graph_textures);
     binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,

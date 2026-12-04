@@ -161,6 +161,12 @@ impl FrameInputPublisher for SceneMaterialTextures {
                 .resolve(helio_mats::MATERIAL_TEXTURE_DATA.key());
             self.table
                 .set_texture_data(rows.as_ref().map(|rows| (&rows.buffer, rows.epoch)));
+            let lists = scene
+                .store()
+                .buffer_registry()
+                .resolve(helio_mats::MATERIAL_GRAPH_TEXTURES.key());
+            self.table
+                .set_graph_textures(lists.as_ref().map(|lists| (&lists.buffer, lists.epoch)));
         }
         let Some(store) = self.store.clone() else {
             return Ok(());

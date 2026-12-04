@@ -60,7 +60,8 @@ impl MaterialBindingConfig {
 
     /// Bindings the table takes from `first_binding`: the sampler, the
     /// textures (one binding array, or one binding per texture), then the
-    /// entry buffer (`scene_texture_entries`, [`Self::entries_binding`]).
+    /// entry buffer (`scene_texture_entries`, [`Self::entries_binding`]) and
+    /// the graph materials' texture lists ([`Self::graph_textures_binding`]).
     pub fn binding_count(self) -> u32 {
         self.binding_count_sampled(&SceneSampling::default())
     }
@@ -69,14 +70,13 @@ impl MaterialBindingConfig {
     /// samplers (the `classes` method), right after the first sampler.
     pub fn binding_count_sampled(self, sampling: &SceneSampling) -> u32 {
         let base = match self.mode {
-            MaterialBindingMode::BindingArray => 3,
-            MaterialBindingMode::Expanded => 2 + self.max_textures as u32,
+            MaterialBindingMode::BindingArray => 4,
+            MaterialBindingMode::Expanded => 3 + self.max_textures as u32,
         };
         base + sampling.extra_samplers()
     }
 
-    /// The binding of the texture entry buffer: the last of the table's own,
-    /// after the textures. Read-only storage, two words per virtual id
+    /// The binding of the texture entry buffer, after the textures. Read-only storage, two words per virtual id
     /// (`pulsar_scenedb::gpu::texture_entry`), visible to every stage that
     /// reads the table.
     pub fn entries_binding(self, first_binding: u32) -> u32 {
@@ -85,6 +85,18 @@ impl MaterialBindingConfig {
 
     /// [`Self::entries_binding`] under `sampling`.
     pub fn entries_binding_sampled(self, sampling: &SceneSampling, first_binding: u32) -> u32 {
+        first_binding + self.binding_count_sampled(sampling) - 2
+    }
+
+    /// The binding of the graph materials' texture lists
+    /// ([`crate::MATERIAL_GRAPH_TEXTURES`], `material_graph_textures`): the
+    /// last of the table's own, read-only storage.
+    pub fn graph_textures_binding(self, first_binding: u32) -> u32 {
+        self.graph_textures_binding_sampled(&SceneSampling::default(), first_binding)
+    }
+
+    /// [`Self::graph_textures_binding`] under `sampling`.
+    pub fn graph_textures_binding_sampled(self, sampling: &SceneSampling, first_binding: u32) -> u32 {
         first_binding + self.binding_count_sampled(sampling) - 1
     }
 
@@ -164,6 +176,16 @@ impl MaterialBindingConfig {
             },
             count: None,
         });
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: self.graph_textures_binding_sampled(sampling, first_binding),
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(4),
+            },
+            count: None,
+        });
     }
 
     /// The table's bind group entries, in [`Self::append_layout_entries`]'
@@ -175,6 +197,7 @@ impl MaterialBindingConfig {
         texture_views: &'a [&'a wgpu::TextureView],
         sampler: &'a wgpu::Sampler,
         texture_entries: &'a wgpu::Buffer,
+        graph_textures: &'a wgpu::Buffer,
     ) {
         self.append_bind_group_entries_sampled(
             &SceneSampling::default(),
@@ -183,6 +206,7 @@ impl MaterialBindingConfig {
             texture_views,
             [sampler],
             texture_entries,
+            graph_textures,
         );
     }
 
@@ -196,6 +220,7 @@ impl MaterialBindingConfig {
         texture_views: &'a [&'a wgpu::TextureView],
         samplers: impl IntoIterator<Item = &'a wgpu::Sampler>,
         texture_entries: &'a wgpu::Buffer,
+        graph_textures: &'a wgpu::Buffer,
     ) {
         let textures = self.textures_binding_sampled(sampling, first_binding);
         let samplers: Vec<&wgpu::Sampler> = samplers.into_iter().collect();
@@ -243,6 +268,10 @@ impl MaterialBindingConfig {
         entries.push(wgpu::BindGroupEntry {
             binding: self.entries_binding_sampled(sampling, first_binding),
             resource: texture_entries.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: self.graph_textures_binding_sampled(sampling, first_binding),
+            resource: graph_textures.as_entire_binding(),
         });
     }
 }
@@ -488,12 +517,6 @@ pub struct GpuMaterial {
 impl GpuMaterial {
     /// Index used to indicate "no texture bound"
     pub const NO_TEXTURE: u32 = u32::MAX;
-
-    /// The texture table slot that holds no texture and is bound white: what a
-    /// material graph reads for a field that is `NO_TEXTURE`. The host reserves
-    /// it (`helio_core::TEXTURE_TABLE_RESERVED_SLOTS`); `material_row.wgsl`
-    /// repeats the number (`MATERIAL_FALLBACK_TEXTURE_SLOT`, tested to agree).
-    pub const FALLBACK_TEXTURE_SLOT: u32 = 0;
 }
 
 /// Borrowed material-texture state for passes that sample the material
@@ -516,6 +539,9 @@ pub struct MaterialTextureBindings<'a> {
     /// turns a row's handle into a physical slot, kept in step with the scene's
     /// texture store from its change journal ([`MaterialTextureTable::sync`]).
     pub entries: &'a wgpu::Buffer,
+    /// The graph materials' texture lists ([`crate::MATERIAL_GRAPH_TEXTURES`];
+    /// one zero word where the scene keeps none).
+    pub graph_textures: &'a wgpu::Buffer,
     /// The texture-demand buffer, one `atomic<u32>` per virtual id
     /// ([`texture_demand_bytes`]), which the recording stages lower with the
     /// mip each slot is read at ([`TEXTURE_DEMAND_BIAS`]): a kind's feedback
@@ -601,12 +627,12 @@ mod material_binding_tests {
 
     #[test]
     fn expanded_binding_count_is_bounded_by_the_bind_group() {
-        // 22 bindings: two of the reader's, the sampler, the entry buffer and 18 textures;
-        // the device's two samplers do not bound it.
+        // 22 bindings: two of the reader's, the sampler, the entry buffer, the graph lists
+        // and 17 textures; the device's two samplers do not bound it.
         let config =
             MaterialBindingConfig::from_capabilities(wgpu::Features::empty(), limits(64, 2, 22));
         assert_eq!(config.mode, MaterialBindingMode::Expanded);
-        assert_eq!(config.max_textures, 18);
+        assert_eq!(config.max_textures, 17);
 
         let mut entries = Vec::new();
         config.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
@@ -614,9 +640,10 @@ mod material_binding_tests {
         assert_eq!(entries.len() as u32, config.binding_count());
         assert_eq!(entries.first().map(|entry| entry.binding), Some(2));
         assert!(matches!(entries[0].ty, wgpu::BindingType::Sampler(_)));
-        // The entry buffer is the last of the table's bindings, the 22nd of the group.
+        // The entry buffer and the graph lists are the last of the table's bindings.
+        assert_eq!(config.entries_binding(2), 20);
         assert_eq!(entries.last().map(|entry| entry.binding), Some(21));
-        assert_eq!(entries.last().map(|entry| entry.binding), Some(config.entries_binding(2)));
+        assert_eq!(entries.last().map(|entry| entry.binding), Some(config.graph_textures_binding(2)));
         assert!(matches!(entries.last().unwrap().ty, wgpu::BindingType::Buffer { .. }));
         assert_eq!(
             entries
@@ -630,29 +657,12 @@ mod material_binding_tests {
 }
 
 #[cfg(test)]
-mod fallback_slot_tests {
-    use super::GpuMaterial;
-
-    /// The shader's slot for "no texture" is the number the host reserves in the
-    /// texture table, and the helper that maps to it guards exactly the unassigned
-    /// value.
+mod no_texture_tests {
+    /// The shader repeats the number for "no texture".
     #[test]
-    fn the_shaders_fallback_slot_is_the_reserved_slot() {
-        let wgsl = include_str!("../shaders/material_row.wgsl");
-        assert!(
-            wgsl.contains(&format!(
-                "const MATERIAL_FALLBACK_TEXTURE_SLOT: u32 = {}u;",
-                GpuMaterial::FALLBACK_TEXTURE_SLOT
-            )),
-            "material_row.wgsl and GpuMaterial::FALLBACK_TEXTURE_SLOT disagree"
-        );
-        assert!(
-            GpuMaterial::FALLBACK_TEXTURE_SLOT < helio_core::TEXTURE_TABLE_RESERVED_SLOTS,
-            "the fallback slot must be one the host reserves"
-        );
-        assert!(wgsl.contains(
-            "return select(slot, MATERIAL_FALLBACK_TEXTURE_SLOT, slot == MATERIAL_NO_TEXTURE);"
-        ));
-        assert_eq!(GpuMaterial::NO_TEXTURE, 0xffff_ffff, "the WGSL const MATERIAL_NO_TEXTURE");
+    fn the_shaders_no_texture_is_the_hosts() {
+        assert_eq!(super::GpuMaterial::NO_TEXTURE, 0xffff_ffff);
+        assert!(include_str!("../shaders/material_row.wgsl")
+            .contains("const MATERIAL_NO_TEXTURE: u32 = 0xffffffffu;"));
     }
 }

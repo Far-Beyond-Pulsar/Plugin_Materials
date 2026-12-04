@@ -153,13 +153,18 @@ impl From<SurfaceValues> for SurfaceMaterialDocument {
 /// ([`crate::MaterialTextureData`]) its row reads when it carries
 /// [`crate::FLAG_TEXTURE_DATA`]. Whoever writes the row writes the data
 /// beside it, at the same row index of [`crate::MATERIAL_TEXTURE_DATA`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ResolvedMaterial {
     pub row: GpuMaterial,
     pub material_class: u32,
     pub graph_hash: u64,
     /// `Some` exactly when `row` carries [`crate::FLAG_TEXTURE_DATA`].
     pub texture_data: Option<crate::MaterialTextureData>,
+    /// A graph material's textures, one handle per texture it samples in its
+    /// own order (empty for any other material). Whoever writes the row stores
+    /// the list in [`crate::MATERIAL_GRAPH_TEXTURES`] and its start in
+    /// `texture_data`.
+    pub graph_textures: Vec<u32>,
 }
 
 impl ResolvedMaterial {
@@ -170,6 +175,7 @@ impl ResolvedMaterial {
             material_class: crate::MATERIAL_CLASS_DEFAULT,
             graph_hash: 0,
             texture_data: None,
+            graph_textures: Vec::new(),
         }
     }
 }

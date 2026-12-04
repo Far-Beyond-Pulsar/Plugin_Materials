@@ -123,6 +123,7 @@ pub fn bind_entries<'a>(
         textures.texture_views,
         textures.sampler,
         textures.entries,
+        textures.graph_textures,
     );
     binding.append_demand_bind_group_entry(&mut entries, first + 2, textures.demand);
     entries

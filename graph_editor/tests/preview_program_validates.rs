@@ -66,14 +66,10 @@ fn a_texture_sample_validates() {
     connect(&mut graph, "uv", "t", "uv");
     connect(&mut graph, "t", "out", "base_color");
     let snippet = assert_validates("texture -> base_color", &graph);
-    // The texture is read at its ordinal in the viewer's own table, and the
-    // unassigned fields read the white slot: each statement assigns a field.
+    // The texture is read at its ordinal in the viewer's own table: the
+    // preview keeps no texture list.
     assert!(snippet.contains("material_graph_sample(0u,"), "{snippet}");
-    assert!(
-        snippet.contains("graph_material.tex_base_color = material_graph_texture_slot(0u);"),
-        "{snippet}"
-    );
-    assert!(!snippet.contains("graph_0u"), "an assignment target was rewritten: {snippet}");
+    assert!(!snippet.contains("material_graph_texture("), "{snippet}");
 }
 
 #[test]

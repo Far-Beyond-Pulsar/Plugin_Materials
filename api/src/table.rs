@@ -176,6 +176,18 @@ pub fn create_identity_entries(device: &wgpu::Device, ids: usize) -> wgpu::Buffe
     buffer
 }
 
+/// One zero word: the graph texture lists' binding
+/// ([`MaterialTextureBindings::graph_textures`]) of a table with no graph
+/// material, and of a host that binds the materials' shaders without a scene.
+pub fn create_empty_graph_textures(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material graph textures (none)"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
 /// What one [`MaterialTextureTable::sync`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TableSyncReport {
@@ -241,6 +253,11 @@ pub struct MaterialTextureTable {
     /// The scene's texture data rows and their buffer's epoch
     /// ([`Self::set_texture_data`]).
     texture_data: Option<(wgpu::Buffer, u64)>,
+    /// One zero word: the graph lists' binding where the scene keeps none.
+    empty_graph_textures: wgpu::Buffer,
+    /// The scene's graph texture lists and their buffer's epoch
+    /// ([`Self::set_graph_textures`]).
+    graph_textures: Option<(wgpu::Buffer, u64)>,
     /// One `atomic<u32>` per virtual id: the mip each texture was read at this frame
     /// (`texture_demand`, [`MaterialTextureBindings::demand`]); as many ids as
     /// `entries` holds.
@@ -344,6 +361,7 @@ impl MaterialTextureTable {
             ),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let empty_graph_textures = create_empty_graph_textures(device);
         let entry_ids = MIN_ENTRY_IDS;
         let max_entry_ids = (device.limits().max_storage_buffer_binding_size as usize / 8)
             .min(pulsar_scenedb::gpu::MAX_TEXTURE_IDS as usize + 1)
@@ -360,6 +378,8 @@ impl MaterialTextureTable {
             sampler,
             empty_texture_data,
             texture_data: None,
+            empty_graph_textures,
+            graph_textures: None,
             demand,
             entries,
             entry_ids,
@@ -482,6 +502,23 @@ impl MaterialTextureTable {
             return false;
         }
         self.texture_data = rows.map(|(buffer, epoch)| (buffer.clone(), epoch));
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    /// Binds `lists` (the scene's [`crate::MATERIAL_GRAPH_TEXTURES`] buffer and
+    /// its epoch; `None`: the scene has no graph material yet), as
+    /// [`Self::set_texture_data`] does the rows.
+    pub fn set_graph_textures(&mut self, lists: Option<(&wgpu::Buffer, u64)>) -> bool {
+        let same = match (&self.graph_textures, lists) {
+            (None, None) => true,
+            (Some((buffer, epoch)), Some((new, new_epoch))) => buffer == new && *epoch == new_epoch,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.graph_textures = lists.map(|(buffer, epoch)| (buffer.clone(), epoch));
         self.version = self.version.wrapping_add(1);
         true
     }
@@ -689,6 +726,10 @@ impl MaterialTextureTable {
             texture_views: &self.view_refs[..bound],
             sampler: &self.sampler,
             entries: &self.entries,
+            graph_textures: self
+                .graph_textures
+                .as_ref()
+                .map_or(&self.empty_graph_textures, |(buffer, _)| buffer),
             demand: &self.demand,
             feedback: &self.feedback,
             feedback_origin: self.feedback_origin,

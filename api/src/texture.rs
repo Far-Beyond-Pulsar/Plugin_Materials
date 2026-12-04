@@ -189,8 +189,12 @@ pub struct MaterialTextureData {
     pub specular_color: MaterialTextureSlot,
     pub specular_weight: MaterialTextureSlot,
     /// x normal scale, y occlusion strength, z alpha cutoff (0: not cut
-    /// out); w unused.
-    pub params: [f32; 4],
+    /// out).
+    pub params: [f32; 3],
+    /// Where a material graph's texture list starts in
+    /// [`crate::MATERIAL_GRAPH_TEXTURES`] (one handle per texture the graph
+    /// samples, however many); unread by a material that is not a graph.
+    pub graph_textures: u32,
 }
 
 // SAFETY: a `#[repr(C)]` bytemuck `Pod` row: no padding bytes, any bit
@@ -198,6 +202,14 @@ pub struct MaterialTextureData {
 unsafe impl pulsar_scenedb::Pod for MaterialTextureSlot {}
 // SAFETY: as above.
 unsafe impl pulsar_scenedb::Pod for MaterialTextureData {}
+
+/// The buffer holding the texture lists of the scene's graph materials: each
+/// list is one texture handle per texture a graph samples, in the graph's own
+/// order, and [`MaterialTextureData::graph_textures`] names where it starts.
+/// Equal lists are stored once. Written by the material instances
+/// (`crate::instance`), bound with the texture table.
+pub const MATERIAL_GRAPH_TEXTURES: helio_core::BufferContract<u32> =
+    helio_core::BufferContract::new("material_graph_textures");
 
 /// The buffer the shaders read [`MaterialTextureData`] rows from, one per
 /// material at the material's own row of [`crate::MATERIALS`]: a SceneDB
@@ -230,7 +242,8 @@ impl MaterialTextureData {
             occlusion: slot(material.tex_occlusion),
             specular_color: MaterialTextureSlot::NONE,
             specular_weight: MaterialTextureSlot::NONE,
-            params: [1.0, 1.0, cutoff, 0.0],
+            params: [1.0, 1.0, cutoff],
+            graph_textures: 0,
         }
     }
 
@@ -331,5 +344,6 @@ mod tests {
         assert_eq!(offset_of!(MaterialTextureData, normal), 48);
         assert_eq!(offset_of!(MaterialTextureData, specular_weight), 288);
         assert_eq!(offset_of!(MaterialTextureData, params), 336);
+        assert_eq!(offset_of!(MaterialTextureData, graph_textures), 348);
     }
 }

@@ -213,7 +213,7 @@ impl<'a> Harness<'a> {
         self.gpu.queue.write_buffer(&handles, 0, bytemuck::cast_slice(&handle_words));
         self.gpu.queue.write_buffer(&uvs, 0, bytemuck::cast_slice(&uv_words));
         let mut entries = Vec::new();
-        self.config.append_bind_group_entries(&mut entries, 0, bindings.texture_views, bindings.sampler, bindings.entries);
+        self.config.append_bind_group_entries(&mut entries, 0, bindings.texture_views, bindings.sampler, bindings.entries, bindings.graph_textures);
         self.config.append_demand_bind_group_entry(&mut entries, 0, bindings.demand);
         let base = self.config.demand_binding(0);
         for (offset, buffer) in [(1, &results), (2, &handles), (3, &uvs)] {

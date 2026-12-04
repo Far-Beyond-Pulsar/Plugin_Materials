@@ -4,15 +4,19 @@
 //! how the shader plugin tells it "I can help with this": an
 //! [`ImportCompanion`] that, when the user accepts the offer, writes one
 //! `.material` shader graph per model surface that has images (a base-colour
-//! sample wired to the output, and so on), and offers each as the default
-//! material of its mesh slot.
+//! sample wired to the output, and so on), under the surface's constants
+//! where the source states them, and offers each as the default material of
+//! the mesh slots that draw it.
 
 use std::path::Path;
 
-use materials_component::graph_nodes::{texture_transform_properties, TEXTURE_TRANSFORM};
+use materials_component::graph::{ALPHA_CUTOFF, BLEND};
+use materials_component::graph_nodes::{
+    texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
+};
 use plugin_editor_api::{
     CompanionOutput, ImportCompanion, ImportCompanionContext, ImportOffer, ImportProbe,
-    SourceImageRole, SourceSurface, SourceUvTransform,
+    SourceAlpha, SourceImageRole, SourceSurface, SourceUvTransform,
 };
 use psgc::{
     Connection, ConnectionType, GraphDescription, NodeInstance, Pin, PinInstance, PinType, Position,
@@ -39,15 +43,22 @@ impl ImportCompanion for MaterialFromImages {
     }
 
     fn offer(&self, probe: &ImportProbe) -> Option<ImportOffer> {
-        if probe.importer != "mesh" || probe.nearby_images.is_empty() {
+        // A glTF describes its materials itself, with or without images.
+        let described = probe.sources.iter().any(|source| {
+            source.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
+            })
+        });
+        if probe.importer != "mesh" || (probe.nearby_images.is_empty() && !described) {
             return None;
         }
         let count = probe.nearby_images.len();
         Some(ImportOffer {
-            label: "Generate materials from matching textures".into(),
+            label: "Generate materials".into(),
             description: format!(
                 "{count} image file{} found next to the model. A material is created for each \
-                 surface that has textures, and assigned to the mesh where it has none.",
+                 surface the model describes or that has textures, and assigned to the mesh \
+                 where it has none.",
                 if count == 1 { "" } else { "s" }
             ),
             default_enabled: true,
@@ -55,8 +66,9 @@ impl ImportCompanion for MaterialFromImages {
     }
 
     fn run(&self, context: &ImportCompanionContext) -> Result<Vec<CompanionOutput>, String> {
+        // Named for the model, whichever of its meshes came first.
         let stem = context
-            .native_asset
+            .source
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("model");
@@ -71,7 +83,13 @@ impl ImportCompanion for MaterialFromImages {
 
         let mut outputs = Vec::new();
         let mut used_names = Vec::<String>::new();
-        for surface in context.surfaces.iter().filter(|s| !s.images.is_empty()) {
+        // A surface the source states completely (factors) is a material even
+        // with no image: glass, lamps.
+        for surface in context
+            .surfaces
+            .iter()
+            .filter(|s| !s.images.is_empty() || s.factors.is_some())
+        {
             let name = if single {
                 stem.to_owned()
             } else {
@@ -135,11 +153,7 @@ fn write_material(
     let mut graph = build_graph(surface, |image| {
         texture_reference(image, folder, project_root)
     })?;
-    for (row, image) in surface.images.iter().enumerate() {
-        if image.role == SourceImageRole::BaseColor && has_cut_out(&image.path) {
-            add_cut_out(&mut graph, row)?;
-        }
-    }
+    add_coverage(&mut graph, surface)?;
     let asset = ShaderAsset::with_graph(graph);
     let text = serialize_shader_with_header(&asset)?;
     engine_fs::virtual_fs::create_dir_all(material)
@@ -147,6 +161,134 @@ fn write_material(
             engine_fs::virtual_fs::write_file(&material.join(GRAPH_FILE), text.as_bytes())
         })
         .map_err(|error| format!("write {}: {error}", material.display()))
+}
+
+/// How the material covers what is behind it: as the source says where it
+/// does, else cut out where its base colour has holes.
+fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result<(), String> {
+    let base_color = surface
+        .images
+        .iter()
+        .position(|image| image.role == SourceImageRole::BaseColor);
+    let Some(factors) = surface.factors else {
+        for (row, image) in surface.images.iter().enumerate() {
+            if image.role == SourceImageRole::BaseColor && has_cut_out(&image.path) {
+                add_cut_out(graph, row)?;
+            }
+        }
+        return Ok(());
+    };
+    let alpha = factors.base_color[3].clamp(0.0, 1.0);
+    match factors.alpha {
+        SourceAlpha::Opaque => {}
+        SourceAlpha::Mask { cutoff } => {
+            if let Some(row) = base_color {
+                add_cut_out(graph, row)?;
+                // The factor's alpha scales the texel's before the test.
+                set_output(graph, ALPHA_CUTOFF, (cutoff / alpha.max(1e-3)).min(1.0).into());
+            }
+        }
+        // Foliage is often authored as blended with a base colour that is only
+        // holes and solid: cut out, it draws the same and is lit, written to
+        // depth and shadowed like the solid it is.
+        SourceAlpha::Blend => match base_color {
+            Some(row) if alpha >= 0.999 && is_stencil(&surface.images[row].path) => {
+                add_cut_out(graph, row)?;
+            }
+            _ => {
+                set_output(graph, BLEND, true.into());
+                set_output(graph, "opacity", alpha.into());
+            }
+        },
+    }
+    Ok(())
+}
+
+/// Texels below this alpha are clear and above [`SOLID_ALPHA`] solid, to
+/// within a block format's error.
+const CLEAR_ALPHA: u8 = 13;
+const SOLID_ALPHA: u8 = 242;
+
+/// Whether the alpha of the image at `path` is a stencil: solid parts, and more
+/// clear texels than partly covered ones (a leaf's soft edge, not glass or a
+/// stain).
+fn is_stencil(path: &Path) -> bool {
+    let Ok(decoded) = helio_component::image_files::open(path) else {
+        return false;
+    };
+    if !decoded.color().has_alpha() {
+        return false;
+    }
+    let (mut clear, mut solid, mut partial) = (0usize, 0usize, 0usize);
+    for texel in decoded.to_rgba8().pixels() {
+        match texel[3] {
+            a if a < CLEAR_ALPHA => clear += 1,
+            a if a > SOLID_ALPHA => solid += 1,
+            _ => partial += 1,
+        }
+    }
+    solid > 0 && clear > partial
+}
+
+/// Store `value` as the output node's property `name`.
+fn set_output(graph: &mut GraphDescription, name: &str, value: serde_json::Value) {
+    if let Some(output) = graph.nodes.get_mut("output") {
+        output.properties.insert(name.into(), value);
+    }
+}
+
+/// The constants of the surface on the pins no image feeds.
+fn add_constants(graph: &mut GraphDescription, surface: &SourceSurface) {
+    let Some(factors) = surface.factors else {
+        return;
+    };
+    let fed = |graph: &GraphDescription, pin: &str| {
+        graph
+            .connections
+            .iter()
+            .any(|c| c.target_node == "output" && c.target_pin == pin)
+    };
+    let [r, g, b, _] = factors.base_color;
+    if !fed(graph, "base_color") {
+        set_output(graph, "base_color", serde_json::json!([r, g, b, 1.0]));
+    }
+    if !fed(graph, "metallic") {
+        set_output(graph, "metallic", factors.metallic.into());
+    }
+    if !fed(graph, "roughness") {
+        set_output(graph, "roughness", factors.roughness.into());
+    }
+    let [r, g, b] = factors.emissive;
+    if !fed(graph, "emissive_color") && factors.emissive.iter().any(|c| *c > 0.0) {
+        set_output(graph, "emissive_color", serde_json::json!([r, g, b, 1.0]));
+    }
+}
+
+/// The factor an image of `role` is multiplied by on its way to `pin`, where
+/// the source states one other than 1.
+fn factor_of(surface: &SourceSurface, role: SourceImageRole, pin: &str) -> Option<Factor> {
+    let factors = surface.factors?;
+    let color = |[r, g, b]: [f32; 3]| {
+        ([r, g, b] != [1.0; 3]).then_some(Factor::Color([r, g, b, 1.0]))
+    };
+    let scalar = |value: f32| (value != 1.0).then_some(Factor::Scalar(value));
+    match (role, pin) {
+        (SourceImageRole::BaseColor, _) => {
+            let [r, g, b, _] = factors.base_color;
+            color([r, g, b])
+        }
+        (SourceImageRole::Emissive, _) => color(factors.emissive),
+        (SourceImageRole::MetallicRoughness, "roughness") => scalar(factors.roughness),
+        (SourceImageRole::MetallicRoughness, "metallic") => scalar(factors.metallic),
+        _ => None,
+    }
+}
+
+/// A constant an image is multiplied by.
+#[derive(Clone, Copy)]
+enum Factor {
+    Color([f32; 4]),
+    Scalar(f32),
 }
 
 /// A texel below this alpha is a hole rather than a slightly translucent one.
@@ -334,28 +476,43 @@ fn build_graph(
             SourceImageRole::Occlusion => &[(Some("component_r"), "ambient_occlusion")],
             SourceImageRole::Normal => &[(None, "normal")],
         };
-        let from = if image.green_down {
+        let mut from = sample;
+        if image.green_down {
             let flip = format!("flip_green_{row}");
             graph.add_node(node(&flip, "flip_green", 450.0, y)?);
-            connect(&mut graph, &sample, &flip, "texel");
-            flip
-        } else if image.role == SourceImageRole::Emissive && image.strength != 1.0 {
+            connect(&mut graph, &from, &flip, "texel");
+            from = flip;
+        }
+        if let Some(Factor::Color(tint)) = factor_of(surface, image.role, "") {
+            let tinted = format!("tint_{row}");
+            let mut instance = node(&tinted, COLOR_TINT, 450.0, y)?;
+            instance
+                .properties
+                .insert("tint".into(), serde_json::json!(tint));
+            graph.add_node(instance);
+            connect(&mut graph, &from, &tinted, "color");
+            from = tinted;
+        }
+        if image.role == SourceImageRole::Emissive && image.strength != 1.0 {
             // The output emits `rgb * a`: the strength goes in the alpha.
             let scaled = format!("with_alpha_{row}");
-            let mut instance = node(&scaled, "with_alpha", 450.0, y)?;
+            let mut instance = node(&scaled, "with_alpha", 525.0, y)?;
             instance
                 .properties
                 .insert("alpha".into(), serde_json::json!(image.strength));
             graph.add_node(instance);
-            connect(&mut graph, &sample, &scaled, "color");
-            scaled
-        } else {
-            sample
-        };
+            connect(&mut graph, &from, &scaled, "color");
+            from = scaled;
+        }
         for (channel, pin) in feeds {
-            feed_pin(&mut graph, &from, *channel, pin, row, y)?;
+            let factor = match factor_of(surface, image.role, pin) {
+                Some(Factor::Scalar(value)) => Some(value),
+                _ => None,
+            };
+            feed_pin(&mut graph, &from, *channel, pin, factor, row, y)?;
         }
     }
+    add_constants(&mut graph, surface);
     Ok(graph)
 }
 
@@ -398,7 +555,8 @@ fn conversion_node(from: &str, to: &str) -> Option<(String, String)> {
 /// - a channel pick when the role names a channel (`vec4` to `f32`);
 /// - a `normal_map` decode for the `normal` pin, which takes a world-space
 ///   `vec3` and not a tangent-space texel;
-/// - the registered conversion node for any other mismatch.
+/// - the registered conversion node for any other mismatch;
+/// - a multiplication by `factor`, for a channel the source scales.
 ///
 /// A pin with no way to get its type from the sample is an error, so the
 /// importer never writes a graph whose connection the compiler would reject.
@@ -407,6 +565,7 @@ fn feed_pin(
     sample: &str,
     channel: Option<&str>,
     pin: &str,
+    factor: Option<f32>,
     row: usize,
     y: f64,
 ) -> Result<(), String> {
@@ -452,6 +611,16 @@ fn feed_pin(
         connect(graph, &from, &id, &input);
         from = id;
     }
+    if let Some(factor) = factor {
+        let id = format!("factor_{row}_{pin}");
+        let mut instance = node(&id, "multiply", 800.0, y)?;
+        instance
+            .properties
+            .insert("b".into(), serde_json::json!(factor));
+        graph.add_node(instance);
+        connect(graph, &from, &id, "a");
+        from = id;
+    }
     connect(graph, &from, "output", pin);
     Ok(())
 }
@@ -489,6 +658,7 @@ mod tests {
         SourceSurface {
             slot: 1,
             name: "Rock Wall".into(),
+            factors: None,
             images: roles
                 .iter()
                 .map(|(role, file)| SourceImage::new(*role, PathBuf::from(file)))
@@ -578,7 +748,7 @@ mod tests {
         let (kind, input) = conversion_node("vec3<f32>", "vec4<f32>").unwrap();
         assert_eq!(kind, "vec3_to_vec4");
         assert_eq!(input, "input");
-        assert!(feed_pin(&mut graph, "sample_0", None, "no_such_pin", 0, 0.0).is_err());
+        assert!(feed_pin(&mut graph, "sample_0", None, "no_such_pin", None, 0, 0.0).is_err());
     }
 
     #[test]
@@ -596,6 +766,7 @@ mod tests {
                 slot: 0,
                 name: "Bare".into(),
                 images: vec![],
+                factors: None,
             },
         ];
         let context = ImportCompanionContext {
@@ -634,6 +805,7 @@ mod tests {
         let surfaces = vec![SourceSurface {
             slot: 0,
             name: "Material.001".into(),
+            factors: None,
             images: vec![plugin_editor_api::SourceImage::new(
                 SourceImageRole::BaseColor,
                 outside.path().join("a_BaseColor.jpg"),
@@ -688,6 +860,7 @@ mod tests {
         let surface = SourceSurface {
             slot: 0,
             name: "decal".into(),
+            factors: None,
             images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
         };
         let material = root.join("decal.material");
@@ -701,6 +874,95 @@ mod tests {
                 transform: helio_mats::TextureTransform::IDENTITY,
             }
         );
+    }
+
+    fn factors(alpha: SourceAlpha) -> plugin_editor_api::SourceFactors {
+        plugin_editor_api::SourceFactors {
+            base_color: [0.5, 0.25, 1.0, 0.35],
+            metallic: 1.0,
+            roughness: 0.4,
+            emissive: [0.0; 3],
+            alpha,
+        }
+    }
+
+    /// A blended decal keeps its factor as its opacity and is no cut-out,
+    /// whatever holes its texture has; the other constants multiply their
+    /// images and fill the pins without one.
+    #[test]
+    fn a_source_with_factors_is_covered_and_scaled_as_it_says() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let holes = root.join("decal.png");
+        image::RgbaImage::from_fn(16, 16, |x, _| image::Rgba([9, 9, 9, (x * 16) as u8]))
+            .save(&holes)
+            .unwrap();
+        let surface = SourceSurface {
+            slot: 0,
+            name: "decal".into(),
+            images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
+            factors: Some(factors(SourceAlpha::Blend)),
+        };
+        let material = root.join("decal.material");
+        write_material(&material, root, &surface, root).unwrap();
+        let written = std::fs::read_to_string(material.join(GRAPH_FILE)).unwrap();
+        let graph = deserialize_shader(&written).unwrap().main_graph;
+        use materials_component::graph;
+        assert_eq!(graph::opacity_mask(&graph), graph::GraphMask::None);
+        assert_eq!(graph::translucency(&graph), Some(0.35));
+        assert_eq!(graph.nodes["tint_0"].node_type, COLOR_TINT);
+        assert_eq!(
+            graph.nodes["output"].properties["roughness"].as_f64(),
+            Some(f64::from(0.4f32))
+        );
+        assert_eq!(
+            graph::role_textures(&graph)[0].as_ref().map(|r| r.texture.as_str()),
+            Some("decal.png")
+        );
+        let preview = materials_component::graph_preview::compile_graph(&graph, root).unwrap();
+        let program = materials_component::preview_program::program_source(&preview).unwrap();
+        crate::features::compilation::compiler::validate_wgsl(&program).unwrap();
+
+        // An opaque source's alpha is not coverage; a masked one cuts out at
+        // its cutoff.
+        let opaque = SourceSurface {
+            factors: Some(factors(SourceAlpha::Opaque)),
+            ..surface.clone()
+        };
+        let mut graph = build_graph(&opaque, |_| Ok("decal.png".into())).unwrap();
+        add_coverage(&mut graph, &opaque).unwrap();
+        assert_eq!(materials_component::graph::translucency(&graph), None);
+        assert_eq!(
+            materials_component::graph::opacity_mask(&graph),
+            materials_component::graph::GraphMask::None
+        );
+        let mut masked = opaque.clone();
+        masked.factors = Some(plugin_editor_api::SourceFactors {
+            base_color: [1.0; 4],
+            ..factors(SourceAlpha::Mask { cutoff: 0.25 })
+        });
+        let mut graph = build_graph(&masked, |_| Ok("decal.png".into())).unwrap();
+        add_coverage(&mut graph, &masked).unwrap();
+        assert_eq!(materials_component::graph::alpha_cutoff(&graph), 0.25);
+        assert_ne!(
+            materials_component::graph::opacity_mask(&graph),
+            materials_component::graph::GraphMask::None
+        );
+    }
+
+    /// Roughness and metalness factors scale their channels, and the packed
+    /// map still plays the row's role.
+    #[test]
+    fn channel_factors_multiply_the_packed_map() {
+        let mut surface = surface(&[(SourceImageRole::MetallicRoughness, "mr.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            metallic: 0.5,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(graph.nodes["factor_0_roughness"].node_type, "multiply");
+        assert_eq!(graph.nodes["factor_0_metallic"].node_type, "multiply");
+        assert!(materials_component::graph::role_textures(&graph)[2].is_some());
     }
 
     #[test]
@@ -764,6 +1026,7 @@ mod tests {
         SourceSurface {
             slot: 0,
             name: "branches".into(),
+            factors: None,
             images: vec![
                 image(SourceImageRole::BaseColor, "bark_diff.png", tiled),
                 image(SourceImageRole::Normal, "bark_nor.png", tiled),

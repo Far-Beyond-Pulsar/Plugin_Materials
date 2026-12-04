@@ -460,11 +460,13 @@ impl Scene {
             mapped_at_creation: false,
         });
         let depth_view = feedback::eye_depth_view(&depth, layer);
+        let graph_textures = helio_mats::create_empty_graph_textures(&device);
         let textures = helio_mats::MaterialTextureBindings {
             material_textures: &rows,
             texture_views: &view_refs,
             sampler: &sampler,
             entries: &texture_entries,
+            graph_textures: &graph_textures,
             demand: &demand,
             feedback: &params,
             feedback_origin: [0, 0],
@@ -480,7 +482,7 @@ impl Scene {
                 resource: rows.as_entire_binding(),
             },
         ];
-        config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries);
+        config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries, &graph_textures);
         config.append_feedback_bind_group_entries(&mut entries, 2, &textures, &depth_view);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,

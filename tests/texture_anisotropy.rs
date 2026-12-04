@@ -229,7 +229,8 @@ impl<'a> Run<'a> {
         let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
         let mut bind_entries = Vec::new();
         let samplers: Vec<&wgpu::Sampler> = std::iter::once(&first).chain(alt.as_ref()).collect();
-        config.append_bind_group_entries_sampled(&sampling, &mut bind_entries, 0, &view_refs, samplers, &entries);
+        let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);
+        config.append_bind_group_entries_sampled(&sampling, &mut bind_entries, 0, &view_refs, samplers, &entries, &graph_textures);
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout_group,

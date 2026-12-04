@@ -58,10 +58,10 @@ pub use shader::{
     MATERIAL_SNIPPETS, MATERIAL_SURFACE_SNIPPET, TEXTURE_DEMAND_SNIPPET, TEXTURE_FEEDBACK_SNIPPET, SPECULAR_AA, SPECULAR_AA_MARKER,
     SpecularAa, SPECULAR_AA_SNIPPET,
 };
-pub use table::{create_demand_buffer, create_demand_buffer_with_tiles, demand_tile_words, create_feedback_buffer, create_entry_buffer, create_identity_entries, TableSyncReport, TableSyncStats, MIN_ENTRY_IDS, MaterialStandIn, MaterialTextureTable, TextureDemandPort, MATERIAL_TEXTURE_DATA_WORDS};
+pub use table::{create_demand_buffer, create_demand_buffer_with_tiles, demand_tile_words, create_feedback_buffer, create_empty_graph_textures, create_entry_buffer, create_identity_entries, TableSyncReport, TableSyncStats, MIN_ENTRY_IDS, MaterialStandIn, MaterialTextureTable, TextureDemandPort, MATERIAL_TEXTURE_DATA_WORDS};
 pub use texture::{
     MaterialTextureData, MaterialTextureSlot, TextureSamplerDesc, TextureTransform, TextureUpload,
-    MATERIAL_TEXTURE_DATA,
+    MATERIAL_GRAPH_TEXTURES, MATERIAL_TEXTURE_DATA,
 };
 
 /// The material templates surfaces compile from (a renderer config's

@@ -69,8 +69,10 @@ pub struct GraphMaterial {
     emits: bool,
     /// What drives the graph's cut-out coverage (`crate::graph::opacity_mask`).
     mask: crate::graph::GraphMask,
-    /// The graph's authored constant opacity (`crate::graph::constant_opacity`).
-    opacity: Option<f32>,
+    /// The alpha a translucent graph blends with (`crate::graph::translucency`).
+    translucency: Option<f32>,
+    /// What a texture-masked graph cuts out under (`crate::graph::alpha_cutoff`).
+    alpha_cutoff: f32,
 }
 
 /// Slot-independent compiled source plus the scene-local residency slots it
@@ -92,39 +94,52 @@ impl MaterialAsset for LoadedMaterial {
             Self::Surface(surface) => Ok(ResolvedMaterial::surface(surface)),
             Self::Graph(graph) => {
                 let mirror = mirror.ok_or("a material graph draws only in a scene")?;
-                let (hash, texture_slots) = compiled_graph(id, version, graph, mirror)?;
-                let mut row = fallback.row(texture_slots);
-                let mut texture_data = None;
+                let (hash, textures) = compiled_graph(id, version, graph, mirror)?;
+                let mut row = fallback.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]);
                 if graph.emits {
                     row.flags |= helio_mats::FLAG_EMITS;
                 }
+                // The graph reads its textures from its list. The row's own
+                // roles hold the textures that play them, for the readers that
+                // do not run the graph.
+                let mut data = helio_mats::MaterialTextureData::derived(&row);
+                let roles = crate::graph::role_textures(&graph.graph).map(|role| {
+                    role.and_then(|role| {
+                        let (_, slot) = textures.iter().find(|(asset, _)| *asset == role.texture)?;
+                        Some(helio_mats::MaterialTextureSlot::new(*slot, 0, &role.transform))
+                    })
+                    .unwrap_or(helio_mats::MaterialTextureSlot::NONE)
+                });
+                [
+                    data.base_color,
+                    data.normal,
+                    data.roughness_metallic,
+                    data.emissive,
+                    data.occlusion,
+                ] = roles;
                 // A texture-masked graph cuts out in every pass at the same
-                // cutoff: its mask texture is ordinal 0, the row's base colour.
-                if let crate::graph::GraphMask::TextureAlpha { transform, .. } = &graph.mask {
+                // cutoff, from its base colour role.
+                if matches!(graph.mask, crate::graph::GraphMask::TextureAlpha { .. }) {
                     row.flags |= helio_mats::FLAG_ALPHA_TEST;
-                    // Sampled through a UV transform: the passes that cut out
-                    // without running the graph (`material_cut_out`) read the
-                    // base colour slot through the row's texture data.
-                    if *transform != helio_mats::TextureTransform::IDENTITY {
-                        let mut data = helio_mats::MaterialTextureData::derived(&row);
-                        data.base_color =
-                            helio_mats::MaterialTextureSlot::new(row.tex_base_color, 0, transform);
-                        row.flags |= helio_mats::FLAG_TEXTURE_DATA;
-                        texture_data = Some(data);
-                    }
+                    data.params[2] = graph.alpha_cutoff;
                 }
-                // A graph that authors an opacity below 1 is glass: blended,
-                // transparent-only, at that alpha (the transparent drawer
-                // reads the row's alpha, it does not run the graph).
-                if let Some(opacity) = graph.opacity.filter(|opacity| *opacity < 1.0) {
-                    row.base_color[3] *= opacity;
-                    row.flags |= helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY;
+                let mut row = data.bind(row);
+                // The graph says how it covers: the alpha of the surface it
+                // falls back to does not stack on it. A translucent graph is
+                // blended and transparent-only, at its alpha (the transparent
+                // drawer reads the row's alpha, it does not run the graph).
+                let blended = helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY;
+                row.flags &= !blended;
+                row.base_color[3] = graph.translucency.unwrap_or(1.0);
+                if graph.translucency.is_some() {
+                    row.flags |= blended;
                 }
                 Ok(ResolvedMaterial {
                     row,
                     material_class: helio_mats::MATERIAL_CLASS_CUSTOM,
                     graph_hash: hash,
-                    texture_data,
+                    texture_data: Some(data),
+                    graph_textures: textures.into_iter().map(|(_, slot)| slot).collect(),
                 })
             }
         }
@@ -342,7 +357,8 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
     Ok(MaterialSource::Graph {
         material: GraphMaterial {
             mask,
-            opacity: crate::graph::constant_opacity(&graph),
+            translucency: crate::graph::translucency(&graph),
+            alpha_cutoff: crate::graph::alpha_cutoff(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
             graph,
@@ -384,29 +400,20 @@ fn compiled_graphs() -> &'static Mutex<CompiledGraphs> {
 }
 
 /// Register `graph`'s textures in `mirror`'s store, register its worker-compiled
-/// slot-independent source, and return the scene-local slots that the material
-/// row binds. Register the source on every use because the renderer's graph
+/// slot-independent source, and return each texture's scene-local slot in the
+/// graph's own order. Register the source on every use because the renderer's graph
 /// registry is bounded.
 fn compiled_graph(
     id: AssetId,
     version: u64,
     graph: &GraphMaterial,
     mirror: &pulsar_scenedb::gpu::GpuMirrorHandle,
-) -> Result<(u64, [u32; 5]), String> {
+) -> Result<(u64, Vec<(String, u32)>), String> {
     profiling::profile_scope!("Material::bind_graph (textures to slots)");
-    let assets = crate::graph::texture_assets(&graph.graph)?;
-    if assets.len() > crate::graph::GRAPH_TEXTURE_FIELDS.len() {
-        return Err(format!(
-            "material graphs support at most {} sampled textures",
-            crate::graph::GRAPH_TEXTURE_FIELDS.len()
-        ));
-    }
-    let bindings: HashMap<_, _> = assets
-        .iter()
-        .enumerate()
-        .map(|(ordinal, asset)| (asset.clone(), ordinal as u32))
+    let mut bound: Vec<(String, u32)> = crate::graph::texture_assets(&graph.graph)?
+        .into_iter()
+        .map(|asset| (asset, helio_mats::GpuMaterial::NO_TEXTURE))
         .collect();
-    let mut slots = [helio_mats::GpuMaterial::NO_TEXTURE; 5];
     let uses = crate::graph::texture_uses(&graph.graph);
     // A material with several images the store does not hold yet cooks them
     // side by side on the loader threads, not one after another here.
@@ -431,11 +438,17 @@ fn compiled_graph(
             mirror,
         )
         .map_err(|error| format!("texture '{asset}': {error}"))?;
-        let ordinal = *bindings
-            .get(asset)
+        bound
+            .iter_mut()
+            .find(|(name, _)| name == asset)
             .ok_or_else(|| format!("texture '{asset}' is not sampled by the graph"))?
-            as usize;
-        slots[ordinal] = slot;
+            .1 = slot;
+    }
+    if let Some((asset, _)) = bound
+        .iter()
+        .find(|(_, slot)| *slot == helio_mats::GpuMaterial::NO_TEXTURE)
+    {
+        return Err(format!("texture '{asset}' was not loaded with the material"));
     }
     let mut compiled = compiled_graphs()
         .lock()
@@ -458,7 +471,7 @@ fn compiled_graph(
     });
     let compiled = result.as_ref().map_err(Clone::clone)?;
     helio_mats::register_graph_source(compiled.hash, compiled.snippet.clone());
-    Ok((compiled.hash, slots))
+    Ok((compiled.hash, bound))
 }
 
 #[cfg(test)]

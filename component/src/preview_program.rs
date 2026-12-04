@@ -275,7 +275,17 @@ pub fn build(
     // The preview's own table: a handle is the index of its view (identity entries),
     // and nothing reads its demand back.
     let texture_entries = helio_mats::create_identity_entries(device, slots);
-    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries);
+    // A preview's graph names its views by ordinal (`TextureSource::Dense`),
+    // so it keeps no texture lists.
+    let graph_textures = helio_mats::create_empty_graph_textures(device);
+    binding.append_bind_group_entries(
+        &mut entries,
+        2,
+        &view_refs,
+        &sampler,
+        &texture_entries,
+        &graph_textures,
+    );
     let demand = helio_mats::create_demand_buffer(device, slots);
     binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {

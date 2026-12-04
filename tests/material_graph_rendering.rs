@@ -85,21 +85,19 @@ fn adapted(graph: &GraphDescription, _scene_slot: u32) -> String {
     material_graph::compile_material_graph(graph, &graph_ordinals(graph)).unwrap()
 }
 
-fn graph_material_assignments(graph: &GraphDescription, test_slot: u32) -> String {
-    let fields = material_graph::GRAPH_TEXTURE_FIELDS;
-    let mut assignments = String::new();
-    for (asset, ordinal) in graph_ordinals(graph) {
-        let slot = if asset == "test.png" {
+/// The graph's texture list, as a material instance would store it:
+/// `test.png` in `test_slot`, every other texture in the other fixture.
+fn graph_texture_list(graph: &GraphDescription, test_slot: u32) -> Vec<u32> {
+    let ordinals = graph_ordinals(graph);
+    let mut list = vec![0; ordinals.len()];
+    for (asset, ordinal) in ordinals {
+        list[ordinal as usize] = if asset == "test.png" {
             test_slot
         } else {
             1 - test_slot
         };
-        assignments.push_str(&format!(
-            "material.{} = {slot}u;\n",
-            fields[ordinal as usize]
-        ));
     }
-    assignments
+    list
 }
 
 #[test]
@@ -123,13 +121,10 @@ fn connected_outputs_override_defaults() {
     let graph = texture_graph(2.0, Some(0.25), true);
     let source = adapted(&graph, 1);
     assert_eq!(source, adapted(&graph, 0));
-    assert_ne!(
-        graph_material_assignments(&graph, 0),
-        graph_material_assignments(&graph, 1)
-    );
+    assert_ne!(graph_texture_list(&graph, 0), graph_texture_list(&graph, 1));
     // The graph's reads go through the helpers that note their demand.
     assert!(source.contains("material_graph_sample"));
-    assert!(source.contains("material.tex_base_color"));
+    assert!(source.contains("material_graph_texture(material_graph_list, 0u)"));
     assert!(!source.contains("scene_textures["));
     assert!(!source.contains("scene_samplers"));
     assert!(!source.contains("texture_sampler"));
@@ -193,7 +188,7 @@ fn texture_asset_names_cannot_rewrite_shader_identifiers() {
         material_graph::compile_material_graph(&graph, &HashMap::from([("normal".into(), 1)]))
             .unwrap();
     assert!(source.contains("let normal = input.world_normal;"));
-    assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
+    assert!(source.contains("material_graph_sample") && source.contains("material_graph_texture(material_graph_list, "));
 }
 
 #[test]
@@ -213,7 +208,7 @@ fn overlapping_asset_names_are_not_replaced_inside_each_other() {
             !source.contains("folder/"),
             "corrupted texture expression: {source}"
         );
-        assert!(source.contains("material_graph_sample") && source.contains("material.tex_normal"));
+        assert!(source.contains("material_graph_sample") && source.contains("material_graph_texture(material_graph_list, "));
     }
 }
 
@@ -415,20 +410,13 @@ impl Gpu {
         missing_uvs: bool,
         normals: Option<NormalForm>,
     ) -> Vec<[f32; 4]> {
-        let probe = PROBE.replace(
-            "let surface = radiant_eval_surface(material, textures, material_input(input));",
-            &format!(
-                "{}let surface = radiant_eval_surface(material, textures, material_input(input));",
-                graph_material_assignments(graph, slot)
-            ),
-        );
         let probe = if missing_uvs {
-            probe.replace(
+            PROBE.replace(
                 "result.tex_coords = vec2<f32>(x, y);",
                 "result.tex_coords = vec2<f32>(0.0);",
             )
         } else {
-            probe
+            PROBE.to_string()
         };
         let binding_config = helio_mats::MaterialBindingConfig {
             mode: if bindless {
@@ -573,7 +561,17 @@ impl Gpu {
             let entry = TextureEntry { physical: 1, mode: MODE_NORMAL_RG, ..Default::default() }.pack();
             self.queue.write_buffer(&identity_entries, 8, bytemuck::cast_slice(&entry));
         }
-        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries);
+        let mut list = graph_texture_list(graph, slot);
+        list.resize(list.len().max(1), 0);
+        let graph_textures = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("graph texture list"),
+                contents: bytemuck::cast_slice(&list),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries, &graph_textures);
         let demand = helio_mats::create_demand_buffer(&device, 2);
         binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1075,22 +1073,56 @@ fn a_transformed_sample_chains_its_gradients_where_a_stage_has_no_derivatives() 
     );
 }
 
+/// A graph samples as many textures as it likes, each from its own entry of
+/// the material's list: the material row's five roles do not bound them.
 #[test]
-fn an_unassigned_texture_field_reads_the_white_slot() {
-    let graph = texture_graph(2.0, Some(0.25), true);
-    let source = adapted(&graph, 1);
-    // The graph indexes the table with the row's fields; the caller maps an
-    // unassigned one (u32::MAX, past every bound view) to the reserved white slot.
-    for field in material_graph::GRAPH_TEXTURE_FIELDS {
+fn gpu_a_graph_samples_more_textures_than_the_row_has_roles() {
+    let mut graph = GraphDescription::new("seven textures");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("uv", "frag_uv"));
+    let sample = |graph: &mut GraphDescription, id: &str, asset: &str| {
+        let mut texture = node(id, "sample_texture");
+        texture
+            .properties
+            .insert("texture".into(), serde_json::json!(asset));
+        graph.add_node(texture);
+        connect(graph, "uv", id, "uv");
+    };
+    for (id, asset) in [("t0", "a0"), ("t1", "a1"), ("t2", "a2"), ("t3", "a3"), ("t4", "a4"), ("t5", "a5")] {
+        sample(&mut graph, id, asset);
+    }
+    // Last in the graph's order: past every role the row has.
+    sample(&mut graph, "last", "test.png");
+    connect(&mut graph, "t0", "output", "base_color");
+    connect(&mut graph, "t1", "output", "normal");
+    for (id, kind, from, pin) in [
+        ("g", "component_g", "t2", "roughness"),
+        ("b", "component_b", "t3", "metallic"),
+        ("r", "component_r", "t4", "ambient_occlusion"),
+        ("a", "component_a", "t5", "opacity"),
+    ] {
+        graph.add_node(node(id, kind));
+        connect(&mut graph, from, id, "vec");
+        connect(&mut graph, id, "output", pin);
+    }
+    connect(&mut graph, "last", "output", "emissive_color");
+
+    assert_eq!(graph_ordinals(&graph).len(), 7);
+    assert_eq!(graph_ordinals(&graph)["test.png"], 6);
+    let source = adapted(&graph, 0);
+    for ordinal in 0..7 {
         assert!(
-            source.contains(&format!(
-                "graph_material.{field} = material_graph_texture_slot(material.{field});"
-            )),
-            "{field} is not guarded: {source}"
+            source.contains(&format!("material_graph_texture(material_graph_list, {ordinal}u)")),
+            "texture {ordinal}: {source}"
         );
     }
-    assert!(source.contains("pulsar_material_graph(graph_material, input)"));
-    assert!(!source.contains("pulsar_material_graph(material, input)"));
+    let gpu = Gpu::new(false);
+    // Row 3 is the emission: the seventh texture, from whichever fixture the
+    // list's seventh entry names.
+    let red = gpu.render(&graph, 1, false)[12];
+    assert!(red[0] > 0.99 && red[1] < 0.01, "{red:?}");
+    let grey = gpu.render(&graph, 0, false)[12];
+    assert!((grey[0] - grey[1]).abs() < 0.01 && grey[0] > 0.1 && grey[0] < 0.3, "{grey:?}");
 }
 
 /// A node's inputs given as constants, its result on the output's `roughness` (row 1 of the probe,

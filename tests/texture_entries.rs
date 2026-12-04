@@ -214,6 +214,7 @@ impl<'a> Harness<'a> {
             bindings.texture_views,
             bindings.sampler,
             bindings.entries,
+            bindings.graph_textures,
         );
         self.config.append_demand_bind_group_entry(&mut entries, 0, bindings.demand);
         entries.push(wgpu::BindGroupEntry {

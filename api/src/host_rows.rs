@@ -82,9 +82,11 @@ pub struct MaterialTexturesComponent {
     #[gpu]
     pub specular_weight: crate::MaterialTextureSlot,
     #[gpu]
-    pub params: [f32; 4],
+    pub params: [f32; 3],
+    #[gpu]
+    pub graph_textures: u32,
 }
-same_layout!(MaterialTexturesComponent, crate::MaterialTextureData, crate::MATERIAL_TEXTURE_DATA, "material_texture_data"; base_color, normal, roughness_metallic, emissive, occlusion, specular_color, specular_weight, params);
+same_layout!(MaterialTexturesComponent, crate::MaterialTextureData, crate::MATERIAL_TEXTURE_DATA, "material_texture_data"; base_color, normal, roughness_metallic, emissive, occlusion, specular_color, specular_weight, params, graph_textures);
 
 /// The two components a host authors for a material with texture data:
 /// `row` bound to `data` ([`crate::MaterialTextureData::bind`]) and `data`

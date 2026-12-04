@@ -56,7 +56,8 @@ struct MaterialTextureData {
     occlusion:          MaterialTextureSlot,
     specular_color:     MaterialTextureSlot,
     specular_weight:    MaterialTextureSlot,
-    params:             vec4<f32>,  // x=normal_scale, y=occlusion_strength, z=alpha_cutoff
+    params:             vec3<f32>,  // x=normal_scale, y=occlusion_strength, z=alpha_cutoff
+    graph_textures:     u32,        // a graph material's texture list (`material_graph_texture`)
 }
 
 // Material `id`'s row, or the stand-in where the table holds none (a
@@ -74,8 +75,8 @@ fn select_uv(slot: MaterialTextureSlot, base_uv: vec2<f32>) -> vec2<f32> {
     return material_uv_transform(slot.offset_scale, slot.rotation, base_uv);
 }
 
-// A material graph's own texture reads (a compiled graph names a slot of the
-// material row, `material.tex_*`, and reads it here): the table's one read, which
+// A material graph's own texture reads (a compiled graph names a texture of its
+// material's list, `material_graph_texture`, and reads it here): the table's one read, which
 // notes like `sample_texture`'s, so a user's graph keeps its textures resident like any
 // other material's.
 fn material_graph_sample(index: u32, uv: vec2<f32>) -> vec4<f32> {
@@ -110,7 +111,7 @@ fn material_texture_data(material: GpuMaterial, id: u32) -> MaterialTextureData 
     if (material.flags & MATERIAL_FLAG_TEXTURE_DATA) != 0u && id < arrayLength(&material_textures) { return material_textures[id]; }
     return MaterialTextureData(material_slot(material.tex_base_color),material_slot(material.tex_normal),
         material_slot(material.tex_roughness),material_slot(material.tex_emissive),material_slot(material.tex_occlusion),
-        material_slot(MATERIAL_NO_TEXTURE),material_slot(MATERIAL_NO_TEXTURE),vec4<f32>(1.0,1.0,select(0.0,0.5,(material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u),0.0));
+        material_slot(MATERIAL_NO_TEXTURE),material_slot(MATERIAL_NO_TEXTURE),vec3<f32>(1.0,1.0,select(0.0,0.5,(material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u)),0u);
 }
 
 fn resolve_specular_f0(

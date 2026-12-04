@@ -280,7 +280,7 @@ impl<'a> Harness<'a> {
         self.gpu.queue.write_buffer(&handles, 0, bytemuck::cast_slice(&handle_words));
         self.gpu.queue.write_buffer(&words, 0, bytemuck::cast_slice(&footprints));
         let mut entries = Vec::new();
-        self.config.append_bind_group_entries(&mut entries, 0, bindings.texture_views, bindings.sampler, bindings.entries);
+        self.config.append_bind_group_entries(&mut entries, 0, bindings.texture_views, bindings.sampler, bindings.entries, bindings.graph_textures);
         self.config.append_demand_bind_group_entry(&mut entries, 0, &self.demand);
         let base = self.config.demand_binding(0);
         for (offset, buffer) in [(1, &results), (2, &handles), (3, &words)] {
@@ -745,7 +745,7 @@ fn the_implicit_read_of_a_whole_texture_is_the_plain_sample_bit_for_bit() {
         });
         let bindings = table.bindings();
         let mut group_entries = Vec::new();
-        config.append_bind_group_entries(&mut group_entries, 0, bindings.texture_views, bindings.sampler, bindings.entries);
+        config.append_bind_group_entries(&mut group_entries, 0, bindings.texture_views, bindings.sampler, bindings.entries, bindings.graph_textures);
         let table_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &table_layout, entries: &group_entries });
         const SIZE: u32 = 64;
         for scale in [0.04f32, 1.0, 2.0, 7.5] {

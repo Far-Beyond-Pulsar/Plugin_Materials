@@ -20,7 +20,7 @@
 //!
 //! | directive | declares |
 //! |---|---|
-//! | `//!declare scene_texture_table(group, first)` | `scene_sampler`, `scene_textures` (a binding array, or one `scene_texture_<i>` per physical slot), `SCENE_TEXTURE_CAPACITY`, `scene_texture_entries` (at [`MaterialBindingConfig::entries_binding`]) and SceneDB's handle and entry constants |
+//! | `//!declare scene_texture_table(group, first)` | `scene_sampler`, `scene_textures` (a binding array, or one `scene_texture_<i>` per physical slot), `SCENE_TEXTURE_CAPACITY`, `scene_texture_entries` (at [`MaterialBindingConfig::entries_binding`]), `material_graph_textures` with `material_graph_texture` (at [`MaterialBindingConfig::graph_textures_binding`]) and SceneDB's handle and entry constants |
 //! | `//!declare texture_demand(group, first)` | the demand buffer at [`MaterialBindingConfig::demand_binding`] |
 //! | `//!declare texture_feedback(group, first)` | the feedback guard's parameters (`TextureFeedbackParams`) and depth at [`MaterialBindingConfig::feedback_params_binding`] and `feedback_depth_binding` |
 //! | `//!declare texture_demand_at(group, binding)` | the demand buffer at a binding of the reader's own (a reader whose demand group is not the table's: the voxel terrain) |
@@ -364,6 +364,11 @@ impl MaterialBindingConfig {
                 s.push_str(&format!(
                     "@group({group}) @binding({}) var<storage, read> scene_texture_entries: array<vec2<u32>>;\n",
                     self.entries_binding_sampled(sampling, first)
+                ));
+                // The graph materials' texture lists, and a graph's read of its own.
+                s.push_str(&format!(
+                    "@group({group}) @binding({}) var<storage, read> material_graph_textures: array<u32>;\nfn material_graph_texture(list: u32, ordinal: u32) -> u32 {{ return material_graph_textures[list + ordinal]; }}\n",
+                    self.graph_textures_binding_sampled(sampling, first)
                 ));
                 // The handle and entry layout is SceneDB's: generated, never retyped.
                 s.push_str(&pulsar_scenedb::gpu::texture_entry::wgsl_constants());
