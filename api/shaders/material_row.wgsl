@@ -158,17 +158,15 @@ fn material_glass(material: GpuMaterial) -> MaterialGlass {
     );
 }
 
-// What a body of glass `material` (colour `albedo`) lets through by colour at
+// What a pane of glass `material` (colour `albedo`) lets through by colour at
 // normal incidence when a reader cannot trace into it (a shadow map, a shadow
 // ray): its weight tinted by its colour, the light its two faces reflect taken
-// out, absorbed across its declared thickness (glTF's thickness: the length
-// such a reader cannot measure), so a liquid casts a coloured shadow.
-// `MaterialGlass::shadow_transmittance`.
+// out. Not the volume's absorption: the length crossed is not known there (a
+// hollow vase is thin, a solid ball thick). `MaterialGlass::shadow_transmittance`.
 fn material_glass_transmittance(material: GpuMaterial, albedo: vec3<f32>) -> vec3<f32> {
     let glass = material_glass(material);
     let f0 = pow((glass.ior - 1.0) / (glass.ior + 1.0), 2.0);
-    let absorbed = exp(-glass.absorption * glass.thickness);
-    return glass.weight * (1.0 - f0) * (1.0 - f0) * clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)) * absorbed;
+    return glass.weight * (1.0 - f0) * (1.0 - f0) * clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // The light a thin sheet of `material` lets through (tinted glass, by

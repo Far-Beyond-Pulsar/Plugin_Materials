@@ -225,24 +225,16 @@ impl MaterialGlass {
         })
     }
 
-    /// What a body of this glass of colour `albedo` lets through at normal
+    /// What a pane of this glass of colour `albedo` lets through at normal
     /// incidence for a reader that does not trace into it (a shadow ray, a
     /// shadow map): its share, tinted by its colour, the reflection of its
-    /// two faces taken out, and absorbed across its declared thickness (the
-    /// length such a reader cannot measure: glTF's `thicknessFactor`, the
-    /// volume's thickness beneath the surface, as readers without the
-    /// geometry use it), so a liquid or deep tinted glass casts a coloured
-    /// shadow. Glass without a volume (thickness 0) absorbs nothing. The WGSL
-    /// `material_glass_transmittance`.
+    /// two faces taken out. The volume's absorption is not in it: the length
+    /// a shadow ray crosses is not known there (a hollow vase is thin, a
+    /// solid ball thick). The WGSL `material_glass_transmittance`.
     pub fn shadow_transmittance(&self, albedo: [f32; 3]) -> [f32; 3] {
         let f0 = ((self.ior - 1.0) / (self.ior + 1.0)).powi(2);
         let through = self.weight * (1.0 - f0) * (1.0 - f0);
-        let mut out = [0.0; 3];
-        for k in 0..3 {
-            let absorbed = (-self.absorption[k] * self.thickness).exp();
-            out[k] = through * albedo[k].clamp(0.0, 1.0) * absorbed;
-        }
-        out
+        albedo.map(|c| through * c.clamp(0.0, 1.0))
     }
 
     /// Clamped to what the row stores.
@@ -310,25 +302,6 @@ fn half_to_f32(half: u16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_shadow_through_glass_is_absorbed_across_its_thickness() {
-        let liquid = super::MaterialGlass {
-            weight: 1.0,
-            ior: 1.33,
-            thickness: 0.15,
-            absorption: super::MaterialGlass::absorption_of([0.95, 0.55, 0.15], 0.05),
-        };
-        let t = liquid.shadow_transmittance([1.0; 3]);
-        let faces = (1.0 - ((1.33f32 - 1.0) / 2.33).powi(2)).powi(2);
-        // Three attenuation distances crossed: the colour cubed.
-        for (k, c) in [0.95f32, 0.55, 0.15].iter().enumerate() {
-            assert!((t[k] - faces * c.powi(3)).abs() < 1e-3, "{t:?}");
-        }
-        // A thin wall (no volume) absorbs nothing.
-        let pane = super::MaterialGlass { thickness: 0.0, ..liquid };
-        assert!(pane.shadow_transmittance([1.0; 3]).iter().all(|v| (v - faces).abs() < 1e-5));
-    }
-
     #[test]
     fn glass_round_trips_through_the_row() {
         let glass = super::MaterialGlass {
