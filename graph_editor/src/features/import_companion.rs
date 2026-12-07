@@ -10,7 +10,10 @@
 
 use std::path::Path;
 
-use materials_component::graph::{ALPHA_CUTOFF, BLEND, TRANSMISSION};
+use materials_component::graph::{
+    ALPHA_CUTOFF, ATTENUATION_COLOR, ATTENUATION_DISTANCE, BLEND, IOR, SPECULAR_TRANSMISSION,
+    THICKNESS, TRANSMISSION,
+};
 use materials_component::graph_nodes::{
     texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
 };
@@ -165,11 +168,6 @@ fn write_material(
 
 /// How the material covers what is behind it: as the source says where it
 /// does, else cut out where its base colour has holes.
-/// How much of a fully transmissive pane's coverage the clear glass gives up:
-/// transmission 1 draws the pane at 28% opacity (its tint, highlights and
-/// highlights over the scene behind). Chosen against Cycles renders of
-/// glass_table; the transparent pass keeps a pane's highlights at full strength.
-const GLASS_COVERAGE_PER_TRANSMISSION: f32 = 0.72;
 
 fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result<(), String> {
     let base_color = surface
@@ -205,15 +203,26 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
     if factors.transmission > 0.0 {
         set_output(graph, TRANSMISSION, factors.transmission.clamp(0.0, 1.0).into());
     }
-    match factors.alpha {
-        // Glass: it lets the scene behind show through (`GLASS_COVERAGE_PER_TRANSMISSION`
-        // of it covered by the pane's own lit colour and gloss), so it is drawn
-        // blended. The thin-transmission pin is leaf scattering, which hazes glass.
-        SourceAlpha::Opaque if factors.specular_transmission > 0.0 => {
-            let covered = 1.0 - GLASS_COVERAGE_PER_TRANSMISSION * factors.specular_transmission.clamp(0.0, 1.0);
-            set_output(graph, BLEND, true.into());
-            set_output(graph, "opacity", (alpha * covered).into());
+    // Glass (`KHR_materials_transmission`, `_ior`, `_volume`): the scene
+    // behind shows through it refracted, tinted and absorbed
+    // (`helio_mats::MaterialGlass`), so it is drawn by the transparent drawer,
+    // fully covering where the source covers. Not the leaves' scattering pin.
+    if factors.specular_transmission > 0.0 {
+        set_output(graph, SPECULAR_TRANSMISSION, factors.specular_transmission.clamp(0.0, 1.0).into());
+        set_output(graph, IOR, factors.ior.clamp(1.0, 4.0).into());
+        if factors.thickness > 0.0 {
+            set_output(graph, THICKNESS, factors.thickness.into());
         }
+        if factors.attenuation_distance > 0.0 && factors.attenuation_color != [1.0; 3] {
+            set_output(graph, ATTENUATION_COLOR, serde_json::json!(factors.attenuation_color));
+            set_output(graph, ATTENUATION_DISTANCE, factors.attenuation_distance.into());
+        }
+        set_output(graph, BLEND, true.into());
+        if matches!(factors.alpha, SourceAlpha::Opaque) {
+            set_output(graph, "opacity", alpha.into());
+        }
+    }
+    match factors.alpha {
         SourceAlpha::Opaque => {}
         SourceAlpha::Mask { cutoff } => {
             if let Some(row) = base_color {
@@ -981,6 +990,10 @@ mod tests {
             alpha,
             transmission: 0.0,
             specular_transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_color: [1.0; 3],
+            attenuation_distance: 0.0,
             sheen_color: [0.0; 3],
             sheen_roughness: 0.0,
             unlit: false,
@@ -1134,14 +1147,18 @@ mod tests {
         assert_eq!(materials_component::graph::sheen(&graph), Some(([0.05, 0.17, 0.5], 0.6)));
     }
 
-    /// Glass (specular transmission) is drawn blended at a share of full
-    /// coverage and sets no thin-transmission pin; an explicit blend keeps its
-    /// own opacity.
+    /// Glass (specular transmission) is drawn blended at the source's own
+    /// coverage with its transmission, index and volume as the graph's glass,
+    /// and sets no thin-transmission pin.
     #[test]
-    fn glass_is_blended_coverage_not_leaf_transmission() {
+    fn glass_keeps_its_transmission_index_and_volume_not_leaf_transmission() {
         let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
         surface.factors = Some(plugin_editor_api::SourceFactors {
             specular_transmission: 1.0,
+            ior: 1.33,
+            thickness: 0.22,
+            attenuation_color: [0.921, 0.64, 0.064],
+            attenuation_distance: 0.155,
             ..factors(SourceAlpha::Opaque)
         });
         let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
@@ -1150,7 +1167,20 @@ mod tests {
         let output = &graph.nodes["output"];
         assert_eq!(output.properties["blend"], serde_json::Value::Bool(true));
         let opacity = match &output.properties["opacity"] { serde_json::Value::Number(n) => n.as_f64().unwrap() as f32, other => panic!("{other:?}") };
-        assert!((opacity - 0.28 * 0.35).abs() < 1e-5, "opacity {opacity}");
+        assert!((opacity - 0.35).abs() < 1e-5, "opacity {opacity}");
+        let glass = materials_component::graph::glass(&graph).expect("glass");
+        assert_eq!(glass.weight, 1.0);
+        assert!((glass.ior - 1.33).abs() < 1e-6);
+        assert!((glass.thickness - 0.22).abs() < 1e-6);
+        let expected = helio_mats::MaterialGlass::absorption_of([0.921, 0.64, 0.064], 0.155);
+        for (a, b) in glass.absorption.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-4, "{:?} vs {expected:?}", glass.absorption);
+        }
+        // A plain blended or opaque surface is no glass.
+        surface.factors = Some(factors(SourceAlpha::Opaque));
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::glass(&graph), None);
     }
 
     #[test]
