@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use materials_component::graph::{ALPHA_CUTOFF, BLEND};
+use materials_component::graph::{ALPHA_CUTOFF, BLEND, TRANSMISSION};
 use materials_component::graph_nodes::{
     texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
 };
@@ -165,6 +165,12 @@ fn write_material(
 
 /// How the material covers what is behind it: as the source says where it
 /// does, else cut out where its base colour has holes.
+/// How much of a fully transmissive pane's coverage the clear glass gives up:
+/// transmission 1 draws the pane at 28% opacity (its tint, highlights and
+/// highlights over the scene behind). Chosen against Cycles renders of
+/// glass_table; the transparent pass keeps a pane's highlights at full strength.
+const GLASS_COVERAGE_PER_TRANSMISSION: f32 = 0.72;
+
 fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result<(), String> {
     let base_color = surface
         .images
@@ -179,7 +185,35 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         return Ok(());
     };
     let alpha = factors.base_color[3].clamp(0.0, 1.0);
+    if factors.unlit {
+        set_output(graph, "unlit", true.into());
+    }
+    if factors.clearcoat > 0.0 {
+        set_output(graph, "clearcoat", factors.clearcoat.clamp(0.0, 1.0).into());
+        set_output(graph, "clearcoat_roughness", factors.clearcoat_roughness.clamp(0.0, 1.0).into());
+    }
+    if factors.specular_color != [1.0; 3] || factors.specular_weight != 1.0 {
+        set_output(graph, "specular_color", serde_json::json!(factors.specular_color));
+        set_output(graph, "specular_weight", factors.specular_weight.clamp(0.0, 1.0).into());
+    }
+    if factors.sheen_color.iter().any(|c| *c > 0.0) {
+        set_output(graph, "sheen_color", serde_json::json!(factors.sheen_color));
+        set_output(graph, "sheen_roughness", factors.sheen_roughness.clamp(0.0, 1.0).into());
+    }
+    // A thin two-sided surface (a leaf, paper): the graph's `transmission`,
+    // tinted by its base colour.
+    if factors.transmission > 0.0 {
+        set_output(graph, TRANSMISSION, factors.transmission.clamp(0.0, 1.0).into());
+    }
     match factors.alpha {
+        // Glass: it lets the scene behind show through (`GLASS_COVERAGE_PER_TRANSMISSION`
+        // of it covered by the pane's own lit colour and gloss), so it is drawn
+        // blended. The thin-transmission pin is leaf scattering, which hazes glass.
+        SourceAlpha::Opaque if factors.specular_transmission > 0.0 => {
+            let covered = 1.0 - GLASS_COVERAGE_PER_TRANSMISSION * factors.specular_transmission.clamp(0.0, 1.0);
+            set_output(graph, BLEND, true.into());
+            set_output(graph, "opacity", (alpha * covered).into());
+        }
         SourceAlpha::Opaque => {}
         SourceAlpha::Mask { cutoff } => {
             if let Some(row) = base_color {
@@ -194,6 +228,7 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         SourceAlpha::Blend => match base_color {
             Some(row) if alpha >= 0.999 && is_stencil(&surface.images[row].path) => {
                 add_cut_out(graph, row)?;
+                add_foliage_response(graph)?;
             }
             _ => {
                 set_output(graph, BLEND, true.into());
@@ -201,6 +236,67 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
             }
         },
     }
+    Ok(())
+}
+
+/// What a cut-out foliage stencil (a leaf card) gets beyond its colour: a
+/// waxy gloss at grazing views (`grazing_gloss`, its roughness lowered toward
+/// the silhouette) and a modest per-instance colour variation
+/// (`instance_color`: a forest of one mesh is not one green). Both at their
+/// node defaults, wired in front of the output's roughness and base colour
+/// pins; a pin the graph leaves unwired keeps its constant (the roughness
+/// moves into the node; a constant base colour is left as it is).
+fn add_foliage_response(graph: &mut GraphDescription) -> Result<(), String> {
+    let feed_of = |graph: &GraphDescription, pin: &str| {
+        graph
+            .connections
+            .iter()
+            .position(|c| c.target_node == "output" && c.target_pin == pin)
+    };
+    // The surface normal the gloss reads: what feeds the output's normal pin,
+    // else the mesh's.
+    let (normal_node, normal_pin) = match feed_of(graph, "normal") {
+        Some(index) => {
+            let c = &graph.connections[index];
+            (c.source_node.clone(), c.source_pin.clone())
+        }
+        None => {
+            graph.add_node(node("foliage_normal", "frag_normal", 600.0, 900.0)?);
+            ("foliage_normal".to_string(), "result".to_string())
+        }
+    };
+    if let Some(index) = feed_of(graph, "base_color") {
+        graph.add_node(node("foliage_instance_color", "instance_color", 800.0, 40.0)?);
+        graph.connections[index].target_node = "foliage_instance_color".into();
+        graph.connections[index].target_pin = "color".into();
+        connect(graph, "foliage_instance_color", "output", "base_color");
+    }
+    graph.add_node(node("foliage_view", "camera_vector", 600.0, 960.0)?);
+    let mut gloss = node("foliage_gloss", "grazing_gloss", 800.0, 900.0)?;
+    match feed_of(graph, "roughness") {
+        Some(index) => {
+            graph.connections[index].target_node = "foliage_gloss".into();
+            graph.connections[index].target_pin = "roughness".into();
+        }
+        None => {
+            let constant = graph.nodes["output"]
+                .properties
+                .get("roughness")
+                .cloned()
+                .unwrap_or_else(|| 0.5.into());
+            gloss.properties.insert("roughness".into(), constant);
+        }
+    }
+    graph.add_node(gloss);
+    graph.add_connection(Connection::new(
+        &normal_node,
+        &normal_pin,
+        "foliage_gloss",
+        "normal",
+        ConnectionType::Data,
+    ));
+    connect(graph, "foliage_view", "foliage_gloss", "view");
+    connect(graph, "foliage_gloss", "output", "roughness");
     Ok(())
 }
 
@@ -883,6 +979,15 @@ mod tests {
             roughness: 0.4,
             emissive: [0.0; 3],
             alpha,
+            transmission: 0.0,
+            specular_transmission: 0.0,
+            sheen_color: [0.0; 3],
+            sheen_roughness: 0.0,
+            unlit: false,
+            specular_color: [1.0; 3],
+            specular_weight: 1.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
         }
     }
 
@@ -950,8 +1055,104 @@ mod tests {
         );
     }
 
+    /// A foliage stencil gets a grazing gloss on its roughness and a per-instance
+    /// colour on its base colour, and the colour's alpha, the textures' roles
+    /// and the cut-out are untouched.
+    #[test]
+    fn a_foliage_stencil_gets_gloss_and_instance_colour() {
+        let mut surface = surface(&[
+            (SourceImageRole::BaseColor, "leaf.png"),
+            (SourceImageRole::MetallicRoughness, "mr.png"),
+        ]);
+        surface.factors = Some(factors(SourceAlpha::Opaque));
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let before = materials_component::graph::role_textures(&graph);
+        add_foliage_response(&mut graph).unwrap();
+        let feeds = |from: &str, to: &str, pin: &str| {
+            graph
+                .connections
+                .iter()
+                .any(|c| c.source_node == from && c.target_node == to && c.target_pin == pin)
+        };
+        assert!(feeds("foliage_instance_color", "output", "base_color"));
+        assert!(feeds("foliage_gloss", "output", "roughness"));
+        assert!(feeds("foliage_view", "foliage_gloss", "view"));
+        assert!(feeds("foliage_normal", "foliage_gloss", "normal"));
+        assert!(
+            !graph.connections.iter().any(|c| c.target_node == "output" && c.target_pin == "roughness" && c.source_node != "foliage_gloss"),
+            "the output's roughness has one feed"
+        );
+        assert_eq!(materials_component::graph::role_textures(&graph), before);
+    }
+
     /// Roughness and metalness factors scale their channels, and the packed
     /// map still plays the row's role.
+    /// A glTF surface that scatters light through itself becomes a graph with
+    /// that transmission, and an opaque one sets none.
+    #[test]
+    fn a_transmissive_source_sets_the_graphs_transmission() {
+        let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            transmission: 0.75,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::transmission(&graph), 0.75);
+        surface.factors = Some(factors(SourceAlpha::Opaque));
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::transmission(&graph), 0.0);
+    }
+
+    /// An unlit source sets the graph's unlit property.
+    #[test]
+    fn an_unlit_source_sets_the_graphs_unlit() {
+        let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            unlit: true,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = GraphDescription::new("g");
+        let out = node("output", "fragment_output", 0.0, 0.0).unwrap();
+        graph.nodes.insert("output".into(), out);
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(graph.nodes["output"].properties.get("unlit"), Some(&serde_json::json!(true)));
+    }
+
+    /// A cloth's sheen layer reaches the graph's output properties.
+    #[test]
+    fn a_sheen_source_sets_the_graphs_sheen() {
+        let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            sheen_color: [0.05, 0.17, 0.5],
+            sheen_roughness: 0.6,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::sheen(&graph), Some(([0.05, 0.17, 0.5], 0.6)));
+    }
+
+    /// Glass (specular transmission) is drawn blended at a share of full
+    /// coverage and sets no thin-transmission pin; an explicit blend keeps its
+    /// own opacity.
+    #[test]
+    fn glass_is_blended_coverage_not_leaf_transmission() {
+        let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            specular_transmission: 1.0,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::transmission(&graph), 0.0);
+        let output = &graph.nodes["output"];
+        assert_eq!(output.properties["blend"], serde_json::Value::Bool(true));
+        let opacity = match &output.properties["opacity"] { serde_json::Value::Number(n) => n.as_f64().unwrap() as f32, other => panic!("{other:?}") };
+        assert!((opacity - 0.28 * 0.35).abs() < 1e-5, "opacity {opacity}");
+    }
+
     #[test]
     fn channel_factors_multiply_the_packed_map() {
         let mut surface = surface(&[(SourceImageRole::MetallicRoughness, "mr.png")]);

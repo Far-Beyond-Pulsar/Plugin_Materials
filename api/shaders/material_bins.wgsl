@@ -1,0 +1,100 @@
+// Points binned by the program that evaluates their material
+// (`helio_mats::compute`), so each program's kernel runs over its own
+// points only: the wavefront renderers' sort by material (Laine, Karras and
+// Aila 2013), what shader execution reordering does in hardware. Three
+// passes over the points, no sort:
+//
+//   material_bin_count    each point takes its bin (`remap` of its program)
+//                         and a rank in it: a workgroup counts its own
+//                         points a bin in shared memory and adds them to the
+//                         bin once (one global atomic a bin a workgroup, not
+//                         a point)
+//   material_bin_offsets  one workgroup, an invocation a bin: each bin's
+//                         list offset (a prefix sum over the bins in shared
+//                         memory), dispatch and count, and the counters
+//                         cleared for the next frame
+//   material_bin_scatter  each binned point into its bin's list
+//
+// `bins` (`u32` words, the indirect arguments): bin `k` at
+// `k * MATERIAL_BIN_WORDS`. `list`: the points, bin by bin. `counters`: the
+// count pass's counter a bin. Separate buffers: the arguments are written by
+// plain stores, and the list, read by every shading invocation, lives in a
+// buffer that is never an indirect argument buffer.
+//
+// The points are the user's (group 0, composed before this):
+//
+//   fn material_point_count() -> u32
+//   fn material_point_program(i: u32) -> u32   the program of point `i`, an
+//                                              index of `remap`;
+//                                              MATERIAL_POINT_NONE for none
+
+// Program index to bin; a program past its end is bin 0, the table-driven
+// evaluation.
+@group(1) @binding(0) var<storage, read> remap: array<u32>;
+@group(1) @binding(1) var<storage, read_write> bins: array<u32>;
+// Each point's bin (bits 24..32) and rank (0..24).
+@group(1) @binding(2) var<storage, read_write> ranks: array<u32>;
+@group(1) @binding(3) var<storage, read_write> counters: array<atomic<u32>, 64>;
+@group(1) @binding(4) var<storage, read_write> list: array<u32>;
+
+var<workgroup> group_counts: array<atomic<u32>, 64>;
+var<workgroup> group_bases: array<u32, 64>;
+var<workgroup> scan: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn material_bin_count(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    atomicStore(&group_counts[lane], 0u);
+    workgroupBarrier();
+    var bin = MATERIAL_POINT_NONE;
+    var rank = 0u;
+    if id.x < material_point_count() {
+        let program = material_point_program(id.x);
+        if program != MATERIAL_POINT_NONE {
+            bin = 0u;
+            if program < arrayLength(&remap) {
+                bin = min(remap[program], MATERIAL_BINS - 1u);
+            }
+            rank = atomicAdd(&group_counts[bin], 1u);
+        }
+    }
+    workgroupBarrier();
+    let count = atomicLoad(&group_counts[lane]);
+    if count > 0u {
+        group_bases[lane] = atomicAdd(&counters[lane], count);
+    }
+    workgroupBarrier();
+    if id.x < arrayLength(&ranks) {
+        ranks[id.x] = select((bin << 24u) | (group_bases[min(bin, MATERIAL_BINS - 1u)] + rank), MATERIAL_POINT_NONE, bin == MATERIAL_POINT_NONE);
+    }
+}
+
+@compute @workgroup_size(64)
+fn material_bin_offsets(@builtin(local_invocation_index) k: u32) {
+    let count = atomicLoad(&counters[k]);
+    atomicStore(&counters[k], 0u);
+    // An inclusive scan of the counts (Hillis-Steele, 6 steps).
+    scan[k] = count;
+    workgroupBarrier();
+    for (var d = 1u; d < MATERIAL_BINS; d <<= 1u) {
+        let before = select(0u, scan[max(k, d) - d], k >= d);
+        workgroupBarrier();
+        scan[k] += before;
+        workgroupBarrier();
+    }
+    let at = k * MATERIAL_BIN_WORDS;
+    let groups = (count + 63u) / 64u;
+    bins[at] = min(groups, MATERIAL_ROW_GROUPS);
+    bins[at + 1u] = (groups + MATERIAL_ROW_GROUPS - 1u) / MATERIAL_ROW_GROUPS;
+    bins[at + 2u] = 1u;
+    bins[at + 3u] = scan[k] - count;
+    bins[at + 4u] = count;
+}
+
+@compute @workgroup_size(64)
+fn material_bin_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= material_point_count() || id.x >= arrayLength(&ranks) { return; }
+    let r = ranks[id.x];
+    if r == MATERIAL_POINT_NONE { return; }
+    let bin = r >> 24u;
+    list[bins[bin * MATERIAL_BIN_WORDS + 3u] + (r & 0xffffffu)] = id.x;
+}

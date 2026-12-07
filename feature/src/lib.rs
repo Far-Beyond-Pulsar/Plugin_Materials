@@ -13,7 +13,7 @@
 //! texture to a mesh, the voxel terrain, a decal or a sprite.
 //!
 //! How others do it: Bevy's material plugin prepares its bindless material
-//! slabs in the render world before the graph runs; Unreal's materials bind
+//! slabs in the render world before the graph runs; another engine's materials bind
 //! their textures through uniform buffers the renderer refreshes per frame.
 //! Here the table is the materials plugin's frame input (a
 //! [`helio_core::FrameInputPublisher`]): the renderer facade knows no

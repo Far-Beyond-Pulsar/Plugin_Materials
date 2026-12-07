@@ -114,6 +114,139 @@ fn material_texture_data(material: GpuMaterial, id: u32) -> MaterialTextureData 
         material_slot(MATERIAL_NO_TEXTURE),material_slot(MATERIAL_NO_TEXTURE),vec3<f32>(1.0,1.0,select(0.0,0.5,(material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u)),0u);
 }
 
+// ── Normal frame, graph state and surface detail ─────────────────────────────
+
+// The mesh's tangent frame at a point as columns (tangent, bitangent, normal):
+// `tangent` made perpendicular to `n`, and a frame built from `n` alone where
+// the mesh has none (a zero or parallel tangent), so a missing tangent gives
+// a flat normal rather than a NaN. The bitangent is `cross(n, t) * sign`
+// (glTF's frame).
+fn material_normal_frame(n: vec3<f32>, tangent: vec3<f32>, sign: f32) -> mat3x3<f32> {
+    var t = tangent - dot(tangent, n) * n;
+    if dot(t, t) < 1e-10 {
+        t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+        t = t - dot(t, n) * n;
+    }
+    t = normalize(t);
+    return mat3x3<f32>(t, cross(n, t) * sign, n);
+}
+
+// A tangent-space normal map texel (OpenGL convention: green up the image)
+// as a world normal on the mesh's frame, its slopes scaled by `scale`. The
+// one decode: a material's normal map (`default_pbr_surface`) and a graph's
+// `normal_map` node (`material_graph_normal_map`) take the frame from the
+// mesh, so they agree in every stage, with or without screen derivatives.
+fn material_tangent_space_normal(texel: vec4<f32>, n_geom: vec3<f32>, tangent: vec3<f32>, sign: f32, scale: f32) -> vec3<f32> {
+    let frame = material_normal_frame(n_geom, tangent, sign);
+    let ts = vec3<f32>((texel.xy * 2.0 - 1.0) * scale, texel.z * 2.0 - 1.0);
+    return normalize(frame * ts);
+}
+
+// What a material graph's body hands its nodes before the graph runs
+// (`helio_mats_component::graph`): the mesh's tangent and bitangent sign (the
+// graph function sees them only through these), the mean length of the
+// normal maps it read (1: no spread; the specular anti-aliasing's input), and
+// the instance's key (0: none) a drawer that knows its instance sets before
+// it evaluates the material.
+var<private> material_graph_tangent: vec3<f32> = vec3<f32>(1.0, 0.0, 0.0);
+var<private> material_graph_sign: f32 = 1.0;
+var<private> material_graph_normal_spread: f32 = 1.0;
+var<private> material_instance_key: u32 = 0u;
+
+// A graph `normal_map` node's decode (PSGC's `pn_normal_map` is replaced by
+// this one when the graph is adapted: that one built its frame from screen
+// derivatives, which a stage without them (virtual geometry's shade, the
+// impostor bake, a ray's hit) turns into zero, leaving the geometric normal).
+// `uv` and `p` are unused: the frame is the mesh's. The texel's alpha is the
+// map's mean normal length (`helio_mats::texture_mips`), noted for the
+// roughness widening; one that is not a length (under 0.05) is ignored.
+fn material_graph_normal_map(texel: vec4<f32>, uv: vec2<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    if texel.a > 0.05 {
+        material_graph_normal_spread = min(material_graph_normal_spread, texel.a);
+    }
+    return material_tangent_space_normal(texel, normalize(n), material_graph_tangent, material_graph_sign, 1.0);
+}
+
+// A detail normal map's texel (sampled at a tiled UV: `texture_transform`)
+// added to the normal `n` (a mapped or geometric normal), in `n`'s own frame:
+// the slopes add, "UDN" blending (Barre-Brisebois and Hill 2012), scaled by
+// `strength`. The detail's mean length widens the roughness too.
+fn material_detail_normal(n: vec3<f32>, detail: vec4<f32>, strength: f32) -> vec3<f32> {
+    let frame = material_normal_frame(normalize(n), material_graph_tangent, material_graph_sign);
+    let d = detail.xy * 2.0 - 1.0;
+    if detail.a > 0.05 {
+        material_graph_normal_spread = material_graph_normal_spread * mix(1.0, detail.a, clamp(strength, 0.0, 1.0));
+    }
+    return normalize(frame[2] + (frame[0] * d.x + frame[1] * d.y) * strength);
+}
+
+// PCG hash (Jarzynski and Olano 2020) and the value in [0, 1) it makes.
+fn material_hash(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+fn material_hash_unit(v: u32) -> f32 {
+    return f32(material_hash(v) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Value noise in [0, 1] on the integer lattice (hashed corners, smooth blend).
+fn material_lattice(x: i32, y: i32) -> f32 {
+    return material_hash_unit((bitcast<u32>(x) * 1973u) ^ (bitcast<u32>(y) * 9277u) ^ 26699u);
+}
+fn material_value_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = material_lattice(i.x, i.y);
+    let b = material_lattice(i.x + 1, i.y);
+    let c = material_lattice(i.x, i.y + 1);
+    let d = material_lattice(i.x + 1, i.y + 1);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// `roughness` varied by two octaves of value noise at `uv * scale`: a
+// fraction `amount` of itself either way, so a stone or a bark plate is not
+// one roughness across its whole face.
+fn material_micro_roughness(roughness: f32, uv: vec2<f32>, amount: f32, scale: f32) -> f32 {
+    let p = uv * scale;
+    let noise = material_value_noise(p) * 0.65 + material_value_noise(p * 2.7 + vec2<f32>(17.3, 5.1)) * 0.35;
+    return clamp(roughness * (1.0 + amount * (noise * 2.0 - 1.0)), 0.045, 1.0);
+}
+
+// `color` varied per instance: its value by up to `amount` and its hue turned
+// by up to `amount` radians about the grey axis, from a hash of the
+// instance's key. Identity where the drawer set no key.
+fn material_instance_color(color: vec4<f32>, amount: f32) -> vec4<f32> {
+    if material_instance_key == 0u || amount <= 0.0 {
+        return color;
+    }
+    let gain = 1.0 + amount * (material_hash_unit(material_instance_key) * 2.0 - 1.0);
+    let angle = amount * (material_hash_unit(material_instance_key ^ 0x9e3779b9u) * 2.0 - 1.0);
+    let k = vec3<f32>(0.57735027);
+    let c = cos(angle);
+    let rotated = color.rgb * c + cross(k, color.rgb) * sin(angle) + k * dot(k, color.rgb) * (1.0 - c);
+    return vec4<f32>(max(rotated, vec3<f32>(0.0)) * gain, color.a);
+}
+
+// `roughness` varied per instance by up to a fraction `amount` of itself.
+fn material_instance_roughness(roughness: f32, amount: f32) -> f32 {
+    if material_instance_key == 0u || amount <= 0.0 {
+        return roughness;
+    }
+    let h = material_hash_unit(material_instance_key ^ 0x85ebca6bu);
+    return clamp(roughness * (1.0 + amount * (h * 2.0 - 1.0)), 0.045, 1.0);
+}
+
+// A waxy leaf or blade's gloss at grazing views: `roughness` lowered by up to
+// the fraction `amount` as the view turns edge-on to the normal, so the sun's
+// highlight on the leaf strengthens toward the silhouette (a cuticle's
+// specular lobe narrows; the Fresnel term itself is the lighting's).
+fn material_grazing_gloss(roughness: f32, n: vec3<f32>, v: vec3<f32>, amount: f32) -> f32 {
+    let edge = 1.0 - clamp(abs(dot(normalize(n), normalize(v))), 0.0, 1.0);
+    return clamp(roughness * (1.0 - amount * edge * edge * edge * edge), 0.045, 1.0);
+}
+
 fn resolve_specular_f0(
     material: GpuMaterial,
     material_tex: MaterialTextureData,
@@ -169,13 +302,9 @@ fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData,
     // The normal map's mean normal length (1: no spread, or no map).
     var normal_spread = 1.0;
     if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && material_tex.normal.texture_index != MATERIAL_NO_TEXTURE {
-        let T = normalize(input.world_tangent - dot(input.world_tangent, N_geom) * N_geom);
-        let B = cross(N_geom, T) * input.bitangent_sign;
         let normal_sample = sample_texture(material_tex.normal, uv, vec4<f32>(0.5, 0.5, 1.0, 1.0));
         normal_spread = normal_sample.a;
-        var norm_ts = normal_sample.rgb * 2.0 - 1.0;
-        norm_ts = vec3<f32>(norm_ts.x * material_tex.params.x, norm_ts.y * material_tex.params.x, norm_ts.z);
-        N = normalize(T * norm_ts.x + B * norm_ts.y + N_geom * norm_ts.z);
+        N = material_tangent_space_normal(normal_sample, N_geom, input.world_tangent, input.bitangent_sign, material_tex.params.x);
     } else {
         N = N_geom;
     }

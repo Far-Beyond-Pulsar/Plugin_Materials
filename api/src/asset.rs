@@ -12,7 +12,7 @@
 //! the asset fails to load, and the drawer keeps its own surface (a mesh's
 //! imported one), as the stand-in row is the table's absence.
 //!
-//! As Unreal's mesh components hold `UMaterialInterface`s (the material
+//! As another engine's mesh components hold `UMaterialInterface`s (the material
 //! module's interface, its render proxy) and never `UMaterial`'s compiler.
 
 use std::sync::Arc;
@@ -196,6 +196,10 @@ pub trait MaterialAsset: Send + Sync {
         fallback: &SurfaceValues,
     ) -> Result<ResolvedMaterial, String>;
 
+    /// What the material's appearance is made of, for derived data that has
+    /// to be redone when it changes (a mesh impostor's atlas).
+    fn inputs(&self) -> MaterialInputs;
+
     /// Whether the material reads the frame clock (its surface animates).
     fn reads_time(&self) -> bool {
         false
@@ -210,6 +214,15 @@ pub trait MaterialAsset: Send + Sync {
     fn held_bytes(&self) -> usize {
         0
     }
+}
+
+/// See [`MaterialAsset::inputs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaterialInputs {
+    /// The material itself, the same on every machine.
+    pub definition: Vec<u8>,
+    /// The image files it samples, whose contents are part of it.
+    pub files: Vec<std::path::PathBuf>,
 }
 
 /// The payload of a [`MATERIAL_ASSET_KIND`] asset, as the plugin's loader

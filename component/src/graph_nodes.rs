@@ -50,6 +50,96 @@ fn color_tint() -> NodeMetadata {
         .with_source("color * tint")
 }
 
+/// The input a detail normal adds to: the material's base normal, the only
+/// input that fills the row's normal role ([`crate::graph::role_textures`]).
+pub const DETAIL_NORMAL_BASE_PIN: &str = "normal";
+
+/// A detail normal map layered on a normal (`normal_map`'s result, or the
+/// mesh normal): the tiled fine relief of bark, soil and stone a base map's
+/// texel density cannot hold. Wire a `sample_texture` of the detail map, read
+/// at a `texture_transform`ed UV, to `overlay`. Slopes add (UDN blending,
+/// `material_detail_normal`), and the detail's spread widens the roughness.
+pub const DETAIL_NORMAL: &str = "detail_normal";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn detail_normal() -> NodeMetadata {
+    NodeMetadata::new(DETAIL_NORMAL, NodeTypes::pure, "Texture")
+        .with_params(vec![
+            ParamInfo::new("normal", "vec3<f32>"),
+            ParamInfo::new("overlay", "vec4<f32>"),
+            ParamInfo::new("strength", "f32"),
+        ])
+        .with_return_type("vec3<f32>")
+        .with_source("material_detail_normal(normal, overlay, strength)")
+}
+
+/// A roughness varied by noise across the surface (a fraction `amount` of
+/// itself either way, noise at `uv * scale`): bark plates, soil and stone are
+/// not one roughness over a whole face.
+pub const MICRO_ROUGHNESS: &str = "micro_roughness";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn micro_roughness() -> NodeMetadata {
+    NodeMetadata::new(MICRO_ROUGHNESS, NodeTypes::pure, "Material")
+        .with_params(vec![
+            ParamInfo::new("roughness", "f32"),
+            ParamInfo::new("uv", "vec2<f32>"),
+            ParamInfo::new("amount", "f32"),
+            ParamInfo::new("scale", "f32"),
+        ])
+        .with_return_type("f32")
+        .with_source("material_micro_roughness(roughness, uv, amount, scale)")
+}
+
+/// A colour varied per instance (its value and hue by up to `amount`, from a
+/// hash of the instance): trees and grass clumps of one mesh and material
+/// are not all one green. Identity where the drawer knows no instance (the
+/// classic raster path and the impostor atlases do not yet).
+pub const INSTANCE_COLOR: &str = "instance_color";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn instance_color() -> NodeMetadata {
+    NodeMetadata::new(INSTANCE_COLOR, NodeTypes::pure, "Color")
+        .with_params(vec![
+            ParamInfo::new("color", "vec4<f32>"),
+            ParamInfo::new("amount", "f32"),
+        ])
+        .with_return_type("vec4<f32>")
+        .with_source("material_instance_color(color, amount)")
+}
+
+/// A roughness varied per instance by up to a fraction `amount` of itself.
+pub const INSTANCE_ROUGHNESS: &str = "instance_roughness";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn instance_roughness() -> NodeMetadata {
+    NodeMetadata::new(INSTANCE_ROUGHNESS, NodeTypes::pure, "Material")
+        .with_params(vec![
+            ParamInfo::new("roughness", "f32"),
+            ParamInfo::new("amount", "f32"),
+        ])
+        .with_return_type("f32")
+        .with_source("material_instance_roughness(roughness, amount)")
+}
+
+/// A leaf's or blade's gloss at grazing views: roughness lowered by up to a
+/// fraction `amount` as the view turns edge-on (wire `view_dir`, or any
+/// direction toward the eye, to `view`).
+pub const GRAZING_GLOSS: &str = "grazing_gloss";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn grazing_gloss() -> NodeMetadata {
+    NodeMetadata::new(GRAZING_GLOSS, NodeTypes::pure, "Material")
+        .with_params(vec![
+            ParamInfo::new("roughness", "f32"),
+            ParamInfo::new("normal", "vec3<f32>"),
+            ParamInfo::new("view", "vec3<f32>"),
+            ParamInfo::new("amount", "f32"),
+        ])
+        .with_return_type("f32")
+        .with_source("material_grazing_gloss(roughness, normal, view, amount)")
+}
+
 /// The value an unwired input of a node of `kind` takes when the graph
 /// stores none, where the type's zero would be wrong (a texture transform's
 /// scale is 1): the node's identity. The graph editor places nodes with
@@ -62,6 +152,12 @@ pub fn input_defaults(kind: &str) -> &'static [(&'static str, &'static [f64])] {
             ("rotation", &[0.0]),
         ],
         COLOR_TINT => &[("tint", &[1.0, 1.0, 1.0, 1.0])],
+        // Modest defaults: a visible, never a changed material.
+        DETAIL_NORMAL => &[("strength", &[0.5])],
+        MICRO_ROUGHNESS => &[("amount", &[0.25]), ("scale", &[8.0])],
+        INSTANCE_COLOR => &[("amount", &[0.08])],
+        INSTANCE_ROUGHNESS => &[("amount", &[0.1])],
+        GRAZING_GLOSS => &[("amount", &[0.35])],
         // A division or a remainder by the type's zero is infinite or undefined, and the compiler
         // rejects it where both sides are constants: the neutral operand is 1.
         "divide" | "modulo" => &[("b", &[1.0])],
@@ -169,6 +265,34 @@ mod tests {
         let params: Vec<_> = node.params.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(params, ["uv", "offset", "scale", "rotation"]);
         assert!(node.function_source.contains("material_uv_transform("));
+    }
+
+    /// The surface nodes join the catalogue with the materials' own functions, and
+    /// an input a graph leaves unset takes the node's modest default.
+    #[test]
+    fn the_surface_nodes_join_the_catalogue_with_modest_defaults() {
+        let nodes = psgc::get_shader_nodes();
+        for (kind, call, pins) in [
+            (DETAIL_NORMAL, "material_detail_normal(", vec!["normal", "overlay", "strength"]),
+            (MICRO_ROUGHNESS, "material_micro_roughness(", vec!["roughness", "uv", "amount", "scale"]),
+            (INSTANCE_COLOR, "material_instance_color(", vec!["color", "amount"]),
+            (INSTANCE_ROUGHNESS, "material_instance_roughness(", vec!["roughness", "amount"]),
+            (GRAZING_GLOSS, "material_grazing_gloss(", vec!["roughness", "normal", "view", "amount"]),
+        ] {
+            let node = nodes.iter().find(|node| node.name == kind).expect(kind);
+            let params: Vec<_> = node.params.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(params, pins, "{kind}");
+            assert!(node.function_source.contains(call), "{kind}");
+            let mut graph = psgc::GraphDescription::new("t");
+            graph.add_node(psgc::NodeInstance::new("n", kind, psgc::Position { x: 0.0, y: 0.0 }));
+            let prepared = crate::graph::prepare(&graph);
+            for (pin, value) in input_defaults(kind) {
+                assert_eq!(prepared.nodes["n"].properties[*pin], default_value(value), "{kind}.{pin}");
+            }
+        }
+        // A detail's amount is modest: half a slope, a quarter roughness, 8% colour.
+        assert_eq!(input_defaults(DETAIL_NORMAL), &[("strength", &[0.5][..])]);
+        assert_eq!(input_defaults(INSTANCE_COLOR), &[("amount", &[0.08][..])]);
     }
 
     /// An input the graph leaves unset takes the node's identity default

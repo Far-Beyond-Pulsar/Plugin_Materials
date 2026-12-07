@@ -447,6 +447,22 @@ pub const FLAG_TEXTURE_DATA: u32 = 1 << 10;
 /// what lists emitters (the meshes' ray-traced scene). What it emits where is
 /// the material's evaluation, never this bit.
 pub const FLAG_EMITS: u32 = 1 << 11;
+/// A thin two-sided surface lets light through: `class_params[0]` is the share
+/// of the light on one side that leaves the other, whatever the class (a
+/// material graph that sets its `transmission` pin, whose class is the
+/// graph's own; [`MATERIAL_CLASS_FOLIAGE`] needs no flag). What a reader that
+/// cannot run the graph (a ray's hit, the impostor bake) reads
+/// (`material_transmission`).
+pub const FLAG_TRANSMISSIVE: u32 = 1 << 12;
+/// Glass and liquids (`KHR_materials_transmission`, `_volume`, `_ior`): the
+/// surface lets the scene behind it through by refraction, not by scattering
+/// (that is [`FLAG_TRANSMISSIVE`]). `class_params[1]` is the share of the light
+/// that is transmitted (0 to 1); `class_params[2]` and `[3]` hold the volume
+/// under the surface (thickness in metres and the absorption coefficient per
+/// metre by colour, packed as half floats: [`crate::MaterialGlass`]); the
+/// index of refraction is `roughness_metallic[2]`. Read through
+/// [`crate::MaterialRow::glass`] and the WGSL `material_glass`.
+pub const FLAG_SPECULAR_TRANSMISSION: u32 = 1 << 13;
 
 /// Material class shader archetypes.
 pub const MATERIAL_CLASS_DEFAULT: u32 = 0;

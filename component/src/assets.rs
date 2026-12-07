@@ -28,7 +28,8 @@ use helio_component::asset_component::asset_source;
 use helio_component::cooked_texture::TextureUse;
 use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
-    MaterialAsset, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument, SurfaceValues,
+    MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument,
+    SurfaceValues,
     SHADER_GRAPH_FILE,
 };
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
@@ -73,6 +74,12 @@ pub struct GraphMaterial {
     translucency: Option<f32>,
     /// What a texture-masked graph cuts out under (`crate::graph::alpha_cutoff`).
     alpha_cutoff: f32,
+    /// The share of the light a thin surface lets through (`crate::graph::transmission`):
+    /// the row's `class_params[0]`, which the tracers and the impostor bake read.
+    transmission: f32,
+    /// What the surface transmits by refraction (`crate::graph::glass`): the
+    /// row's glass, which the transparent drawer and the shadows read.
+    glass: Option<helio_mats::MaterialGlass>,
 }
 
 /// Slot-independent compiled source plus the scene-local residency slots it
@@ -83,6 +90,50 @@ struct CompiledGraph {
 }
 
 impl MaterialAsset for LoadedMaterial {
+    fn inputs(&self) -> MaterialInputs {
+        match self {
+            Self::Surface(surface) => MaterialInputs {
+                definition: serde_json::to_vec(surface).unwrap_or_default(),
+                files: Vec::new(),
+            },
+            Self::Graph(graph) => MaterialInputs {
+                // A graph with no transmission is keyed as it was, so the atlases
+                // baked from it stay valid.
+                definition: if let Some(glass) = graph.glass {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                        (glass.weight, glass.ior, glass.thickness, glass.absorption),
+                    ))
+                } else if graph.transmission > 0.0 {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                    ))
+                } else {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                    ))
+                }
+                .unwrap_or_default(),
+                files: graph
+                    .textures
+                    .iter()
+                    .map(|texture| texture.image.source().to_path_buf())
+                    .collect(),
+            },
+        }
+    }
+
     fn resolve(
         &self,
         id: AssetId,
@@ -124,6 +175,18 @@ impl MaterialAsset for LoadedMaterial {
                     data.params[2] = graph.alpha_cutoff;
                 }
                 let mut row = data.bind(row);
+                // What a reader that cannot run the graph takes the surface
+                // to let through (`material_transmission`, a custom class's
+                // `class_params.x`).
+                row.class_params[0] = graph.transmission;
+                if graph.transmission > 0.0 {
+                    row.flags |= helio_mats::FLAG_TRANSMISSIVE;
+                }
+                // Glass: its share, index and volume for every reader of the
+                // row (the transparent drawer, shadow maps, shadow rays).
+                let mut row: helio_mats::GpuMaterial = helio_mats::MaterialRow::from(row)
+                    .with_glass(graph.glass.unwrap_or_default())
+                    .into();
                 // The graph says how it covers: the alpha of the surface it
                 // falls back to does not stack on it. A translucent graph is
                 // blended and transparent-only, at its alpha (the transparent
@@ -354,11 +417,17 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             "material '{source}': its opacity mask is not a texture's alpha at the mesh UV, so it is not cut out (depth and shadow passes cannot evaluate the graph)"
         );
     }
+    let transmission = crate::graph::transmission(&graph);
+    if transmission > 0.0 {
+        tracing::info!("material '{source}': a thin surface that lets {transmission} of the light through");
+    }
     Ok(MaterialSource::Graph {
         material: GraphMaterial {
             mask,
             translucency: crate::graph::translucency(&graph),
             alpha_cutoff: crate::graph::alpha_cutoff(&graph),
+            transmission,
+            glass: crate::graph::glass(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
             graph,
@@ -477,7 +546,6 @@ fn compiled_graph(
 #[cfg(test)]
 mod full_texture_table_tests {
     use super::*;
-    use helio_mats::asset::MaterialAsset;
     use pulsar_scenedb::gpu::{
         EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, TextureStore,
     };
@@ -554,6 +622,24 @@ mod full_texture_table_tests {
         GpuMirrorHandle::new(store, Arc::clone(ctx.queue()))
             .with_texture_store(Arc::new(RwLock::new(TextureStore::new(0))))
             .expect("a texture store on the mirror's device")
+    }
+
+    /// What derived data is keyed on ([`MaterialAsset::inputs`]) must not
+    /// differ between two reads of one file, or it is redone every run.
+    #[test]
+    fn a_graph_reads_the_same_every_time() {
+        let dir = std::env::temp_dir().join(format!("materials-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("wood.png"));
+        let snippet = || match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => material.compiled_snippet,
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        let first = snippet();
+        for _ in 0..16 {
+            assert_eq!(snippet(), first);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

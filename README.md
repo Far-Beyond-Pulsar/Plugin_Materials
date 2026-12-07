@@ -58,6 +58,20 @@ and a hit's share. A reader that must not resolve an instance (a ray-traced
 scene's projection) reads its mirrored row and key with
 `instance::resolved_row` / `resolved_key`.
 
+### Evaluating materials at points
+
+`helio_mats::compute` is the one way anything outside the raster drawers
+evaluates a material class or graph. A user writes a kernel
+(`MaterialKernel`): WGSL that takes its point from `material_dispatch_point`,
+calls the evaluator and stores what it wants, and WGSL that says which
+program each point names. The module owns the rest: the program list
+(`MaterialPrograms`), compiles off the frame, the sort by program
+(`material_bins.wgsl`), the material bindings and the indirect dispatches
+(`MaterialDispatch`). A program that is not ready, or past
+`MAX_MATERIAL_BINS`, is evaluated by the table-driven one unless the user waits
+for it (`MaterialKernels::outstanding`). Its users are the meshes' ray hits
+and their impostor bake.
+
 ## Texture slots and their UV transforms
 
 A material row (`MaterialRow`, `"materials"`) names its textures by table

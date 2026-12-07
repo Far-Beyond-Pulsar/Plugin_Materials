@@ -17,7 +17,7 @@
 //! materials plugin's loader and bound here; the instance's rows are
 //! resolved again on every bind, so a reloaded material changes one row.
 //!
-//! How others do it: Unreal's mesh components reference material instances
+//! How others do it: another engine's mesh components reference material instances
 //! (assets) and the renderer keeps one uniform buffer per material proxy;
 //! Bevy keeps materials as assets and its render world prepares one bind
 //! group per asset handle. Ours is Bevy's sharing with SceneDB entities as
@@ -132,6 +132,12 @@ impl MaterialInstanceComponent {
 
     pub fn source(&self) -> &MaterialSource {
         &self.source
+    }
+
+    /// Which asset content is bound, if any: moves when the instance is bound
+    /// to another asset or to a newer version of its own.
+    pub fn bound_version(&self) -> Option<(AssetId, u64)> {
+        self.bound.as_ref().map(|(id, version, _)| (*id, *version))
     }
 
     /// The material asset bound into the instance, if any.
@@ -481,6 +487,10 @@ mod tests {
     struct NoTextureSlot;
 
     impl MaterialAsset for NoTextureSlot {
+        fn inputs(&self) -> crate::asset::MaterialInputs {
+            Default::default()
+        }
+
         fn resolve(
             &self,
             _id: AssetId,

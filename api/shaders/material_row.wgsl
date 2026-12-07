@@ -72,6 +72,11 @@ const MATERIAL_FLAG_TRANSPARENT_ONLY: u32 = 256u;
 const MATERIAL_FLAG_FORWARD_SHADING: u32 = 512u;
 // The row's texture slots are its `MaterialTextureData` row (`material_surface`).
 const MATERIAL_FLAG_TEXTURE_DATA: u32 = 1024u;
+// `helio_mats::FLAG_TRANSMISSIVE`: `class_params.x` is the share of the light a
+// thin surface lets through, whatever its class.
+const MATERIAL_FLAG_TRANSMISSIVE: u32 = 4096u;
+// `helio_mats::FLAG_SPECULAR_TRANSMISSION`: glass (`material_glass`).
+const MATERIAL_FLAG_SPECULAR_TRANSMISSION: u32 = 8192u;
 
 // `helio_mats::MATERIAL_CLASS_*`.
 const MATERIAL_CLASS_DEFAULT: u32 = 0u;
@@ -100,10 +105,13 @@ fn material_stand_in() -> GpuMaterial {
 }
 
 // The share of the light on one side of `material` that leaves the other
-// (two-sided foliage, `MATERIAL_CLASS_FOLIAGE`'s `class_params.x`; 0:
-// opaque): what a tracer of the light through a surface reads.
+// (two-sided foliage: `MATERIAL_CLASS_FOLIAGE`, or any class with
+// `MATERIAL_FLAG_TRANSMISSIVE`, a material graph's `transmission` pin: its
+// `class_params.x`; 0: opaque): what a tracer of the light through a surface
+// reads.
 fn material_transmission(material: GpuMaterial) -> f32 {
-    return select(0.0, clamp(material.class_params.x, 0.0, 1.0), material.material_class == MATERIAL_CLASS_FOLIAGE);
+    let transmits = material.material_class == MATERIAL_CLASS_FOLIAGE || (material.flags & MATERIAL_FLAG_TRANSMISSIVE) != 0u;
+    return select(0.0, clamp(material.class_params.x, 0.0, 1.0), transmits);
 }
 
 // What a thin two-sided surface of `material` whose colour at a point is
@@ -117,6 +125,44 @@ fn material_transmission(material: GpuMaterial) -> f32 {
 // and a hit hold one transmission.
 fn material_transmitted(material: GpuMaterial, albedo: vec3<f32>) -> vec3<f32> {
     return albedo * material_transmission(material);
+}
+
+// What a glass material transmits (`helio_mats::MaterialGlass`, the row's
+// `FLAG_SPECULAR_TRANSMISSION`): the share of the light that passes by
+// refraction (0: none, an opaque or plainly blended surface), its index of
+// refraction, the thickness of the volume under it (metres; 0: a thin wall)
+// and what that volume absorbs per metre, by colour. Two words of the row
+// hold half floats, each word's high half biased by +1 (normal as a float).
+struct MaterialGlass {
+    weight:     f32,
+    ior:        f32,
+    thickness:  f32,
+    absorption: vec3<f32>,
+}
+
+fn material_glass(material: GpuMaterial) -> MaterialGlass {
+    if (material.flags & MATERIAL_FLAG_SPECULAR_TRANSMISSION) == 0u {
+        return MaterialGlass(0.0, max(material.roughness_metallic.z, 1.0), 0.0, vec3<f32>(0.0));
+    }
+    let a = unpack2x16float(bitcast<u32>(material.class_params.z));
+    let b = unpack2x16float(bitcast<u32>(material.class_params.w));
+    return MaterialGlass(
+        clamp(material.class_params.y, 0.0, 1.0),
+        max(material.roughness_metallic.z, 1.0),
+        max(a.x, 0.0),
+        max(vec3<f32>(a.y, b.x, b.y) - vec3<f32>(1.0, 0.0, 1.0), vec3<f32>(0.0)),
+    );
+}
+
+// What a sheet of glass `material` (colour `albedo`) lets through by colour at
+// normal incidence when a reader cannot trace into it (a shadow map, a shadow
+// ray): its weight tinted by its colour and its volume's absorption across
+// the thickness, the light a pane's two faces reflect taken out.
+fn material_glass_transmittance(material: GpuMaterial, albedo: vec3<f32>) -> vec3<f32> {
+    let glass = material_glass(material);
+    let f0 = pow((glass.ior - 1.0) / (glass.ior + 1.0), 2.0);
+    let through = exp(-glass.absorption * glass.thickness) * clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    return glass.weight * (1.0 - f0) * (1.0 - f0) * through;
 }
 
 // The light a thin sheet of `material` lets through (tinted glass, by

@@ -42,7 +42,7 @@
 //!
 //! How others do it: id Tech 5's and the Granite virtual texturing's feedback
 //! pass renders the scene at a reduced resolution with a shader that outputs
-//! page requests; Unreal's virtual texture feedback writes from the base pass,
+//! page requests; another engine's virtual texture feedback writes from the base pass,
 //! at one pixel in a block, with early depth forced (`[earlydepthstencil]`),
 //! which naga cannot express for HLSL or MSL; Sampler Feedback (D3D12 Ultimate)
 //! is the hardware's own and not in WebGPU. This is the first, on every API.

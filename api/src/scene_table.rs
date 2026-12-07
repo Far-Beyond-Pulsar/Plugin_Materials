@@ -401,8 +401,9 @@ mod tests {
         MaterialBindingConfig { mode, max_textures }
     }
 
-    /// The table is declared where the layout puts it, in both modes, and the
-    /// demand buffer past it.
+    /// The table is declared where the layout puts it, in both modes: the
+    /// sampler, the textures, the entries, the graph materials' texture lists,
+    /// and the demand buffer past them.
     #[test]
     fn declarations_are_where_the_layout_puts_them() {
         let array = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(READER);
@@ -411,18 +412,21 @@ mod tests {
         assert!(array.contains("const SCENE_TEXTURE_CAPACITY: u32 = 8u;"));
         assert!(array.contains("@group(1) @binding(4) var<storage, read> scene_texture_entries: array<vec2<u32>>;"));
         assert!(array.contains("const TEXTURE_HANDLE_ID_MASK: u32 = 16777215u;"));
-        assert!(array.contains("@group(1) @binding(5) var<storage, read_write> texture_demand:"));
+        assert!(array.contains("@group(1) @binding(5) var<storage, read> material_graph_textures:"));
+        assert!(array.contains("@group(1) @binding(6) var<storage, read_write> texture_demand:"));
         assert!(array.contains("enable wgpu_binding_array;"));
-        assert_eq!(crate::declared_demand_binding(&array), Some((1, 5)));
+        assert_eq!(crate::declared_demand_binding(&array), Some((1, 6)));
 
         let expanded = config(MaterialBindingMode::Expanded, 3).lower_scene_texture_table(READER);
         assert!(expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{expanded}");
         assert!(expanded.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
         assert!(expanded.contains("@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;"));
-        // Sampler at 2, textures at 3 to 5, the entries at 6: the demand buffer at 7.
+        // Sampler at 2, textures at 3 to 5, the entries at 6, the graph texture lists at 7:
+        // the demand buffer at 8.
         assert!(expanded.contains("@group(1) @binding(6) var<storage, read> scene_texture_entries:"));
-        assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 7)));
-        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 7);
+        assert!(expanded.contains("@group(1) @binding(7) var<storage, read> material_graph_textures:"));
+        assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 8)));
+        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 8);
         assert!(!expanded.contains("binding_array") && !expanded.contains("enable wgpu_binding_array"));
     }
 
@@ -563,9 +567,10 @@ mod tests {
         assert!(lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"), "{lowered}");
         assert!(lowered.contains("@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"));
         assert!(lowered.contains("struct TextureFeedbackParams {"));
-        // The table's bindings: sampler 0, textures 1, entries 2, demand 3, then the guard's depth 4 and params 5.
-        assert!(lowered.contains("@group(1) @binding(5) var<storage, read> texture_feedback: TextureFeedbackParams;"));
-        assert!(lowered.contains("@group(1) @binding(4) var texture_feedback_depth: texture_depth_2d;"));
+        // The table's bindings: sampler 0, textures 1, entries 2, graph texture lists 3,
+        // demand 4, then the guard's depth 5 and params 6.
+        assert!(lowered.contains("@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;"));
+        assert!(lowered.contains("@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;"));
         // A shading pass drops every one of them.
         let program = format!("//!use texture_demand\n{source}");
         let shading = crate::without_texture_demand(&program);

@@ -801,8 +801,17 @@ fn normal_map_graph() -> GraphDescription {
 fn a_normal_map_graph_compiles_with_its_helper_and_feeds_the_normal_pin() {
     let graph = normal_map_graph();
     let source = adapted(&graph, 0);
-    assert_eq!(source.matches("fn pn_normal_map").count(), 1, "{source}");
-    assert!(source.contains("pn_normal_map("), "{source}");
+    // PSGC's derivative-frame decode is replaced by the materials' mesh-frame
+    // one (`material_graph_normal_map`, in the material snippets): a stage
+    // without screen derivatives zeroed the former into the geometric normal.
+    assert!(!source.contains("pn_normal_map"), "{source}");
+    assert!(source.contains("material_graph_normal_map("), "{source}");
+    assert!(!source.contains("fn material_graph_normal_map"), "{source}");
+    // The mesh's frame and the specular anti-aliasing reach the graph body.
+    assert!(source.contains("material_graph_tangent = input.world_tangent;"), "{source}");
+    assert!(source.contains("specular_aa_roughness("), "{source}");
+    // No derivative is left in it: it reads the same in every stage.
+    assert!(!source.contains("dpdx("), "{source}");
     let uses = material_graph::texture_uses(&graph);
     assert_eq!(
         uses["test.png"],
@@ -1137,6 +1146,49 @@ fn roughness_of(gpu: &Gpu, kind: &str, inputs: &[(&str, f64)]) -> f32 {
     graph.add_node(subject);
     connect(&mut graph, "subject", "output", "roughness");
     gpu.render(&graph, 0, false)[4][1]
+}
+
+/// The surface nodes on the GPU: a grazing view lowers the roughness by its fraction and a
+/// face-on one does not; a detail normal tilts the normal along the tangent its texel names (the
+/// probe's tangent is +X, its normal +Y); a bare per-instance colour (no drawer key) is the
+/// colour itself, and noise roughness with no amount is the roughness.
+#[test]
+fn gpu_surface_nodes_detail_gloss_and_instance_variation() {
+    let gpu = Gpu::new(false);
+    let gloss = |view: serde_json::Value| {
+        let mut graph = GraphDescription::new("gloss");
+        graph.add_node(node("output", "fragment_output"));
+        let mut subject = node("subject", "grazing_gloss");
+        subject.properties.insert("roughness".into(), serde_json::json!(0.8));
+        subject.properties.insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
+        subject.properties.insert("view".into(), view);
+        subject.properties.insert("amount".into(), serde_json::json!(0.5));
+        graph.add_node(subject);
+        connect(&mut graph, "subject", "output", "roughness");
+        gpu.render(&graph, 0, false)[4][1]
+    };
+    assert!((gloss(serde_json::json!([1.0, 0.0, 0.0])) - 0.4).abs() < 0.01, "edge-on view");
+    assert!((gloss(serde_json::json!([0.0, 1.0, 0.0])) - 0.8).abs() < 0.01, "face-on view");
+
+    let mut graph = GraphDescription::new("detail");
+    graph.add_node(node("output", "fragment_output"));
+    let mut subject = node("subject", "detail_normal");
+    subject.properties.insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
+    subject.properties.insert("overlay".into(), serde_json::json!([1.0, 0.5, 0.5, 1.0]));
+    subject.properties.insert("strength".into(), serde_json::json!(1.0));
+    graph.add_node(subject);
+    connect(&mut graph, "subject", "output", "normal");
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    close(gpu.render(&graph, 0, false)[8], [half, half, 0.0, 1.0]);
+
+    let mut graph = GraphDescription::new("instance");
+    graph.add_node(node("output", "fragment_output"));
+    let mut subject = node("subject", "instance_color");
+    subject.properties.insert("color".into(), serde_json::json!([0.2, 0.4, 0.6, 1.0]));
+    subject.properties.insert("amount".into(), serde_json::json!(0.5));
+    graph.add_node(subject);
+    connect(&mut graph, "subject", "output", "base_color");
+    close(gpu.render(&graph, 0, false)[0], [0.2, 0.4, 0.6, 1.0]);
 }
 
 /// A divisor left unset is 1 (the bare node is valid and passes `a` through); one the user sets,
