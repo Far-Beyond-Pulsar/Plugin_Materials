@@ -25,6 +25,9 @@ pub fn texture_assets(graph: &psgc::GraphDescription) -> Result<Vec<String>, Str
         }
     }
     let mut assets = std::collections::BTreeSet::new();
+    if let Some(texture) = transmission_texture(graph) {
+        assets.insert(texture.to_string());
+    }
     for node in graph
         .nodes
         .values()
@@ -283,6 +286,18 @@ pub fn clearcoat(graph: &psgc::GraphDescription) -> Option<(f32, f32)> {
     Some((strength, (number(CLEARCOAT_ROUGHNESS).unwrap_or(0.0) as f32).clamp(0.0, 1.0)))
 }
 
+/// The output property of a surface seen from both sides (glTF
+/// `doubleSided`): its row is `FLAG_DOUBLE_SIDED`, drawn without back-face
+/// culling. None: one-sided.
+pub const DOUBLE_SIDED: &str = "double_sided";
+
+/// Whether `graph` is seen from both sides ([`DOUBLE_SIDED`]).
+pub fn double_sided(graph: &psgc::GraphDescription) -> bool {
+    output_property(graph, DOUBLE_SIDED).is_some_and(|value| {
+        value.as_bool().unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
+    })
+}
+
 /// The output property of a surface drawn unlit (`KHR_materials_unlit`): the
 /// base colour is its radiance, with no diffuse or specular response.
 pub const UNLIT: &str = "unlit";
@@ -389,6 +404,19 @@ pub const IOR: &str = "ior";
 pub const THICKNESS: &str = "thickness";
 pub const ATTENUATION_COLOR: &str = "attenuation_color";
 pub const ATTENUATION_DISTANCE: &str = "attenuation_distance";
+/// The texture whose red channel scales glass's share by texel (glTF's
+/// `KHR_materials_transmission` texture), read at the mesh UV.
+pub const SPECULAR_TRANSMISSION_TEXTURE: &str = "specular_transmission_texture";
+
+/// The texture glass's share is scaled by ([`SPECULAR_TRANSMISSION_TEXTURE`]),
+/// for a graph that is glass.
+pub fn transmission_texture(graph: &psgc::GraphDescription) -> Option<&str> {
+    glass(graph)?;
+    output_property(graph, SPECULAR_TRANSMISSION_TEXTURE)?
+        .as_str()
+        .map(str::trim)
+        .filter(|asset| !asset.is_empty())
+}
 
 /// The glass `graph` authors ([`SPECULAR_TRANSMISSION`] and the volume),
 /// `None` for a graph that transmits nothing by refraction.
@@ -553,13 +581,20 @@ pub fn texture_uses(
             .iter()
             .filter(|c| c.target_node == output.id)
         {
-            let usage = pin_use(&feed.target_pin);
             let mut seen = std::collections::HashSet::new();
-            let mut pending = vec![feed.source_node.clone()];
-            while let Some(id) = pending.pop() {
-                if !seen.insert(id.clone()) {
+            let mut pending = vec![(feed.source_node.clone(), pin_use(&feed.target_pin))];
+            while let Some((id, usage)) = pending.pop() {
+                if !seen.insert((id.clone(), usage)) {
                     continue;
                 }
+                // What feeds a scalar pick (one channel) or a blend's weight is
+                // a number, not a colour, even on the way to a colour output: a
+                // layer mask blending base colours is data. Decoding it as sRGB
+                // squashes every weight (0.5 reads as 0.21).
+                let scalar = graph
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|node| node.node_type.starts_with("component_"));
                 if let Some(node) = graph.nodes.get(&id) {
                     if is_texture_sample(&node.node_type) {
                         if let Some(asset) = node
@@ -579,7 +614,15 @@ pub fn texture_uses(
                         .connections
                         .iter()
                         .filter(|c| c.target_node == id)
-                        .map(|c| c.source_node.clone()),
+                        .map(|c| {
+                            let weight = matches!(c.target_pin.as_str(), "factor" | "t" | "weight" | "mask");
+                            let upstream = if usage == TextureUse::Color && (scalar || weight) {
+                                TextureUse::Data
+                            } else {
+                                usage
+                            };
+                            (c.source_node.clone(), upstream)
+                        }),
                 );
             }
         }
@@ -722,6 +765,18 @@ pub fn compile_material_graph_for(
         }
     }
     let transmits = transmission(graph) > 0.0;
+    // Glass's share by texel: one read of its texture in the body.
+    let glass_texel = transmission_texture(graph)
+        .and_then(|asset| texture_bindings.get(asset))
+        .map(|ordinal| match source {
+            TextureSource::MaterialList => format!(
+                "material_graph_transmission = material_graph_sample(material_graph_texture({}, {ordinal}u), input.tex_coords).r;",
+                source.list()
+            ),
+            TextureSource::Dense => format!(
+                "material_graph_transmission = material_graph_sample({ordinal}u, input.tex_coords).r;"
+            ),
+        });
     let sheen_layer = sheen(graph);
     let is_unlit = unlit(graph);
     let tint = specular_tint(graph);
@@ -746,7 +801,12 @@ pub fn compile_material_graph_for(
     }
     let generated = psgc::compile_shader(&graph)
         .map_err(|error| format!("shader graph compile failed: {error}"))?;
-    adapt_graph_wgsl(&generated, source, transmits, sheen_layer, is_unlit, tint, coat)
+    let mut adapted = adapt_graph_wgsl(&generated, source, transmits, sheen_layer, is_unlit, tint, coat)?;
+    if let Some(line) = glass_texel {
+        adapted.push('\n');
+        adapted.push_str(&line);
+    }
+    Ok(adapted)
 }
 
 
@@ -836,6 +896,9 @@ fn adapt_graph_wgsl(generated: &str, textures: TextureSource, transmits: bool, s
         "pulsar_material_graph(material, material_graph_list, input)",
     );
     source.replace_range(entry..=open, &replacement);
+    // PSGC's entry binds the second UV set to the first (`let uv1 = uv;`, the standalone
+    // shader has one); the drawer has the mesh's own (`MaterialInput::tex_coords1`).
+    source = source.replace("let uv1 = uv;", "let uv1 = input.tex_coords1;");
 
     source = use_mesh_normal_frame(&source);
 
@@ -1032,6 +1095,28 @@ mod usage_tests {
         assert_eq!(roles[1].as_deref(), Some("z_base_n.png"));
     }
 
+    /// A layer mask that weights two base colours (through a channel pick and
+    /// a lerp's factor) is data: decoded as sRGB its weights would be squashed.
+    #[test]
+    fn a_mask_blending_colours_is_data() {
+        let mut graph = GraphDescription::new("layers");
+        node(&mut graph, "out", "fragment_output", None);
+        node(&mut graph, "a", "sample_texture", Some("a_b.png"));
+        node(&mut graph, "b", "sample_texture", Some("b_b.png"));
+        node(&mut graph, "mask", "sample_texture", Some("mask.png"));
+        node(&mut graph, "r", "component_r", None);
+        node(&mut graph, "mix", "color_lerp", None);
+        connect(&mut graph, "mask", "r", "vec");
+        connect(&mut graph, "a", "mix", "a");
+        connect(&mut graph, "b", "mix", "b");
+        connect(&mut graph, "r", "mix", "factor");
+        connect(&mut graph, "mix", "out", "base_color");
+        let uses = texture_uses(&graph);
+        assert_eq!(uses["a_b.png"], TextureUse::Color);
+        assert_eq!(uses["b_b.png"], TextureUse::Color);
+        assert_eq!(uses["mask.png"], TextureUse::Data);
+    }
+
     #[test]
     fn a_graph_with_no_samples_has_no_uses() {
         let mut graph = GraphDescription::new("empty");
@@ -1207,6 +1292,40 @@ mod opacity_tests {
 mod transmission_tests {
     use super::*;
     use psgc::{GraphDescription, NodeInstance, Position};
+
+    /// A graph is one-sided unless its output says `double_sided`.
+    #[test]
+    fn only_a_graph_that_says_so_is_two_sided() {
+        let mut graph = GraphDescription::new("sides");
+        let mut output = NodeInstance::new("out", "fragment_output", Position { x: 0.0, y: 0.0 });
+        graph.add_node(output.clone());
+        assert!(!double_sided(&graph));
+        output.properties.insert(DOUBLE_SIDED.into(), serde_json::json!(true));
+        let mut graph = GraphDescription::new("sides");
+        graph.add_node(output);
+        assert!(double_sided(&graph));
+    }
+
+    /// Glass with a transmission texture lists it among the graph's textures
+    /// and compiles one read of it into the body; without the glass share the
+    /// property is not read.
+    #[test]
+    fn a_glass_transmission_texture_is_read_by_texel() {
+        let mut graph = GraphDescription::new("glass");
+        let mut output = NodeInstance::new("out", "fragment_output", Position { x: 0.0, y: 0.0 });
+        output.properties.insert(SPECULAR_TRANSMISSION_TEXTURE.into(), serde_json::json!("assets/t.png"));
+        graph.add_node(output.clone());
+        assert_eq!(transmission_texture(&graph), None, "not glass");
+        assert!(texture_assets(&graph).unwrap().is_empty());
+        output.properties.insert(SPECULAR_TRANSMISSION.into(), serde_json::json!(1.0));
+        let mut graph = GraphDescription::new("glass");
+        graph.add_node(output);
+        assert_eq!(transmission_texture(&graph), Some("assets/t.png"));
+        assert_eq!(texture_assets(&graph).unwrap(), vec!["assets/t.png".to_string()]);
+        let bindings = std::collections::HashMap::from([("assets/t.png".to_string(), 0u32)]);
+        let source = compile_material_graph(&graph, &bindings).unwrap();
+        assert!(source.contains("material_graph_transmission = material_graph_sample("), "{source}");
+    }
 
     fn graph_with_transmission(value: Option<serde_json::Value>) -> GraphDescription {
         let mut graph = GraphDescription::new("transmission");

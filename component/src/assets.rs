@@ -80,6 +80,9 @@ pub struct GraphMaterial {
     /// What the surface transmits by refraction (`crate::graph::glass`): the
     /// row's glass, which the transparent drawer and the shadows read.
     glass: Option<helio_mats::MaterialGlass>,
+    /// Seen from both sides (`crate::graph::double_sided`): the row's
+    /// `FLAG_DOUBLE_SIDED`.
+    double_sided: bool,
 }
 
 /// Slot-independent compiled source plus the scene-local residency slots it
@@ -99,7 +102,17 @@ impl MaterialAsset for LoadedMaterial {
             Self::Graph(graph) => MaterialInputs {
                 // A graph with no transmission is keyed as it was, so the atlases
                 // baked from it stay valid.
-                definition: if let Some(glass) = graph.glass {
+                definition: if graph.double_sided {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                        graph.glass.map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
+                        true,
+                    ))
+                } else if let Some(glass) = graph.glass {
                     serde_json::to_vec(&(
                         &graph.compiled_snippet,
                         graph.translucency,
@@ -187,6 +200,10 @@ impl MaterialAsset for LoadedMaterial {
                 let mut row: helio_mats::GpuMaterial = helio_mats::MaterialRow::from(row)
                     .with_glass(graph.glass.unwrap_or_default())
                     .into();
+                // Seen from both sides: drawn without back-face culling.
+                if graph.double_sided {
+                    row.flags |= helio_mats::FLAG_DOUBLE_SIDED;
+                }
                 // The graph says how it covers: the alpha of the surface it
                 // falls back to does not stack on it. A translucent graph is
                 // blended and transparent-only, at its alpha (the transparent
@@ -428,6 +445,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             alpha_cutoff: crate::graph::alpha_cutoff(&graph),
             transmission,
             glass: crate::graph::glass(&graph),
+            double_sided: crate::graph::double_sided(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
             graph,

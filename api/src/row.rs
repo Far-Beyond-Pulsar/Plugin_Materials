@@ -225,6 +225,18 @@ impl MaterialGlass {
         })
     }
 
+    /// What a pane of this glass of colour `albedo` lets through at normal
+    /// incidence for a reader that does not trace into it (a shadow ray, a
+    /// shadow map): its share, tinted by its colour, the reflection of its
+    /// two faces taken out. The volume's absorption is not in it: the length
+    /// a shadow ray crosses is not known there (a hollow vase is thin, a
+    /// solid ball thick). The WGSL `material_glass_transmittance`.
+    pub fn shadow_transmittance(&self, albedo: [f32; 3]) -> [f32; 3] {
+        let f0 = ((self.ior - 1.0) / (self.ior + 1.0)).powi(2);
+        let through = self.weight * (1.0 - f0) * (1.0 - f0);
+        albedo.map(|c| through * c.clamp(0.0, 1.0))
+    }
+
     /// Clamped to what the row stores.
     pub fn sanitized(self) -> Self {
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };

@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use materials_component::graph::{
-    ALPHA_CUTOFF, ATTENUATION_COLOR, ATTENUATION_DISTANCE, BLEND, IOR, SPECULAR_TRANSMISSION,
-    THICKNESS, TRANSMISSION,
+    ALPHA_CUTOFF, ATTENUATION_COLOR, ATTENUATION_DISTANCE, BLEND, DOUBLE_SIDED, IOR, SPECULAR_TRANSMISSION,
+    SPECULAR_TRANSMISSION_TEXTURE, THICKNESS, TRANSMISSION,
 };
 use materials_component::graph_nodes::{
     texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
@@ -183,6 +183,9 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         return Ok(());
     };
     let alpha = factors.base_color[3].clamp(0.0, 1.0);
+    if factors.double_sided {
+        set_output(graph, DOUBLE_SIDED, true.into());
+    }
     if factors.unlit {
         set_output(graph, "unlit", true.into());
     }
@@ -499,11 +502,12 @@ fn connect(graph: &mut GraphDescription, from: &str, to: &str, pin: &str) {
 /// share one, which the user then edits in one place): its id.
 fn uv_transform_node(
     graph: &mut GraphDescription,
-    transforms: &mut Vec<(SourceUvTransform, String)>,
+    transforms: &mut Vec<(SourceUvTransform, String, String)>,
     transform: SourceUvTransform,
+    from: &str,
     y: f64,
 ) -> Result<String, String> {
-    if let Some((_, id)) = transforms.iter().find(|(known, _)| *known == transform) {
+    if let Some((_, _, id)) = transforms.iter().find(|(known, source, _)| *known == transform && source == from) {
         return Ok(id.clone());
     }
     let id = format!("uv_transform_{}", transforms.len());
@@ -517,8 +521,8 @@ fn uv_transform_node(
         instance.properties.insert(pin.into(), value);
     }
     graph.add_node(instance);
-    connect(graph, "uv", &id, "uv");
-    transforms.push((transform, id.clone()));
+    connect(graph, from, &id, "uv");
+    transforms.push((transform, from.to_owned(), id.clone()));
     Ok(id)
 }
 
@@ -533,9 +537,9 @@ fn uv_transform_node(
 /// with that transform, so the material tiles as the source does and the
 /// tiling is the material's own, editable in the graph. A normal map's
 /// tangent frame stays the mesh UV's, as the material rows' (the vertex
-/// tangents) and glTF viewers' do. An image the source reads from another
-/// UV set is read from UV set 0: a material graph's input carries that set
-/// only (`MaterialInput::tex_coords`).
+/// tangents) and glTF viewers' do. An image the source reads from UV set 1
+/// is sampled at a `frag_uv1` node (`MaterialInput::tex_coords1`, unorm16
+/// over 0..1 as the vertex stores it); a higher set reads set 0.
 fn build_graph(
     surface: &SourceSurface,
     mut reference: impl FnMut(&Path) -> Result<String, String>,
@@ -546,15 +550,55 @@ fn build_graph(
     let mut transforms = Vec::new();
 
     for (row, image) in surface.images.iter().enumerate() {
-        let y = row as f64 * 220.0;
-        if image.uv_set != 0 {
+        // Glass's transmission by texel feeds no pin: the graph names it
+        // (`specular_transmission_texture`), its share scaled by the red.
+        if image.role == SourceImageRole::Transmission {
+            graph
+                .nodes
+                .get_mut("output")
+                .expect("added above")
+                .properties
+                .insert(SPECULAR_TRANSMISSION_TEXTURE.into(), serde_json::json!(reference(&image.path)?));
+            continue;
+        }
+        // An occlusion map that is the colour map itself (an asset that points
+        // both slots at one image) is not an occlusion: its red would darken
+        // the indirect light by the colour's red, and it is decoded as colour
+        // (one image, one encoding) so the darkening is also gamma-wrong.
+        if image.role == SourceImageRole::Occlusion
+            && surface.images.iter().any(|other| {
+                matches!(other.role, SourceImageRole::BaseColor | SourceImageRole::Emissive)
+                    && other.path == image.path
+            })
+        {
             tracing::warn!(
                 surface = %surface.name,
                 image = %image.path.display(),
-                uv_set = image.uv_set,
-                "the image is read from UV set 0: a material graph reads that set only"
+                "the occlusion map is the colour map: no ambient occlusion is read from it"
             );
+            continue;
         }
+        let y = row as f64 * 220.0;
+        // UV set 1 is the mesh's second set (`frag_uv1`); a mesh stores two, so a higher
+        // set reads set 0 (the converter drops those channels).
+        let uv = match image.uv_set {
+            0 => "uv",
+            1 => {
+                if !graph.nodes.contains_key("uv1") {
+                    graph.add_node(node("uv1", "frag_uv1", 0.0, 400.0)?);
+                }
+                "uv1"
+            }
+            set => {
+                tracing::warn!(
+                    surface = %surface.name,
+                    image = %image.path.display(),
+                    uv_set = set,
+                    "the image is read from UV set 0: a mesh carries two UV sets"
+                );
+                "uv"
+            }
+        };
         let sample = format!("sample_{row}");
         let mut sampler = node(&sample, "sample_texture", 300.0, y)?;
         sampler
@@ -562,9 +606,9 @@ fn build_graph(
             .insert("texture".into(), serde_json::json!(reference(&image.path)?));
         graph.add_node(sampler);
         let at = if image.transform.is_identity() {
-            "uv".to_string()
+            uv.to_string()
         } else {
-            uv_transform_node(&mut graph, &mut transforms, image.transform, y)?
+            uv_transform_node(&mut graph, &mut transforms, image.transform, uv, y)?
         };
         connect(&mut graph, &at, &sample, "uv");
 
@@ -580,6 +624,7 @@ fn build_graph(
             SourceImageRole::Metallic => &[(Some("component_r"), "metallic")],
             SourceImageRole::Occlusion => &[(Some("component_r"), "ambient_occlusion")],
             SourceImageRole::Normal => &[(None, "normal")],
+            SourceImageRole::Transmission => &[],
         };
         let mut from = sample;
         if image.green_down {
@@ -810,6 +855,68 @@ mod tests {
     }
 
     #[test]
+    fn an_occlusion_map_that_is_the_colour_map_feeds_no_occlusion() {
+        let graph = build_graph(
+            &surface(&[
+                (SourceImageRole::BaseColor, "a.png"),
+                (SourceImageRole::Occlusion, "a.png"),
+            ]),
+            |path| Ok(path.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert!(graph
+            .connections
+            .iter()
+            .all(|c| c.target_pin != "ambient_occlusion"));
+        assert!(graph.connections.iter().any(|c| c.target_pin == "base_color"));
+        let separate = build_graph(
+            &surface(&[
+                (SourceImageRole::BaseColor, "a.png"),
+                (SourceImageRole::Occlusion, "o.png"),
+            ]),
+            |path| Ok(path.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert!(separate
+            .connections
+            .iter()
+            .any(|c| c.target_pin == "ambient_occlusion"));
+    }
+
+    /// An image the source reads from UV set 1 is sampled at a `frag_uv1` node; the others
+    /// still read `frag_uv`.
+    #[test]
+    fn an_image_read_from_the_second_uv_set_is_sampled_at_frag_uv1() {
+        let mut surface = surface(&[
+            (SourceImageRole::BaseColor, "a.png"),
+            (SourceImageRole::Emissive, "e.png"),
+        ]);
+        surface.images[1].uv_set = 1;
+        let graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let source_of = |sample: &str| {
+            let connection = graph
+                .connections
+                .iter()
+                .find(|c| c.target_node == sample && c.target_pin == "uv")
+                .expect("the sample's uv is wired");
+            graph.nodes[&connection.source_node].node_type.clone()
+        };
+        assert_eq!(source_of("sample_0"), "frag_uv");
+        assert_eq!(source_of("sample_1"), "frag_uv1");
+        // The compiled material reads the drawer's second set for that sample only.
+        let compiled = materials_component::graph::compile_material_graph(
+            &graph,
+            &std::collections::HashMap::from([("a.png".to_string(), 0), ("e.png".to_string(), 1)]),
+        )
+        .unwrap();
+        assert!(compiled.contains("let uv1 = input.tex_coords1;"), "{compiled}");
+        assert!(!compiled.contains("let uv1 = uv;"), "{compiled}");
+        assert!(compiled.contains("let node_uv1_result = uv1;"), "{compiled}");
+        assert!(compiled.contains("1u), (node_uv1_result))"), "{compiled}");
+        assert!(compiled.contains("0u), (node_uv_result))"), "{compiled}");
+    }
+
+    #[test]
     fn every_connection_matches_the_type_its_pin_declares() {
         let graph = build_graph(
             &surface(&[
@@ -994,6 +1101,7 @@ mod tests {
             thickness: 0.0,
             attenuation_color: [1.0; 3],
             attenuation_distance: 0.0,
+            double_sided: false,
             sheen_color: [0.0; 3],
             sheen_roughness: 0.0,
             unlit: false,
@@ -1176,6 +1284,15 @@ mod tests {
         for (a, b) in glass.absorption.iter().zip(expected) {
             assert!((a - b).abs() < 1e-4, "{:?} vs {expected:?}", glass.absorption);
         }
+        // A two-sided source says so; a one-sided one writes nothing.
+        assert!(materials_component::graph::double_sided(&graph) == false);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            double_sided: true,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut two_sided = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut two_sided, &surface).unwrap();
+        assert!(materials_component::graph::double_sided(&two_sided));
         // A plain blended or opaque surface is no glass.
         surface.factors = Some(factors(SourceAlpha::Opaque));
         let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();

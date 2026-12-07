@@ -79,7 +79,7 @@ struct VertexOutput {
     textures.specular_weight.texture_index = MATERIAL_NO_TEXTURE;
     let surface = radiant_eval_surface(material, textures, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        vec3<f32>(1.0, 0.0, 0.0), 1.0, input.tex_coords,
+        vec3<f32>(1.0, 0.0, 0.0), 1.0, input.tex_coords, input.tex_coords,
         vec3<f32>(0.0), globals.frame,
     ));
 

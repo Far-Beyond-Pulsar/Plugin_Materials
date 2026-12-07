@@ -40,6 +40,10 @@ struct MaterialInput {
     world_tangent:  vec3<f32>,
     bitangent_sign: f32,
     tex_coords:     vec2<f32>,
+    // The mesh's second UV set (unorm16 over 0..1, as the vertex stores it):
+    // what a graph's `frag_uv1` node reads. (0, 0) where the drawer has no
+    // second set for the point.
+    tex_coords1:    vec2<f32>,
     // Where the view is (world space, as `world_position`): what a
     // view-dependent material (glass, water, opal) looks from.
     view_position:  vec3<f32>,
@@ -154,15 +158,15 @@ fn material_glass(material: GpuMaterial) -> MaterialGlass {
     );
 }
 
-// What a sheet of glass `material` (colour `albedo`) lets through by colour at
+// What a pane of glass `material` (colour `albedo`) lets through by colour at
 // normal incidence when a reader cannot trace into it (a shadow map, a shadow
-// ray): its weight tinted by its colour and its volume's absorption across
-// the thickness, the light a pane's two faces reflect taken out.
+// ray): its weight tinted by its colour, the light its two faces reflect taken
+// out. Not the volume's absorption: the length crossed is not known there (a
+// hollow vase is thin, a solid ball thick). `MaterialGlass::shadow_transmittance`.
 fn material_glass_transmittance(material: GpuMaterial, albedo: vec3<f32>) -> vec3<f32> {
     let glass = material_glass(material);
     let f0 = pow((glass.ior - 1.0) / (glass.ior + 1.0), 2.0);
-    let through = exp(-glass.absorption * glass.thickness) * clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
-    return glass.weight * (1.0 - f0) * (1.0 - f0) * through;
+    return glass.weight * (1.0 - f0) * (1.0 - f0) * clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // The light a thin sheet of `material` lets through (tinted glass, by

@@ -151,6 +151,11 @@ fn material_tangent_space_normal(texel: vec4<f32>, n_geom: vec3<f32>, tangent: v
 var<private> material_graph_tangent: vec3<f32> = vec3<f32>(1.0, 0.0, 0.0);
 var<private> material_graph_sign: f32 = 1.0;
 var<private> material_graph_normal_spread: f32 = 1.0;
+// Glass's share of the light it lets through, by texel: what a glass graph's
+// transmission texture says (`specular_transmission_texture`, its red), 1
+// for any other surface. The transparent drawer scales `material_glass`'s
+// weight by it after the surface is evaluated.
+var<private> material_graph_transmission: f32 = 1.0;
 var<private> material_instance_key: u32 = 0u;
 
 // A graph `normal_map` node's decode (PSGC's `pn_normal_map` is replaced by

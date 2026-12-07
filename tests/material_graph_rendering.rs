@@ -240,7 +240,7 @@ struct VertexOutput {
 
 fn material_input(input: VertexOutput) -> MaterialInput {
     return MaterialInput(input.clip_position, input.world_position, input.world_normal,
-        input.world_tangent, input.bitangent_sign, input.tex_coords, vec3<f32>(0.0), 0u);
+        input.world_tangent, input.bitangent_sign, input.tex_coords, input.tex_coords, vec3<f32>(0.0), 0u);
 }
 
 @vertex fn probe_vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
