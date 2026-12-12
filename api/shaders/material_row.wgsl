@@ -111,16 +111,19 @@ fn material_stand_in() -> GpuMaterial {
 // The share of the light on one side of `material` that leaves the other
 // (two-sided foliage: `MATERIAL_CLASS_FOLIAGE`, or any class with
 // `MATERIAL_FLAG_TRANSMISSIVE`, a material graph's `transmission` pin: its
-// `class_params.x`; 0: opaque): what a tracer of the light through a surface
-// reads.
+// `class_params.x`, a multiple of its colour up to `MATERIAL_TRANSMISSION_MAX`;
+// 0: opaque): what a tracer of the light through a surface reads.
+const MATERIAL_TRANSMISSION_MAX: f32 = 8.0;
 fn material_transmission(material: GpuMaterial) -> f32 {
     let transmits = material.material_class == MATERIAL_CLASS_FOLIAGE || (material.flags & MATERIAL_FLAG_TRANSMISSIVE) != 0u;
-    return select(0.0, clamp(material.class_params.x, 0.0, 1.0), transmits);
+    return select(0.0, clamp(material.class_params.x, 0.0, MATERIAL_TRANSMISSION_MAX), transmits);
 }
 
 // What a thin two-sided surface of `material` whose colour at a point is
 // `albedo` lets through of the light behind it, by colour: its transmission
-// share of its colour (`surface_with_transmission`'s `through`, the frame's
+// share of its colour, which `surface_with_transmission` bounds by energy
+// (`surface_transmission_bound`; the share may exceed one: a dark leaf
+// passes several times its colour) (`surface_with_transmission`'s `through`, the frame's
 // `SurfaceData::subsurface_color` with `SURFACE_FLAG_TWO_SIDED`). What
 // leaves the back of a leaf lit from the front is the light it transmits,
 // not its reflectance: a leaf that reflected its full colour from both

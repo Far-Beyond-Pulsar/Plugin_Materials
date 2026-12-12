@@ -40,6 +40,16 @@ pub struct SurfaceValues {
     pub emissive: [f32; 3],
     pub emissive_intensity: f32,
     pub alpha: f32,
+    /// Seen from both sides (the source's glTF `doubleSided`): the row is
+    /// `FLAG_DOUBLE_SIDED`. A graph material whose output does not say inherits it.
+    /// Meshes imported before this field existed read false until re-imported.
+    #[serde(default)]
+    pub double_sided: bool,
+    /// Cut out where the base colour's alpha is below this (the source's glTF
+    /// `alphaMode: MASK` and `alphaCutoff`); `None`: not cut out. A graph material
+    /// whose output wires no opacity mask inherits it over its base colour texture.
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
 }
 
 impl Default for SurfaceValues {
@@ -51,6 +61,8 @@ impl Default for SurfaceValues {
             emissive: [0.0; 3],
             emissive_intensity: 0.0,
             alpha: 1.0,
+            double_sided: false,
+            alpha_cutoff: None,
         }
     }
 }
@@ -68,6 +80,11 @@ impl SurfaceValues {
         }
         if self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0) {
             flags |= crate::FLAG_EMITS;
+        }
+        // `alpha_cutoff` is not applied here: a scalar surface has no texture to cut by.
+        // A graph's row applies it over the graph's base colour texture.
+        if self.double_sided {
+            flags |= crate::FLAG_DOUBLE_SIDED;
         }
         GpuMaterial {
             base_color: [
@@ -123,6 +140,7 @@ impl SurfaceMaterialDocument {
             emissive: self.emissive_color,
             emissive_intensity: self.emissive_intensity,
             alpha: self.alpha,
+            ..SurfaceValues::default()
         }
     }
 }
@@ -253,6 +271,12 @@ mod tests {
     }
 
     #[test]
+    fn a_two_sided_surface_row_is_double_sided() {
+        let leaf = SurfaceValues { double_sided: true, ..Default::default() };
+        assert_eq!(leaf.row([GpuMaterial::NO_TEXTURE; 5]).flags, crate::FLAG_DOUBLE_SIDED);
+    }
+
+    #[test]
     fn a_document_round_trips_its_values() {
         let values = SurfaceValues {
             base_color: [0.1, 0.2, 0.3, 1.0],
@@ -261,6 +285,7 @@ mod tests {
             emissive: [1.0, 0.5, 0.0],
             emissive_intensity: 3.0,
             alpha: 1.0,
+            ..Default::default()
         };
         let document = SurfaceMaterialDocument::from(values);
         assert_eq!(document.version, 1);

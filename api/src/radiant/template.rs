@@ -109,7 +109,14 @@ impl RadiantTemplate {
             } else {
                 "fn radiant_graph_time() -> f32 { return 0.0; }\n"
             };
-            let graph_declarations = format!("{time_fn}{graph_declarations}");
+            // A graph that reads a relief by parallax (`material_parallax_uv`) gets the
+            // march, capped by the project's setting; no other program carries it.
+            let parallax = if crate::parallax::called_by(graph_wgsl) {
+                crate::Parallax::current().wgsl()
+            } else {
+                String::new()
+            };
+            let graph_declarations = format!("{time_fn}{parallax}{graph_declarations}");
             let src = if let Some(at) = src.find("fn radiant_eval_surface") {
                 format!("{}{}\n{}", &src[..at], graph_declarations, &src[at..])
             } else {
@@ -295,5 +302,5 @@ pub const GRAPH_TRANSMISSION_BODY: &str = "
 let graph_transmission = material_transmission(material);
 if graph_transmission > 0.0 {
     surface_flags = surface_flags | SURFACE_FLAG_TWO_SIDED;
-    subsurface_color = albedo.rgb * graph_transmission;
+    subsurface_color = surface_transmission_bound(albedo.rgb, material_transmitted(material, albedo.rgb));
 }";
