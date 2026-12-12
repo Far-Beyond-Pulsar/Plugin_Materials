@@ -325,9 +325,12 @@ impl Gpu {
             };
         }
         let instance = wgpu::Instance::new(descriptor);
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .expect("GPU adapter required");
+        // `WGPU_FORCE_FALLBACK_ADAPTER` set: the software adapter (a machine whose GPU is busy).
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: std::env::var_os("WGPU_FORCE_FALLBACK_ADAPTER").is_some(),
+            ..Default::default()
+        }))
+        .expect("GPU adapter required");
         eprintln!(
             "material regression adapter: {:?}; bindless={bindless}",
             adapter.get_info()
@@ -364,14 +367,19 @@ impl Gpu {
         bindless: bool,
         missing_uvs: bool,
     ) -> Vec<[f32; 4]> {
-        self.render_inner(graph, slot, bindless, missing_uvs, None)
+        self.render_inner(graph, slot, bindless, missing_uvs, None, [0.0; 3])
+    }
+
+    /// `graph` seen from `eye` (the probe's plane is y = 0, its UV its x and z).
+    fn render_from(&self, graph: &GraphDescription, slot: u32, bindless: bool, eye: [f32; 3]) -> Vec<[f32; 4]> {
+        self.render_inner(graph, slot, bindless, false, None, eye)
     }
 
     /// `graph` drawn with `test.png` bound to the 4 x 4 unit-normal fixture
     /// ([`fixture_normals`]) in `form`: as BC5 the texture's entry says
     /// "normal from two channels", as every other form it is plain.
     fn render_normals(&self, graph: &GraphDescription, bindless: bool, form: NormalForm) -> Vec<[f32; 4]> {
-        self.render_inner(graph, 1, bindless, false, Some(form))
+        self.render_inner(graph, 1, bindless, false, Some(form), [0.0; 3])
     }
 
     /// The fixture's texture in `form`, every level.
@@ -409,6 +417,7 @@ impl Gpu {
         bindless: bool,
         missing_uvs: bool,
         normals: Option<NormalForm>,
+        eye: [f32; 3],
     ) -> Vec<[f32; 4]> {
         let probe = if missing_uvs {
             PROBE.replace(
@@ -418,6 +427,11 @@ impl Gpu {
         } else {
             PROBE.to_string()
         };
+        let [ex, ey, ez] = eye;
+        let probe = probe.replace(
+            "input.tex_coords, input.tex_coords, vec3<f32>(0.0), 0u)",
+            &format!("input.tex_coords, input.tex_coords, vec3<f32>({ex:?}, {ey:?}, {ez:?}), 0u)"),
+        );
         let binding_config = helio_mats::MaterialBindingConfig {
             mode: if bindless {
                 helio_mats::MaterialBindingMode::BindingArray
@@ -747,6 +761,104 @@ fn gpu_expanded_material_pixels() {
 #[test]
 fn gpu_bindless_material_pixels() {
     pixel_suite(true);
+}
+
+/// A relief read by parallax: `second.png` (the albedo) sampled at the UV a
+/// `parallax_occlusion_uv` node finds in the height map `test.png`, `depth` deep.
+fn parallax_graph(depth: f64) -> GraphDescription {
+    let mut graph = GraphDescription::new("parallax");
+    graph.add_node(node("output", "fragment_output"));
+    graph.add_node(node("uv", "frag_uv"));
+    let mut height = node("height", "parallax_occlusion_uv");
+    height.properties.insert("texture".into(), serde_json::json!("test.png"));
+    height.properties.insert("depth".into(), serde_json::json!(depth));
+    graph.add_node(height);
+    let mut albedo = node("albedo", "sample_texture");
+    albedo.properties.insert("texture".into(), serde_json::json!("second.png"));
+    graph.add_node(albedo);
+    connect(&mut graph, "uv", "height", "uv");
+    connect(&mut graph, "height", "albedo", "uv");
+    connect(&mut graph, "albedo", "output", "base_color");
+    graph
+}
+
+/// The march's program is in every stage's form a program a device takes: the
+/// raster's (implicit derivatives, both binding modes) and a compute stage's
+/// (`explicit_gradients`), for one height map and two blended; and only a
+/// graph that calls it carries it.
+#[test]
+fn a_parallax_program_validates_in_every_stage_form() {
+    let registry = helio_mats::RadiantTemplateRegistry::new();
+    let template = registry.get(helio_mats::MATERIAL_CLASS_DEFAULT).unwrap();
+    let expanded = helio_mats::MaterialBindingConfig { mode: helio_mats::MaterialBindingMode::Expanded, max_textures: 2 };
+    let plain = template.compose(PROBE, &adapted(&texture_graph(1.0, None, false), 0), expanded, &[]);
+    assert!(!plain.contains("fn material_parallax_uv("), "only a graph that reads a relief carries the march");
+    // The blended node: two height maps (`test.png` to `second.png`), half way.
+    let mut blended = parallax_graph(0.1);
+    let mut height = node("height", "parallax_occlusion_blend_uv");
+    height.properties = blended.nodes["height"].properties.clone();
+    height.properties.insert("texture_b".into(), serde_json::json!("second.png"));
+    height.properties.insert("blend".into(), serde_json::json!(0.5));
+    blended.nodes.insert("height".into(), height);
+    // The probe with the gradients a compute stage sets (`//!use material_gradients`).
+    let probe = PROBE.replace("//!use frame_surface", "//!use frame_surface\n//!use material_gradients");
+    let validate = |label: &str, text: &str| {
+        let text = helio_core::shader::resolve(text);
+        let module = wgpu::naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&text)));
+        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    };
+    for (mode, bindless) in [
+        (helio_mats::MaterialBindingMode::Expanded, false),
+        (helio_mats::MaterialBindingMode::BindingArray, true),
+    ] {
+        let binding = helio_mats::MaterialBindingConfig { mode, max_textures: 2 };
+        for (graph, call) in [(parallax_graph(0.1), "material_parallax_uv(material_graph_texture("), (blended.clone(), "material_parallax_blend_uv(material_graph_texture(")] {
+            let source = template.compose(&probe, &adapted(&graph, 0), binding, &[]);
+            assert!(source.contains("const MATERIAL_PARALLAX_STEPS: f32 = "), "{source}");
+            assert!(source.contains(call), "the height maps are routed: {source}");
+            let lowered = helio_mats::shader::explicit_gradients(&source, bindless);
+            assert!(lowered.contains("let dx = material_duv_dx;"));
+            validate(&format!("raster {mode:?} {call}"), &source);
+            validate(&format!("compute {mode:?} {call}"), &lowered);
+        }
+    }
+}
+
+/// On the GPU, in both binding modes: no relief reads the plain UV, and a relief
+/// seen at a slant moves what the surface shows.
+fn parallax_suite(bindless: bool) {
+    let gpu = Gpu::new(bindless);
+    // The eye over the probe's plane (y = 0, UV = its x and z), off to one side.
+    let eye = [-0.5, 0.6, 0.5];
+    let plain = {
+        let mut graph = parallax_graph(0.0);
+        graph.connections.retain(|c| c.source_node != "height");
+        graph.connections.retain(|c| c.target_node != "height");
+        connect(&mut graph, "uv", "albedo", "uv");
+        gpu.render_from(&graph, 1, bindless, eye)
+    };
+    let flat = gpu.render_from(&parallax_graph(0.0), 1, bindless, eye);
+    for (a, b) in plain.iter().zip(&flat).take(4) {
+        close(*a, *b);
+    }
+    let relief = gpu.render_from(&parallax_graph(1.0), 1, bindless, eye);
+    assert!(relief.iter().all(|p| p.iter().all(|c| c.is_finite())), "{relief:?}");
+    assert!(
+        plain.iter().zip(&relief).take(4).any(|(a, b)| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 0.02)),
+        "the relief moves what the surface shows: plain {plain:?}, relief {relief:?}"
+    );
+}
+
+#[test]
+fn gpu_expanded_parallax() {
+    parallax_suite(false);
+}
+#[test]
+fn gpu_bindless_parallax() {
+    parallax_suite(true);
 }
 
 #[test]

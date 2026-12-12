@@ -450,7 +450,31 @@ pub fn route_graph_texture_samples(source: &str) -> String {
     }
     let source = rewrite_calls(source, "textureSample(", |args| route(args, "material_graph_sample", 3));
     let source = rewrite_calls(&source, "textureSampleLevel(", |args| route(args, "material_graph_sample_level", 4));
-    rewrite_calls(&source, "textureSampleGrad(", |args| route(args, "material_graph_sample_grad", 5))
+    let source = rewrite_calls(&source, "textureSampleGrad(", |args| route(args, "material_graph_sample_grad", 5));
+    // A parallax node's height maps (the first argument of `material_parallax_uv`, the
+    // first two of `material_parallax_blend_uv`) are named by their table indices like a
+    // sample's texture; the helpers read them through the table.
+    fn route_height_maps(args: &[&str], name: &str, arguments: usize, maps: usize) -> Option<String> {
+        if args.len() != arguments {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(arguments);
+        for (position, arg) in args.iter().enumerate() {
+            parts.push(if position < maps {
+                let texture = strip_outer_parentheses(arg);
+                texture.strip_prefix("scene_textures[")?.strip_suffix(']')?.to_string()
+            } else {
+                (*arg).to_string()
+            });
+        }
+        Some(format!("{name}{})", parts.join(", ")))
+    }
+    let source = rewrite_calls(&source, crate::parallax::CALL, |args| {
+        route_height_maps(args, crate::parallax::CALL, 5, 1)
+    });
+    rewrite_calls(&source, crate::parallax::BLEND_CALL, |args| {
+        route_height_maps(args, crate::parallax::BLEND_CALL, 7, 2)
+    })
 }
 
 fn call_arguments(source: &str, open: usize) -> Option<(usize, &str)> {
@@ -567,6 +591,22 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
         assert!(!fixed.contains("scene_textures["), "{fixed}");
         assert!(fixed.contains("case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"));
         assert!(fixed.contains("case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"));
+    }
+
+    /// A parallax node's height map is routed by its table index like a sample's.
+    #[test]
+    fn a_parallax_height_map_is_routed_by_its_index() {
+        let source = "let p = material_parallax_uv((scene_textures[material_graph_texture(material_graph_list, 2u)]), (uv), (normal), (normalize(camera_pos - world_pos)), (0.02));";
+        let routed = route_graph_texture_samples(source);
+        assert_eq!(
+            routed,
+            "let p = material_parallax_uv(material_graph_texture(material_graph_list, 2u), (uv), (normal), (normalize(camera_pos - world_pos)), (0.02));"
+        );
+        let source = "let p = material_parallax_blend_uv((scene_textures[1u]), (scene_textures[3u]), (w), (uv), (normal), (v), (0.02));";
+        assert_eq!(
+            route_graph_texture_samples(source),
+            "let p = material_parallax_blend_uv(1u, 3u, (w), (uv), (normal), (v), (0.02));"
+        );
     }
 
     /// A compute stage's lowering: the evaluator reads at the stage's

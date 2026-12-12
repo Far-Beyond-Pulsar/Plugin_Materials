@@ -80,9 +80,9 @@ pub struct GraphMaterial {
     /// What the surface transmits by refraction (`crate::graph::glass`): the
     /// row's glass, which the transparent drawer and the shadows read.
     glass: Option<helio_mats::MaterialGlass>,
-    /// Seen from both sides (`crate::graph::double_sided`): the row's
-    /// `FLAG_DOUBLE_SIDED`.
-    double_sided: bool,
+    /// Seen from both sides as the graph's output says (`crate::graph::double_sided_set`):
+    /// the row's `FLAG_DOUBLE_SIDED`; `None`: the source material's (the fallback's).
+    double_sided: Option<bool>,
 }
 
 /// Slot-independent compiled source plus the scene-local residency slots it
@@ -102,7 +102,7 @@ impl MaterialAsset for LoadedMaterial {
             Self::Graph(graph) => MaterialInputs {
                 // A graph with no transmission is keyed as it was, so the atlases
                 // baked from it stay valid.
-                definition: if graph.double_sided {
+                definition: if graph.double_sided == Some(true) {
                     serde_json::to_vec(&(
                         &graph.compiled_snippet,
                         graph.translucency,
@@ -186,6 +186,11 @@ impl MaterialAsset for LoadedMaterial {
                 if matches!(graph.mask, crate::graph::GraphMask::TextureAlpha { .. }) {
                     row.flags |= helio_mats::FLAG_ALPHA_TEST;
                     data.params[2] = graph.alpha_cutoff;
+                } else if let Some(cutoff) = inherited_cutoff(graph, fallback, &data) {
+                    // A graph that wires no opacity mask covers as its source material did
+                    // (glTF `alphaMode: MASK`): cut out by its base colour role's alpha.
+                    row.flags |= helio_mats::FLAG_ALPHA_TEST;
+                    data.params[2] = cutoff;
                 }
                 let mut row = data.bind(row);
                 // What a reader that cannot run the graph takes the surface
@@ -200,10 +205,10 @@ impl MaterialAsset for LoadedMaterial {
                 let mut row: helio_mats::GpuMaterial = helio_mats::MaterialRow::from(row)
                     .with_glass(graph.glass.unwrap_or_default())
                     .into();
-                // Seen from both sides: drawn without back-face culling.
-                if graph.double_sided {
-                    row.flags |= helio_mats::FLAG_DOUBLE_SIDED;
-                }
+                // Seen from both sides: drawn without back-face culling. A graph whose
+                // output does not say takes its source material's sidedness (the fallback
+                // row carries it), so a two-sided glTF leaf stays two-sided as a graph.
+                row.flags = with_sidedness(row.flags, graph.double_sided);
                 // The graph says how it covers: the alpha of the surface it
                 // falls back to does not stack on it. A translucent graph is
                 // blended and transparent-only, at its alpha (the transparent
@@ -244,6 +249,30 @@ impl MaterialAsset for LoadedMaterial {
             }
         }
     }
+}
+
+/// Row `flags` with `FLAG_DOUBLE_SIDED` as the graph's output says (`set`), or as they
+/// came (the source material's) when it says nothing.
+fn with_sidedness(flags: u32, set: Option<bool>) -> u32 {
+    match set {
+        Some(true) => flags | helio_mats::FLAG_DOUBLE_SIDED,
+        Some(false) => flags & !helio_mats::FLAG_DOUBLE_SIDED,
+        None => flags,
+    }
+}
+
+/// The cutoff a graph takes from its source material (`fallback`): only for a graph that
+/// wires no opacity mask, is not translucent, and has a base colour role to cut by.
+fn inherited_cutoff(
+    graph: &GraphMaterial,
+    fallback: &SurfaceValues,
+    data: &helio_mats::MaterialTextureData,
+) -> Option<f32> {
+    let cutoff = fallback.alpha_cutoff?;
+    (graph.mask == crate::graph::GraphMask::None
+        && graph.translucency.is_none()
+        && data.base_color != helio_mats::MaterialTextureSlot::NONE)
+        .then_some(cutoff.clamp(0.0, 1.0))
 }
 
 /// Bytes a loaded material holds outside SceneDB's residency cache: a
@@ -445,7 +474,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             alpha_cutoff: crate::graph::alpha_cutoff(&graph),
             transmission,
             glass: crate::graph::glass(&graph),
-            double_sided: crate::graph::double_sided(&graph),
+            double_sided: crate::graph::double_sided_set(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
             graph,
@@ -657,6 +686,34 @@ mod full_texture_table_tests {
         for _ in 0..16 {
             assert_eq!(snippet(), first);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A graph whose output says nothing of sidedness or coverage keeps its source
+    /// material's (an imported glTF leaf: two-sided, cut out); one that says keeps its own.
+    #[test]
+    fn a_graph_silent_on_sidedness_and_coverage_inherits_its_source_materials() {
+        let dir = std::env::temp_dir().join(format!("materials-inherit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("leaf.png"));
+        let graph = match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => material,
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        assert_eq!(graph.double_sided, None, "the test graph says nothing of its sides");
+        assert_eq!(graph.mask, crate::graph::GraphMask::None);
+
+        let leaf = SurfaceValues { double_sided: true, alpha_cutoff: Some(0.4), ..Default::default() };
+        let flags = leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]).flags;
+        assert_ne!(with_sidedness(flags, None) & helio_mats::FLAG_DOUBLE_SIDED, 0, "inherited");
+        assert_eq!(with_sidedness(flags, Some(false)) & helio_mats::FLAG_DOUBLE_SIDED, 0, "the graph's own");
+        assert_ne!(with_sidedness(0, Some(true)) & helio_mats::FLAG_DOUBLE_SIDED, 0);
+
+        let mut data = helio_mats::MaterialTextureData::derived(&leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]));
+        assert_eq!(inherited_cutoff(&graph, &leaf, &data), None, "nothing to cut by without a base colour role");
+        data.base_color = helio_mats::MaterialTextureSlot::new(3, 0, &Default::default());
+        assert_eq!(inherited_cutoff(&graph, &leaf, &data), Some(0.4));
+        assert_eq!(inherited_cutoff(&graph, &SurfaceValues::default(), &data), None, "an opaque source");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -93,11 +93,12 @@ impl MaterialRow {
     }
 
     /// This material as two-sided foliage ([`crate::MATERIAL_CLASS_FOLIAGE`]):
-    /// `transmission` (0 to 1) is the share of the light on one side that
-    /// leaves the other, tinted by its colour.
+    /// `transmission` (0 to [`crate::TRANSMISSION_MAX`], a multiple of its
+    /// colour) is the light on one side that leaves the other, tinted by its
+    /// colour.
     pub fn foliage(mut self, transmission: f32) -> Self {
         self.material_class = crate::MATERIAL_CLASS_FOLIAGE;
-        self.class_params = [transmission.clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+        self.class_params = [transmission.clamp(0.0, crate::TRANSMISSION_MAX), 0.0, 0.0, 0.0];
         self
     }
 
@@ -140,7 +141,7 @@ impl MaterialRow {
     /// The share of light passing through (two-sided foliage), else 0.
     pub fn transmission(&self) -> f32 {
         if self.material_class == crate::MATERIAL_CLASS_FOLIAGE || self.flags & crate::FLAG_TRANSMISSIVE != 0 {
-            self.class_params[0].clamp(0.0, 1.0)
+            self.class_params[0].clamp(0.0, crate::TRANSMISSION_MAX)
         } else {
             0.0
         }

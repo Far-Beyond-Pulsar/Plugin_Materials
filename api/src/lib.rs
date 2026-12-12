@@ -24,6 +24,7 @@ pub mod host_rows;
 #[cfg(feature = "instances")]
 pub mod instance;
 pub mod material;
+pub mod parallax;
 pub mod radiant;
 pub mod row;
 pub mod sampling;
@@ -43,6 +44,7 @@ pub use material::{
     MATERIAL_CLASS_ANISOTROPIC,
     MATERIAL_CLASS_CLEAR_COAT, MATERIAL_CLASS_CUSTOM, MATERIAL_CLASS_DEFAULT,
     MATERIAL_CLASS_FOLIAGE, MATERIAL_CLASS_SKIN, MATERIAL_CLASS_SUBSURFACE, MAX_MATERIAL_TEXTURES,
+    TRANSMISSION_MAX,
 };
 pub use radiant::{
     graph_source, register_graph_source, RadiantGraphRegistry, compose_program, ProgramRole,
@@ -50,6 +52,7 @@ pub use radiant::{
 };
 pub use compute::{MaterialProgram, MaterialPrograms};
 pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};
+pub use parallax::Parallax;
 pub use row::{MaterialGlass, MaterialRow, MATERIALS};
 pub use scene_table::SCENE_TEXTURE_TABLE_SNIPPET;
 pub use shader::{

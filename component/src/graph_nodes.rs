@@ -140,6 +140,51 @@ fn grazing_gloss() -> NodeMetadata {
         .with_source("material_grazing_gloss(roughness, normal, view, amount)")
 }
 
+/// Parallax occlusion mapping: the UV at which the eye's ray meets a height
+/// map's relief sunk `depth` UV units below the surface (Tatarchuk 2006, with a
+/// secant refinement). Wire it to the `uv` of every sample of the relief (its
+/// colour, normal and ORM), and the same UV it reads to its own `uv`. `texture`
+/// is the height map (red, 1 at the top). It reads the surface's own normal,
+/// tangent frame and eye (`material_parallax_uv`); the march's step cap is the
+/// project's `texture_sampling.parallax_steps` (0: off, the UV as it is).
+pub const PARALLAX_OCCLUSION_UV: &str = "parallax_occlusion_uv";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn parallax_occlusion_uv() -> NodeMetadata {
+    NodeMetadata::new(PARALLAX_OCCLUSION_UV, NodeTypes::pure, "Texture")
+        .with_params(vec![
+            ParamInfo::new("texture", "TextureSrc"),
+            ParamInfo::new("uv", "vec2<f32>"),
+            // UV units: 5 cm of relief on a 2.5 m tile is 0.02.
+            ParamInfo::new("depth", "f32"),
+        ])
+        .with_return_type("vec2<f32>")
+        // `normal`, `camera_pos` and `world_pos` are the graph function's own
+        // (the surface's geometric normal, the eye and the point).
+        .with_source("material_parallax_uv(texture, uv, normal, normalize(camera_pos - world_pos), depth)")
+}
+
+/// [`PARALLAX_OCCLUSION_UV`] over two height maps blended as two layers'
+/// colours are (`blend` of the way from `texture`'s relief to `texture_b`'s):
+/// a terrain whose soil and grass share a UV.
+pub const PARALLAX_OCCLUSION_BLEND_UV: &str = "parallax_occlusion_blend_uv";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn parallax_occlusion_blend_uv() -> NodeMetadata {
+    NodeMetadata::new(PARALLAX_OCCLUSION_BLEND_UV, NodeTypes::pure, "Texture")
+        .with_params(vec![
+            ParamInfo::new("texture", "TextureSrc"),
+            ParamInfo::new("texture_b", "TextureSrc"),
+            ParamInfo::new("blend", "f32"),
+            ParamInfo::new("uv", "vec2<f32>"),
+            ParamInfo::new("depth", "f32"),
+        ])
+        .with_return_type("vec2<f32>")
+        .with_source(
+            "material_parallax_blend_uv(texture, texture_b, blend, uv, normal, normalize(camera_pos - world_pos), depth)",
+        )
+}
+
 /// The value an unwired input of a node of `kind` takes when the graph
 /// stores none, where the type's zero would be wrong (a texture transform's
 /// scale is 1): the node's identity. The graph editor places nodes with
@@ -158,6 +203,7 @@ pub fn input_defaults(kind: &str) -> &'static [(&'static str, &'static [f64])] {
         INSTANCE_COLOR => &[("amount", &[0.08])],
         INSTANCE_ROUGHNESS => &[("amount", &[0.1])],
         GRAZING_GLOSS => &[("amount", &[0.35])],
+        PARALLAX_OCCLUSION_UV | PARALLAX_OCCLUSION_BLEND_UV => &[("depth", &[0.02])],
         // A division or a remainder by the type's zero is infinite or undefined, and the compiler
         // rejects it where both sides are constants: the neutral operand is 1.
         "divide" | "modulo" => &[("b", &[1.0])],
@@ -278,6 +324,12 @@ mod tests {
             (INSTANCE_COLOR, "material_instance_color(", vec!["color", "amount"]),
             (INSTANCE_ROUGHNESS, "material_instance_roughness(", vec!["roughness", "amount"]),
             (GRAZING_GLOSS, "material_grazing_gloss(", vec!["roughness", "normal", "view", "amount"]),
+            (PARALLAX_OCCLUSION_UV, helio_mats::parallax::CALL, vec!["texture", "uv", "depth"]),
+            (
+                PARALLAX_OCCLUSION_BLEND_UV,
+                helio_mats::parallax::BLEND_CALL,
+                vec!["texture", "texture_b", "blend", "uv", "depth"],
+            ),
         ] {
             let node = nodes.iter().find(|node| node.name == kind).expect(kind);
             let params: Vec<_> = node.params.iter().map(|p| p.name.as_str()).collect();

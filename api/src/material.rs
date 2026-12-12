@@ -454,6 +454,11 @@ pub const FLAG_EMITS: u32 = 1 << 11;
 /// cannot run the graph (a ray's hit, the impostor bake) reads
 /// (`material_transmission`).
 pub const FLAG_TRANSMISSIVE: u32 = 1 << 12;
+/// The largest transmission share a material holds (`class_params[0]`, a multiple of its colour). A leaf's
+/// colour is dark and the light it lets through can be several times it; what bounds it is energy, what it
+/// reflects and lets through together never above what reaches it (`surface_transmission_bound` of the
+/// frame's surface), not its colour. Eight is where that bound holds for any leaf colour darker than 0.11.
+pub const TRANSMISSION_MAX: f32 = 8.0;
 /// Glass and liquids (`KHR_materials_transmission`, `_volume`, `_ior`): the
 /// surface lets the scene behind it through by refraction, not by scattering
 /// (that is [`FLAG_TRANSMISSIVE`]). `class_params[1]` is the share of the light
@@ -680,5 +685,13 @@ mod no_texture_tests {
         assert_eq!(super::GpuMaterial::NO_TEXTURE, 0xffff_ffff);
         assert!(include_str!("../shaders/material_row.wgsl")
             .contains("const MATERIAL_NO_TEXTURE: u32 = 0xffffffffu;"));
+    }
+
+    /// The shader repeats the largest transmission share.
+    #[test]
+    fn the_shaders_transmission_max_is_the_hosts() {
+        assert_eq!(super::TRANSMISSION_MAX, 8.0);
+        assert!(include_str!("../shaders/material_row.wgsl")
+            .contains("const MATERIAL_TRANSMISSION_MAX: f32 = 8.0;"));
     }
 }

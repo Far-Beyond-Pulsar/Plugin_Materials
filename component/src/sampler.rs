@@ -12,6 +12,7 @@
 //! | `filter` | `"trilinear"` | `"trilinear"`, `"bilinear"` (no blend between mips) or `"nearest"` (pixel art) |
 //! | `anisotropy` | `8` | 1 to 16; only applies to `"trilinear"` |
 //! | `wrap` | `"repeat"` | `"repeat"` or `"clamp"` |
+//! | `parallax_steps` | `"64"` | the parallax occlusion march's step cap (`helio_mats::Parallax`): `"0"` (off), `"16"`, `"32"`, `"64"`, `"128"` |
 
 use engine_state::settings::{
     ConfigManager, ConfigValue, DropdownOption, FieldType, NamespaceSchema, SchemaEntry,
@@ -84,6 +85,27 @@ pub fn register(cfg: &'static ConfigManager) {
                     ],
                 })
                 .validator(Validator::string_one_of(["repeat", "clamp"])),
+        )
+        .setting(
+            helio_mats::parallax::STEPS_KEY,
+            SchemaEntry::new(
+                "The most steps a pixel's parallax occlusion march takes, for materials whose graph reads a relief with a Parallax Occlusion UV node. A pixel takes one step per two pixels its relief moves the texture on screen, so the limit only binds up close at grazing views; a surface whose relief moves it by less than a pixel takes none. Off reads every texture at its plain UV (flat relief, no cost)",
+                helio_mats::Parallax::default().steps.to_string(),
+            )
+            .label("Parallax Occlusion Steps")
+            .page("Parallax")
+            .field_type(FieldType::Dropdown {
+                options: helio_mats::parallax::STEP_CHOICES
+                    .iter()
+                    .map(|steps| match steps {
+                        0 => DropdownOption::new("Off", "0"),
+                        steps => DropdownOption::new(format!("Up to {steps}"), steps.to_string()),
+                    })
+                    .collect(),
+            })
+            .validator(Validator::string_one_of(
+                helio_mats::parallax::STEP_CHOICES.map(|steps| steps.to_string()),
+            )),
         );
     let _ = cfg.register(NS_PROJECT, OWNER, schema);
 }
