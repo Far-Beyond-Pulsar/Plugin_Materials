@@ -17,7 +17,7 @@
 //! materials plugin's loader and bound here; the instance's rows are
 //! resolved again on every bind, so a reloaded material changes one row.
 //!
-//! How others do it: Unreal's mesh components reference material instances
+//! How others do it: another engine's mesh components reference material instances
 //! (assets) and the renderer keeps one uniform buffer per material proxy;
 //! Bevy keeps materials as assets and its render world prepares one bind
 //! group per asset handle. Ours is Bevy's sharing with SceneDB entities as
@@ -134,6 +134,12 @@ impl MaterialInstanceComponent {
         &self.source
     }
 
+    /// Which asset content is bound, if any: moves when the instance is bound
+    /// to another asset or to a newer version of its own.
+    pub fn bound_version(&self) -> Option<(AssetId, u64)> {
+        self.bound.as_ref().map(|(id, version, _)| (*id, *version))
+    }
+
     /// The material asset bound into the instance, if any.
     pub fn bound(&self) -> Option<&Arc<dyn MaterialAsset>> {
         self.bound.as_ref().map(|(_, _, material)| material)
@@ -197,6 +203,40 @@ pub fn register_columns(
     MaterialComponent::register_gpu_columns_growable(store, 256, device);
     MaterialKeyComponent::register_gpu_columns_growable(store, 256, device);
     crate::host_rows::MaterialTexturesComponent::register_gpu_columns_growable(store, 256, device);
+    store.register_interned_var_len_gpu_pool::<u32>(crate::MATERIAL_GRAPH_TEXTURES.key(), 256, device);
+}
+
+/// Point instance row `row` at the list holding `textures` (none: release
+/// what it held), and return where the list starts.
+fn bind_graph_textures(mirror: &GpuMirrorHandle, row: u32, textures: &[u32]) -> u32 {
+    let key = crate::MATERIAL_GRAPH_TEXTURES.key();
+    let store = mirror.store();
+    let Some(lists) = store.interned_var_len_pool::<u32>(key) else {
+        if !textures.is_empty() {
+            log::error!("material graph textures: the materials' columns are not registered with this scene");
+        }
+        return 0;
+    };
+    if textures.is_empty() {
+        lists.release_row(row);
+        return 0;
+    }
+    let handle = lists.upsert_row(mirror.queue(), row, list_id(textures), textures);
+    store.sync_var_len_pool(key, lists.underlying());
+    handle.offset
+}
+
+/// The content id of a texture list: equal lists intern to one allocation.
+fn list_id(textures: &[u32]) -> HandleId {
+    // 128-bit FNV-1a over the handles. Never `HandleId::ZERO`, which opts a
+    // row out of sharing.
+    let hash = textures
+        .iter()
+        .flat_map(|handle| handle.to_le_bytes())
+        .fold(0x6c62272e07bb014262b821756295c58d_u128, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(0x0000000001000000000000000000013b)
+        });
+    HandleId(hash.max(1))
 }
 
 // ── The world's instances ─────────────────────────────────────────────────
@@ -403,17 +443,20 @@ fn instance_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new
     );
     // The texture data the row reads (`FLAG_TEXTURE_DATA`). Without the
     // flag the shaders never read this row, so a stale one is harmless.
-    if let Some(data) = &resolved.texture_data {
+    let list = bind_graph_textures(mirror, row, &resolved.graph_textures);
+    if let Some(mut data) = resolved.texture_data {
+        data.graph_textures = list;
         pulsar_scenedb::gpu::write_derived_row(
             mirror,
             row,
-            &crate::host_rows::MaterialTexturesComponent::from(*data),
+            &crate::host_rows::MaterialTexturesComponent::from(data),
             is_new_insert,
         );
     }
 }
 
 fn instance_clear(mirror: &GpuMirrorHandle, row: u32) {
+    bind_graph_textures(mirror, row, &[]);
     pulsar_scenedb::gpu::clear_derived_row::<MaterialComponent>(mirror, row);
     pulsar_scenedb::gpu::clear_derived_row::<MaterialKeyComponent>(mirror, row);
     pulsar_scenedb::gpu::clear_derived_row::<crate::host_rows::MaterialTexturesComponent>(
@@ -444,6 +487,10 @@ mod tests {
     struct NoTextureSlot;
 
     impl MaterialAsset for NoTextureSlot {
+        fn inputs(&self) -> crate::asset::MaterialInputs {
+            Default::default()
+        }
+
         fn resolve(
             &self,
             _id: AssetId,

@@ -1,3 +1,4 @@
+//!use helio_prelude
 // Material evaluation in WGSL (helio-mats `MATERIAL_SURFACE_SNIPPET`,
 // `//!use material_surface`): what a drawer of any kind calls to shade a
 // point of its surface with a material. Use it with `//!use material_row`,
@@ -16,15 +17,17 @@
 // `time` supplies), so a material shades the same on a mesh, a terrain or a
 // portal's view.
 //
-// The drawer declares the material table's bindings under these names
-// (the WebGPU lowering, `apply_webgpu_material_bindings`, finds the texture
-// array by its name, so keep its declaration out of comments):
+// The drawer declares the material table's bindings under these names:
 //   `materials`, an array of GpuMaterial (`helio_mats::MATERIALS`);
 //   `material_textures`, an array of MaterialTextureData
 //   (`MaterialTextureBindings::material_textures`);
-//   `scene_sampler`, the one sampler every texture is read through, then
-//   `scene_textures`, a binding array of N 2D textures, at the next binding
-//   (`MaterialBindingConfig::append_layout_entries`).
+//   the texture table, by the directive `//!declare scene_texture_table(group, first_binding)`
+//   (`MaterialBindingConfig::lower_scene_texture_table` generates `scene_sampler` and
+//   `scene_textures` for the device's binding mode).
+//
+// Every texture read goes through the table's one read API (the `scene_texture_table` snippet,
+// `scene_texture_sample*`), which also notes the mip it is read at (the
+// `texture_demand` snippet, whose `texture_demand` binding the drawer declares).
 //
 // Textures are read with implicit derivatives (`textureSample`), as a
 // fragment stage reads them. A compute stage (a visibility buffer's shade, a
@@ -54,7 +57,8 @@ struct MaterialTextureData {
     occlusion:          MaterialTextureSlot,
     specular_color:     MaterialTextureSlot,
     specular_weight:    MaterialTextureSlot,
-    params:             vec4<f32>,  // x=normal_scale, y=occlusion_strength, z=alpha_cutoff
+    params:             vec3<f32>,  // x=normal_scale, y=occlusion_strength, z=alpha_cutoff
+    graph_textures:     u32,        // a graph material's texture list (`material_graph_texture`)
 }
 
 // Material `id`'s row, or the stand-in where the table holds none (a
@@ -72,13 +76,27 @@ fn select_uv(slot: MaterialTextureSlot, base_uv: vec2<f32>) -> vec2<f32> {
     return material_uv_transform(slot.offset_scale, slot.rotation, base_uv);
 }
 
-/// Sample texture from bindless array, or return fallback if MATERIAL_NO_TEXTURE
+// A material graph's own texture reads (a compiled graph names a texture of its
+// material's list, `material_graph_texture`, and reads it here): the table's one read, which
+// notes like `sample_texture`'s, so a user's graph keeps its textures resident like any
+// other material's.
+fn material_graph_sample(index: u32, uv: vec2<f32>) -> vec4<f32> {
+    return scene_texture_sample(index, uv);
+}
+fn material_graph_sample_level(index: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    return scene_texture_sample_level(index, uv, level);
+}
+fn material_graph_sample_grad(index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    return scene_texture_sample_grad(index, uv, dx, dy);
+}
+
+// A material texture slot's read, or `fallback` where it names no texture (`MATERIAL_NO_TEXTURE`)
 fn sample_texture(slot: MaterialTextureSlot, base_uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
     if slot.texture_index == MATERIAL_NO_TEXTURE {
         return fallback;
     }
     let uv = select_uv(slot, base_uv);
-    return textureSample(scene_textures[slot.texture_index], scene_sampler, uv);
+    return scene_texture_sample(slot.texture_index, uv);
 }
 
 // A row's `tex_*` slot with identity UVs.
@@ -94,7 +112,139 @@ fn material_texture_data(material: GpuMaterial, id: u32) -> MaterialTextureData 
     if (material.flags & MATERIAL_FLAG_TEXTURE_DATA) != 0u && id < arrayLength(&material_textures) { return material_textures[id]; }
     return MaterialTextureData(material_slot(material.tex_base_color),material_slot(material.tex_normal),
         material_slot(material.tex_roughness),material_slot(material.tex_emissive),material_slot(material.tex_occlusion),
-        material_slot(MATERIAL_NO_TEXTURE),material_slot(MATERIAL_NO_TEXTURE),vec4<f32>(1.0,1.0,select(0.0,0.5,(material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u),0.0));
+        material_slot(MATERIAL_NO_TEXTURE),material_slot(MATERIAL_NO_TEXTURE),vec3<f32>(1.0,1.0,select(0.0,0.5,(material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u)),0u);
+}
+
+// ── Normal frame, graph state and surface detail ─────────────────────────────
+
+// The mesh's tangent frame at a point as columns (tangent, bitangent, normal):
+// `tangent` made perpendicular to `n`, and a frame built from `n` alone where
+// the mesh has none (a zero or parallel tangent), so a missing tangent gives
+// a flat normal rather than a NaN. The bitangent is `cross(n, t) * sign`
+// (glTF's frame).
+fn material_normal_frame(n: vec3<f32>, tangent: vec3<f32>, sign: f32) -> mat3x3<f32> {
+    var t = tangent - dot(tangent, n) * n;
+    if dot(t, t) < 1e-10 {
+        t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+        t = t - dot(t, n) * n;
+    }
+    t = normalize(t);
+    return mat3x3<f32>(t, cross(n, t) * sign, n);
+}
+
+// A tangent-space normal map texel (OpenGL convention: green up the image)
+// as a world normal on the mesh's frame, its slopes scaled by `scale`. The
+// one decode: a material's normal map (`default_pbr_surface`) and a graph's
+// `normal_map` node (`material_graph_normal_map`) take the frame from the
+// mesh, so they agree in every stage, with or without screen derivatives.
+fn material_tangent_space_normal(texel: vec4<f32>, n_geom: vec3<f32>, tangent: vec3<f32>, sign: f32, scale: f32) -> vec3<f32> {
+    let frame = material_normal_frame(n_geom, tangent, sign);
+    let ts = vec3<f32>((texel.xy * 2.0 - 1.0) * scale, texel.z * 2.0 - 1.0);
+    return normalize(frame * ts);
+}
+
+// What a material graph's body hands its nodes before the graph runs
+// (`helio_mats_component::graph`): the mesh's tangent and bitangent sign (the
+// graph function sees them only through these), the mean length of the
+// normal maps it read (1: no spread; the specular anti-aliasing's input), and
+// the instance's key (0: none) a drawer that knows its instance sets before
+// it evaluates the material.
+var<private> material_graph_tangent: vec3<f32> = vec3<f32>(1.0, 0.0, 0.0);
+var<private> material_graph_sign: f32 = 1.0;
+var<private> material_graph_normal_spread: f32 = 1.0;
+// Glass's share of the light it lets through, by texel: what a glass graph's
+// transmission texture says (`specular_transmission_texture`, its red), 1
+// for any other surface. The transparent drawer scales `material_glass`'s
+// weight by it after the surface is evaluated.
+var<private> material_graph_transmission: f32 = 1.0;
+var<private> material_instance_key: u32 = 0u;
+
+// A graph `normal_map` node's decode (PSGC's `pn_normal_map` is replaced by
+// this one when the graph is adapted: that one built its frame from screen
+// derivatives, which a stage without them (virtual geometry's shade, the
+// impostor bake, a ray's hit) turns into zero, leaving the geometric normal).
+// `uv` and `p` are unused: the frame is the mesh's. The texel's alpha is the
+// map's mean normal length (`helio_mats::texture_mips`), noted for the
+// roughness widening; one that is not a length (under 0.05) is ignored.
+fn material_graph_normal_map(texel: vec4<f32>, uv: vec2<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    if texel.a > 0.05 {
+        material_graph_normal_spread = min(material_graph_normal_spread, texel.a);
+    }
+    return material_tangent_space_normal(texel, normalize(n), material_graph_tangent, material_graph_sign, 1.0);
+}
+
+// A detail normal map's texel (sampled at a tiled UV: `texture_transform`)
+// added to the normal `n` (a mapped or geometric normal), in `n`'s own frame:
+// the slopes add, "UDN" blending (Barre-Brisebois and Hill 2012), scaled by
+// `strength`. The detail's mean length widens the roughness too.
+fn material_detail_normal(n: vec3<f32>, detail: vec4<f32>, strength: f32) -> vec3<f32> {
+    let frame = material_normal_frame(normalize(n), material_graph_tangent, material_graph_sign);
+    let d = detail.xy * 2.0 - 1.0;
+    if detail.a > 0.05 {
+        material_graph_normal_spread = material_graph_normal_spread * mix(1.0, detail.a, clamp(strength, 0.0, 1.0));
+    }
+    return normalize(frame[2] + (frame[0] * d.x + frame[1] * d.y) * strength);
+}
+
+fn material_hash_unit(v: u32) -> f32 {
+    return f32(helio_pcg(v) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Value noise in [0, 1] on the integer lattice (hashed corners, smooth blend).
+fn material_lattice(x: i32, y: i32) -> f32 {
+    return material_hash_unit((bitcast<u32>(x) * 1973u) ^ (bitcast<u32>(y) * 9277u) ^ 26699u);
+}
+fn material_value_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = material_lattice(i.x, i.y);
+    let b = material_lattice(i.x + 1, i.y);
+    let c = material_lattice(i.x, i.y + 1);
+    let d = material_lattice(i.x + 1, i.y + 1);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// `roughness` varied by two octaves of value noise at `uv * scale`: a
+// fraction `amount` of itself either way, so a stone or a bark plate is not
+// one roughness across its whole face.
+fn material_micro_roughness(roughness: f32, uv: vec2<f32>, amount: f32, scale: f32) -> f32 {
+    let p = uv * scale;
+    let noise = material_value_noise(p) * 0.65 + material_value_noise(p * 2.7 + vec2<f32>(17.3, 5.1)) * 0.35;
+    return clamp(roughness * (1.0 + amount * (noise * 2.0 - 1.0)), 0.045, 1.0);
+}
+
+// `color` varied per instance: its value by up to `amount` and its hue turned
+// by up to `amount` radians about the grey axis, from a hash of the
+// instance's key. Identity where the drawer set no key.
+fn material_instance_color(color: vec4<f32>, amount: f32) -> vec4<f32> {
+    if material_instance_key == 0u || amount <= 0.0 {
+        return color;
+    }
+    let gain = 1.0 + amount * (material_hash_unit(material_instance_key) * 2.0 - 1.0);
+    let angle = amount * (material_hash_unit(material_instance_key ^ 0x9e3779b9u) * 2.0 - 1.0);
+    let k = vec3<f32>(0.57735027);
+    let c = cos(angle);
+    let rotated = color.rgb * c + cross(k, color.rgb) * sin(angle) + k * dot(k, color.rgb) * (1.0 - c);
+    return vec4<f32>(max(rotated, vec3<f32>(0.0)) * gain, color.a);
+}
+
+// `roughness` varied per instance by up to a fraction `amount` of itself.
+fn material_instance_roughness(roughness: f32, amount: f32) -> f32 {
+    if material_instance_key == 0u || amount <= 0.0 {
+        return roughness;
+    }
+    let h = material_hash_unit(material_instance_key ^ 0x85ebca6bu);
+    return clamp(roughness * (1.0 + amount * (h * 2.0 - 1.0)), 0.045, 1.0);
+}
+
+// A waxy leaf or blade's gloss at grazing views: `roughness` lowered by up to
+// the fraction `amount` as the view turns edge-on to the normal, so the sun's
+// highlight on the leaf strengthens toward the silhouette (a cuticle's
+// specular lobe narrows; the Fresnel term itself is the lighting's).
+fn material_grazing_gloss(roughness: f32, n: vec3<f32>, v: vec3<f32>, amount: f32) -> f32 {
+    let edge = 1.0 - clamp(abs(dot(normalize(n), normalize(v))), 0.0, 1.0);
+    return clamp(roughness * (1.0 - amount * edge * edge * edge * edge), 0.045, 1.0);
 }
 
 fn resolve_specular_f0(
@@ -152,13 +302,9 @@ fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData,
     // The normal map's mean normal length (1: no spread, or no map).
     var normal_spread = 1.0;
     if (material.flags & MATERIAL_FLAG_HAS_NORMAL_MAP) != 0u && material_tex.normal.texture_index != MATERIAL_NO_TEXTURE {
-        let T = normalize(input.world_tangent - dot(input.world_tangent, N_geom) * N_geom);
-        let B = cross(N_geom, T) * input.bitangent_sign;
         let normal_sample = sample_texture(material_tex.normal, uv, vec4<f32>(0.5, 0.5, 1.0, 1.0));
         normal_spread = normal_sample.a;
-        var norm_ts = normal_sample.rgb * 2.0 - 1.0;
-        norm_ts = vec3<f32>(norm_ts.x * material_tex.params.x, norm_ts.y * material_tex.params.x, norm_ts.z);
-        N = normalize(T * norm_ts.x + B * norm_ts.y + N_geom * norm_ts.z);
+        N = material_tangent_space_normal(normal_sample, N_geom, input.world_tangent, input.bitangent_sign, material_tex.params.x);
     } else {
         N = N_geom;
     }

@@ -28,7 +28,8 @@ use helio_component::asset_component::asset_source;
 use helio_component::cooked_texture::TextureUse;
 use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
-    MaterialAsset, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument, SurfaceValues,
+    MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument,
+    SurfaceValues,
     SHADER_GRAPH_FILE,
 };
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
@@ -69,8 +70,19 @@ pub struct GraphMaterial {
     emits: bool,
     /// What drives the graph's cut-out coverage (`crate::graph::opacity_mask`).
     mask: crate::graph::GraphMask,
-    /// The graph's authored constant opacity (`crate::graph::constant_opacity`).
-    opacity: Option<f32>,
+    /// The alpha a translucent graph blends with (`crate::graph::translucency`).
+    translucency: Option<f32>,
+    /// What a texture-masked graph cuts out under (`crate::graph::alpha_cutoff`).
+    alpha_cutoff: f32,
+    /// The share of the light a thin surface lets through (`crate::graph::transmission`):
+    /// the row's `class_params[0]`, which the tracers and the impostor bake read.
+    transmission: f32,
+    /// What the surface transmits by refraction (`crate::graph::glass`): the
+    /// row's glass, which the transparent drawer and the shadows read.
+    glass: Option<helio_mats::MaterialGlass>,
+    /// Seen from both sides as the graph's output says (`crate::graph::double_sided_set`):
+    /// the row's `FLAG_DOUBLE_SIDED`; `None`: the source material's (the fallback's).
+    double_sided: Option<bool>,
 }
 
 /// Slot-independent compiled source plus the scene-local residency slots it
@@ -81,6 +93,60 @@ struct CompiledGraph {
 }
 
 impl MaterialAsset for LoadedMaterial {
+    fn inputs(&self) -> MaterialInputs {
+        match self {
+            Self::Surface(surface) => MaterialInputs {
+                definition: serde_json::to_vec(surface).unwrap_or_default(),
+                files: Vec::new(),
+            },
+            Self::Graph(graph) => MaterialInputs {
+                // A graph with no transmission is keyed as it was, so the atlases
+                // baked from it stay valid.
+                definition: if graph.double_sided == Some(true) {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                        graph.glass.map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
+                        true,
+                    ))
+                } else if let Some(glass) = graph.glass {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                        (glass.weight, glass.ior, glass.thickness, glass.absorption),
+                    ))
+                } else if graph.transmission > 0.0 {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                        graph.transmission,
+                    ))
+                } else {
+                    serde_json::to_vec(&(
+                        &graph.compiled_snippet,
+                        graph.translucency,
+                        graph.alpha_cutoff,
+                        graph.emits,
+                    ))
+                }
+                .unwrap_or_default(),
+                files: graph
+                    .textures
+                    .iter()
+                    .map(|texture| texture.image.source().to_path_buf())
+                    .collect(),
+            },
+        }
+    }
+
     fn resolve(
         &self,
         id: AssetId,
@@ -92,39 +158,73 @@ impl MaterialAsset for LoadedMaterial {
             Self::Surface(surface) => Ok(ResolvedMaterial::surface(surface)),
             Self::Graph(graph) => {
                 let mirror = mirror.ok_or("a material graph draws only in a scene")?;
-                let (hash, texture_slots) = compiled_graph(id, version, graph, mirror)?;
-                let mut row = fallback.row(texture_slots);
-                let mut texture_data = None;
+                let (hash, textures) = compiled_graph(id, version, graph, mirror)?;
+                let mut row = fallback.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]);
                 if graph.emits {
                     row.flags |= helio_mats::FLAG_EMITS;
                 }
+                // The graph reads its textures from its list. The row's own
+                // roles hold the textures that play them, for the readers that
+                // do not run the graph.
+                let mut data = helio_mats::MaterialTextureData::derived(&row);
+                let roles = crate::graph::role_textures(&graph.graph).map(|role| {
+                    role.and_then(|role| {
+                        let (_, slot) = textures.iter().find(|(asset, _)| *asset == role.texture)?;
+                        Some(helio_mats::MaterialTextureSlot::new(*slot, 0, &role.transform))
+                    })
+                    .unwrap_or(helio_mats::MaterialTextureSlot::NONE)
+                });
+                [
+                    data.base_color,
+                    data.normal,
+                    data.roughness_metallic,
+                    data.emissive,
+                    data.occlusion,
+                ] = roles;
                 // A texture-masked graph cuts out in every pass at the same
-                // cutoff: its mask texture is ordinal 0, the row's base colour.
-                if let crate::graph::GraphMask::TextureAlpha { transform, .. } = &graph.mask {
+                // cutoff, from its base colour role.
+                if matches!(graph.mask, crate::graph::GraphMask::TextureAlpha { .. }) {
                     row.flags |= helio_mats::FLAG_ALPHA_TEST;
-                    // Sampled through a UV transform: the passes that cut out
-                    // without running the graph (`material_cut_out`) read the
-                    // base colour slot through the row's texture data.
-                    if *transform != helio_mats::TextureTransform::IDENTITY {
-                        let mut data = helio_mats::MaterialTextureData::derived(&row);
-                        data.base_color =
-                            helio_mats::MaterialTextureSlot::new(row.tex_base_color, 0, transform);
-                        row.flags |= helio_mats::FLAG_TEXTURE_DATA;
-                        texture_data = Some(data);
-                    }
+                    data.params[2] = graph.alpha_cutoff;
+                } else if let Some(cutoff) = inherited_cutoff(graph, fallback, &data) {
+                    // A graph that wires no opacity mask covers as its source material did
+                    // (glTF `alphaMode: MASK`): cut out by its base colour role's alpha.
+                    row.flags |= helio_mats::FLAG_ALPHA_TEST;
+                    data.params[2] = cutoff;
                 }
-                // A graph that authors an opacity below 1 is glass: blended,
-                // transparent-only, at that alpha (the transparent drawer
-                // reads the row's alpha, it does not run the graph).
-                if let Some(opacity) = graph.opacity.filter(|opacity| *opacity < 1.0) {
-                    row.base_color[3] *= opacity;
-                    row.flags |= helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY;
+                let mut row = data.bind(row);
+                // What a reader that cannot run the graph takes the surface
+                // to let through (`material_transmission`, a custom class's
+                // `class_params.x`).
+                row.class_params[0] = graph.transmission;
+                if graph.transmission > 0.0 {
+                    row.flags |= helio_mats::FLAG_TRANSMISSIVE;
+                }
+                // Glass: its share, index and volume for every reader of the
+                // row (the transparent drawer, shadow maps, shadow rays).
+                let mut row: helio_mats::GpuMaterial = helio_mats::MaterialRow::from(row)
+                    .with_glass(graph.glass.unwrap_or_default())
+                    .into();
+                // Seen from both sides: drawn without back-face culling. A graph whose
+                // output does not say takes its source material's sidedness (the fallback
+                // row carries it), so a two-sided glTF leaf stays two-sided as a graph.
+                row.flags = with_sidedness(row.flags, graph.double_sided);
+                // The graph says how it covers: the alpha of the surface it
+                // falls back to does not stack on it. A translucent graph is
+                // blended and transparent-only, at its alpha (the transparent
+                // drawer reads the row's alpha, it does not run the graph).
+                let blended = helio_mats::FLAG_ALPHA_BLEND | helio_mats::FLAG_TRANSPARENT_ONLY;
+                row.flags &= !blended;
+                row.base_color[3] = graph.translucency.unwrap_or(1.0);
+                if graph.translucency.is_some() {
+                    row.flags |= blended;
                 }
                 Ok(ResolvedMaterial {
                     row,
                     material_class: helio_mats::MATERIAL_CLASS_CUSTOM,
                     graph_hash: hash,
-                    texture_data,
+                    texture_data: Some(data),
+                    graph_textures: textures.into_iter().map(|(_, slot)| slot).collect(),
                 })
             }
         }
@@ -149,6 +249,30 @@ impl MaterialAsset for LoadedMaterial {
             }
         }
     }
+}
+
+/// Row `flags` with `FLAG_DOUBLE_SIDED` as the graph's output says (`set`), or as they
+/// came (the source material's) when it says nothing.
+fn with_sidedness(flags: u32, set: Option<bool>) -> u32 {
+    match set {
+        Some(true) => flags | helio_mats::FLAG_DOUBLE_SIDED,
+        Some(false) => flags & !helio_mats::FLAG_DOUBLE_SIDED,
+        None => flags,
+    }
+}
+
+/// The cutoff a graph takes from its source material (`fallback`): only for a graph that
+/// wires no opacity mask, is not translucent, and has a base colour role to cut by.
+fn inherited_cutoff(
+    graph: &GraphMaterial,
+    fallback: &SurfaceValues,
+    data: &helio_mats::MaterialTextureData,
+) -> Option<f32> {
+    let cutoff = fallback.alpha_cutoff?;
+    (graph.mask == crate::graph::GraphMask::None
+        && graph.translucency.is_none()
+        && data.base_color != helio_mats::MaterialTextureSlot::NONE)
+        .then_some(cutoff.clamp(0.0, 1.0))
 }
 
 /// Bytes a loaded material holds outside SceneDB's residency cache: a
@@ -339,10 +463,18 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             "material '{source}': its opacity mask is not a texture's alpha at the mesh UV, so it is not cut out (depth and shadow passes cannot evaluate the graph)"
         );
     }
+    let transmission = crate::graph::transmission(&graph);
+    if transmission > 0.0 {
+        tracing::info!("material '{source}': a thin surface that lets {transmission} of the light through");
+    }
     Ok(MaterialSource::Graph {
         material: GraphMaterial {
             mask,
-            opacity: crate::graph::constant_opacity(&graph),
+            translucency: crate::graph::translucency(&graph),
+            alpha_cutoff: crate::graph::alpha_cutoff(&graph),
+            transmission,
+            glass: crate::graph::glass(&graph),
+            double_sided: crate::graph::double_sided_set(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
             graph,
@@ -384,29 +516,20 @@ fn compiled_graphs() -> &'static Mutex<CompiledGraphs> {
 }
 
 /// Register `graph`'s textures in `mirror`'s store, register its worker-compiled
-/// slot-independent source, and return the scene-local slots that the material
-/// row binds. Register the source on every use because the renderer's graph
+/// slot-independent source, and return each texture's scene-local slot in the
+/// graph's own order. Register the source on every use because the renderer's graph
 /// registry is bounded.
 fn compiled_graph(
     id: AssetId,
     version: u64,
     graph: &GraphMaterial,
     mirror: &pulsar_scenedb::gpu::GpuMirrorHandle,
-) -> Result<(u64, [u32; 5]), String> {
+) -> Result<(u64, Vec<(String, u32)>), String> {
     profiling::profile_scope!("Material::bind_graph (textures to slots)");
-    let assets = crate::graph::texture_assets(&graph.graph)?;
-    if assets.len() > crate::graph::GRAPH_TEXTURE_FIELDS.len() {
-        return Err(format!(
-            "material graphs support at most {} sampled textures",
-            crate::graph::GRAPH_TEXTURE_FIELDS.len()
-        ));
-    }
-    let bindings: HashMap<_, _> = assets
-        .iter()
-        .enumerate()
-        .map(|(ordinal, asset)| (asset.clone(), ordinal as u32))
+    let mut bound: Vec<(String, u32)> = crate::graph::texture_assets(&graph.graph)?
+        .into_iter()
+        .map(|asset| (asset, helio_mats::GpuMaterial::NO_TEXTURE))
         .collect();
-    let mut slots = [helio_mats::GpuMaterial::NO_TEXTURE; 5];
     let uses = crate::graph::texture_uses(&graph.graph);
     // A material with several images the store does not hold yet cooks them
     // side by side on the loader threads, not one after another here.
@@ -431,11 +554,17 @@ fn compiled_graph(
             mirror,
         )
         .map_err(|error| format!("texture '{asset}': {error}"))?;
-        let ordinal = *bindings
-            .get(asset)
+        bound
+            .iter_mut()
+            .find(|(name, _)| name == asset)
             .ok_or_else(|| format!("texture '{asset}' is not sampled by the graph"))?
-            as usize;
-        slots[ordinal] = slot;
+            .1 = slot;
+    }
+    if let Some((asset, _)) = bound
+        .iter()
+        .find(|(_, slot)| *slot == helio_mats::GpuMaterial::NO_TEXTURE)
+    {
+        return Err(format!("texture '{asset}' was not loaded with the material"));
     }
     let mut compiled = compiled_graphs()
         .lock()
@@ -458,13 +587,12 @@ fn compiled_graph(
     });
     let compiled = result.as_ref().map_err(Clone::clone)?;
     helio_mats::register_graph_source(compiled.hash, compiled.snippet.clone());
-    Ok((compiled.hash, slots))
+    Ok((compiled.hash, bound))
 }
 
 #[cfg(test)]
 mod full_texture_table_tests {
     use super::*;
-    use helio_mats::asset::MaterialAsset;
     use pulsar_scenedb::gpu::{
         EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, TextureStore,
     };
@@ -541,6 +669,52 @@ mod full_texture_table_tests {
         GpuMirrorHandle::new(store, Arc::clone(ctx.queue()))
             .with_texture_store(Arc::new(RwLock::new(TextureStore::new(0))))
             .expect("a texture store on the mirror's device")
+    }
+
+    /// What derived data is keyed on ([`MaterialAsset::inputs`]) must not
+    /// differ between two reads of one file, or it is redone every run.
+    #[test]
+    fn a_graph_reads_the_same_every_time() {
+        let dir = std::env::temp_dir().join(format!("materials-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("wood.png"));
+        let snippet = || match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => material.compiled_snippet,
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        let first = snippet();
+        for _ in 0..16 {
+            assert_eq!(snippet(), first);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A graph whose output says nothing of sidedness or coverage keeps its source
+    /// material's (an imported glTF leaf: two-sided, cut out); one that says keeps its own.
+    #[test]
+    fn a_graph_silent_on_sidedness_and_coverage_inherits_its_source_materials() {
+        let dir = std::env::temp_dir().join(format!("materials-inherit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("leaf.png"));
+        let graph = match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => material,
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        assert_eq!(graph.double_sided, None, "the test graph says nothing of its sides");
+        assert_eq!(graph.mask, crate::graph::GraphMask::None);
+
+        let leaf = SurfaceValues { double_sided: true, alpha_cutoff: Some(0.4), ..Default::default() };
+        let flags = leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]).flags;
+        assert_ne!(with_sidedness(flags, None) & helio_mats::FLAG_DOUBLE_SIDED, 0, "inherited");
+        assert_eq!(with_sidedness(flags, Some(false)) & helio_mats::FLAG_DOUBLE_SIDED, 0, "the graph's own");
+        assert_ne!(with_sidedness(0, Some(true)) & helio_mats::FLAG_DOUBLE_SIDED, 0);
+
+        let mut data = helio_mats::MaterialTextureData::derived(&leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]));
+        assert_eq!(inherited_cutoff(&graph, &leaf, &data), None, "nothing to cut by without a base colour role");
+        data.base_color = helio_mats::MaterialTextureSlot::new(3, 0, &Default::default());
+        assert_eq!(inherited_cutoff(&graph, &leaf, &data), Some(0.4));
+        assert_eq!(inherited_cutoff(&graph, &SurfaceValues::default(), &data), None, "an opaque source");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

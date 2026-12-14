@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::graph::{compile_material_graph, texture_assets};
+use crate::graph::{compile_material_graph_for, texture_assets, TextureSource};
 use helio_mats::asset::SHADER_GRAPH_FILE;
 
 /// A graph material ready to host in a preview shader.
@@ -81,14 +81,8 @@ pub fn compile_graph(
         .iter()
         .map(|asset| crate::graph::texture_path(asset, Some(project_root)))
         .collect();
-    let mut snippet = compile_material_graph(graph, &bindings)?;
-    // The standalone viewer has no scene material row, so specialize the
-    // stable material fields to its own densely bound texture table.
-    for (ordinal, field) in crate::graph::GRAPH_TEXTURE_FIELDS.iter().enumerate() {
-        snippet = snippet.replace(
-            &format!("scene_textures[material.{field}]"),
-            &format!("scene_textures[{ordinal}u]"),
-        );
-    }
+    // The standalone viewer has no scene material row: the compiler names each
+    // texture by its ordinal in the viewer's own densely bound table.
+    let snippet = compile_material_graph_for(graph, &bindings, TextureSource::Dense)?;
     Ok(GraphPreview { snippet, textures })
 }

@@ -13,7 +13,8 @@
 // The includer declares (see `helio_mats::vg_alpha::bindings_wgsl`):
 //   vga_materials          array<u32>   GpuMaterial rows, 24 words each
 //   vga_material_textures  array<u32>   MaterialTextureData rows, 88 words each
-//   the texture table, as `vga_sample_grad` / `vga_sample_level` / `vga_tex_size`
+//   the texture table, as the scene texture table's one read API (`scene_texture_sample_grad`,
+//   `scene_texture_sample_level`, `scene_texture_extent`, `scene_texture_valid`)
 //
 // Texture sampling needs a uniform-control-flow free formulation (the table
 // index is divergent): every sample is an explicit-gradient or explicit-level
@@ -101,8 +102,8 @@ fn vga_uv_linear(a: VgaAlpha, d: vec2<f32>) -> vec2<f32> {
 // Alpha with screen-space derivatives of the (untransformed) uv.
 fn vga_alpha_grad(a: VgaAlpha, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
     var t = 1.0;
-    if a.tex != VGA_NO_TEXTURE {
-        t = vga_sample_grad(a.tex, vga_uv(a, uv), vga_uv_linear(a, ddx), vga_uv_linear(a, ddy)).a;
+    if scene_texture_valid(a.tex) {
+        t = scene_texture_sample_grad(a.tex, vga_uv(a, uv), vga_uv_linear(a, ddx), vga_uv_linear(a, ddy)).a;
     }
     return a.factor * t;
 }
@@ -110,8 +111,8 @@ fn vga_alpha_grad(a: VgaAlpha, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) ->
 // Alpha at an explicit mip level.
 fn vga_alpha_level(a: VgaAlpha, uv: vec2<f32>, lod: f32) -> f32 {
     var t = 1.0;
-    if a.tex != VGA_NO_TEXTURE {
-        t = vga_sample_level(a.tex, vga_uv(a, uv), lod).a;
+    if scene_texture_valid(a.tex) {
+        t = scene_texture_sample_level(a.tex, vga_uv(a, uv), lod).a;
     }
     return a.factor * t;
 }
@@ -119,8 +120,8 @@ fn vga_alpha_level(a: VgaAlpha, uv: vec2<f32>, lod: f32) -> f32 {
 // Mip level whose texel footprint matches `uv_area` (uv^2, untransformed) per
 // `px_area` screen pixels^2. 0 when there is no texture.
 fn vga_lod_for_area(a: VgaAlpha, uv_area: f32, px_area: f32) -> f32 {
-    if a.tex == VGA_NO_TEXTURE { return 0.0; }
-    let size = vga_tex_size(a.tex);
+    if !scene_texture_valid(a.tex) { return 0.0; }
+    let size = vec2<f32>(scene_texture_extent(a.tex));
     let k = abs(a.offset_scale.z * a.offset_scale.w);
     let texels = uv_area * k * size.x * size.y;
     return clamp(0.5 * log2(max(texels, 1.0e-12) / max(px_area, 1.0e-6)), 0.0, 16.0);

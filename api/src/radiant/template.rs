@@ -6,8 +6,7 @@ use crate::material::{
     MATERIAL_CLASS_SKIN, MATERIAL_CLASS_SUBSURFACE,
 };
 
-/// A material class's shading: its surface function (`radiant_eval_surface`
-/// or, for the transparent drawers, `radiant_eval_transparent`) and the
+/// A material class's shading: its surface function (`radiant_eval_surface`) and the
 /// helpers beside it, which a drawer composes into its own program
 /// ([`Self::compose`]).
 pub struct RadiantTemplate {
@@ -34,8 +33,7 @@ impl RadiantTemplate {
     /// This template's surface in a drawer's `program`: the WGSL a drawer of
     /// any kind compiles to shade its surfaces with this material class.
     ///
-    /// A template is only its surface function (`radiant_eval_surface`, or
-    /// `radiant_eval_transparent` for the transparent drawers) and the
+    /// A template is only its surface function (`radiant_eval_surface`) and the
     /// helpers beside it, over [`crate::MATERIAL_SNIPPETS`]' declarations
     /// (`GpuMaterial`, `MaterialInput`, `SurfaceData`, `default_pbr_surface`).
     /// The program is the drawer's: its vertex layout, rows and bindings and
@@ -44,22 +42,33 @@ impl RadiantTemplate {
     /// kind's rows, the lights' functions). A non-empty `graph_wgsl` (a
     /// material graph, `/*RADIANT_GRAPH_DECLARATIONS*/` then
     /// `/*RADIANT_GRAPH_BODY*/`) replaces the template's override section.
+    ///
+    /// The scene texture table is declared for `binding`'s device and, where it
+    /// has no binding arrays, lowered to one binding per texture
+    /// ([`crate::MaterialBindingConfig::lower_scene_texture_table`]): what comes
+    /// back is for that device.
     pub fn compose(
         &self,
         program: &str,
         graph_wgsl: &str,
-        max_textures: usize,
+        binding: crate::material::MaterialBindingConfig,
         snippets: &[helio_core::shader::ShaderSnippet],
     ) -> String {
-        let max_tex_str = max_textures.to_string();
+        binding.lower_scene_texture_table(&self.compose_unlowered(program, graph_wgsl, snippets))
+    }
+
+    /// [`Self::compose`] before the scene texture table is declared for a device.
+    fn compose_unlowered(
+        &self,
+        program: &str,
+        graph_wgsl: &str,
+        snippets: &[helio_core::shader::ShaderSnippet],
+    ) -> String {
         let joined = format!("{program}\n{}\n", self.wgsl_source);
         let mut all = crate::MATERIAL_SNIPPETS.to_vec();
         all.extend_from_slice(snippets);
         #[allow(unused_mut)]
-        let mut src = helio_core::shader::resolve_with(&joined, &all).replace(
-            "binding_array<texture_2d<f32>, 256>",
-            &format!("binding_array<texture_2d<f32>, {max_tex_str}>"),
-        );
+        let mut src = helio_core::shader::resolve_with(&joined, &all).into_owned();
 
         // wgpu's Naga requires `enable wgpu_binding_array;` for binding_array
         // support.  Browser WebGPU (Chrome's Tint) does not recognise this
@@ -100,7 +109,14 @@ impl RadiantTemplate {
             } else {
                 "fn radiant_graph_time() -> f32 { return 0.0; }\n"
             };
-            let graph_declarations = format!("{time_fn}{graph_declarations}");
+            // A graph that reads a relief by parallax (`material_parallax_uv`) gets the
+            // march, capped by the project's setting; no other program carries it.
+            let parallax = if crate::parallax::called_by(graph_wgsl) {
+                crate::Parallax::current().wgsl()
+            } else {
+                String::new()
+            };
+            let graph_declarations = format!("{time_fn}{parallax}{graph_declarations}");
             let src = if let Some(at) = src.find("fn radiant_eval_surface") {
                 format!("{}{}\n{}", &src[..at], graph_declarations, &src[at..])
             } else {
@@ -122,15 +138,6 @@ impl RadiantTemplate {
                 src
             }
         }
-    }
-
-    /// Replace native binding arrays with baseline-WebGPU individual bindings.
-    ///
-    /// WebGPU does not expose wgpu's `binding_array` WGSL extension. Individual
-    /// texture/sampler bindings plus an explicit switch retain all material slots
-    /// without requiring a native-only feature.
-    pub fn apply_webgpu_fixups(src: &str, max_textures: usize) -> String {
-        crate::shader::apply_webgpu_material_bindings(src, max_textures)
     }
 }
 
@@ -162,20 +169,6 @@ impl Clone for RadiantTemplateRegistry {
 pub type SharedTemplateRegistry = std::sync::Arc<std::sync::RwLock<RadiantTemplateRegistry>>;
 
 impl RadiantTemplateRegistry {
-    /// The transparent drawers' registry: class 0 is the default
-    /// transparent surface ([`crate::templates::TRANSPARENT_DEFAULT`]).
-    pub fn new_transparent() -> Self {
-        let mut reg = Self::new_empty();
-        reg.templates.insert(
-            0,
-            RadiantTemplate {
-                name: Arc::from("transparent_default"),
-                wgsl_source: Arc::from(crate::templates::TRANSPARENT_DEFAULT),
-            },
-        );
-        reg
-    }
-
     /// Create an empty registry (no built-in templates).
     pub fn new_empty() -> Self {
         Self {
@@ -297,3 +290,17 @@ impl RadiantTemplateRegistry {
         self.templates.len()
     }
 }
+
+/// What a material graph that lets light through a thin surface (a leaf: its
+/// `transmission` output property) appends to its override body, after the
+/// surface fields it writes: the surface becomes the frame's two-sided one
+/// (`SURFACE_FLAG_TWO_SIDED`, `subsurface_color` the share of its colour the
+/// light behind it keeps), at the share the material's row holds for every
+/// reader (`material_transmission`). The default template's locals
+/// (`surface_flags`, `subsurface_color`, `albedo`) are the names it writes.
+pub const GRAPH_TRANSMISSION_BODY: &str = "
+let graph_transmission = material_transmission(material);
+if graph_transmission > 0.0 {
+    surface_flags = surface_flags | SURFACE_FLAG_TWO_SIDED;
+    subsurface_color = surface_transmission_bound(albedo.rgb, material_transmitted(material, albedo.rgb));
+}";

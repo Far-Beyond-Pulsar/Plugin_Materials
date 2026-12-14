@@ -12,7 +12,7 @@
 //! the asset fails to load, and the drawer keeps its own surface (a mesh's
 //! imported one), as the stand-in row is the table's absence.
 //!
-//! As Unreal's mesh components hold `UMaterialInterface`s (the material
+//! As another engine's mesh components hold `UMaterialInterface`s (the material
 //! module's interface, its render proxy) and never `UMaterial`'s compiler.
 
 use std::sync::Arc;
@@ -40,6 +40,16 @@ pub struct SurfaceValues {
     pub emissive: [f32; 3],
     pub emissive_intensity: f32,
     pub alpha: f32,
+    /// Seen from both sides (the source's glTF `doubleSided`): the row is
+    /// `FLAG_DOUBLE_SIDED`. A graph material whose output does not say inherits it.
+    /// Meshes imported before this field existed read false until re-imported.
+    #[serde(default)]
+    pub double_sided: bool,
+    /// Cut out where the base colour's alpha is below this (the source's glTF
+    /// `alphaMode: MASK` and `alphaCutoff`); `None`: not cut out. A graph material
+    /// whose output wires no opacity mask inherits it over its base colour texture.
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
 }
 
 impl Default for SurfaceValues {
@@ -51,6 +61,8 @@ impl Default for SurfaceValues {
             emissive: [0.0; 3],
             emissive_intensity: 0.0,
             alpha: 1.0,
+            double_sided: false,
+            alpha_cutoff: None,
         }
     }
 }
@@ -68,6 +80,11 @@ impl SurfaceValues {
         }
         if self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0) {
             flags |= crate::FLAG_EMITS;
+        }
+        // `alpha_cutoff` is not applied here: a scalar surface has no texture to cut by.
+        // A graph's row applies it over the graph's base colour texture.
+        if self.double_sided {
+            flags |= crate::FLAG_DOUBLE_SIDED;
         }
         GpuMaterial {
             base_color: [
@@ -123,6 +140,7 @@ impl SurfaceMaterialDocument {
             emissive: self.emissive_color,
             emissive_intensity: self.emissive_intensity,
             alpha: self.alpha,
+            ..SurfaceValues::default()
         }
     }
 }
@@ -153,13 +171,18 @@ impl From<SurfaceValues> for SurfaceMaterialDocument {
 /// ([`crate::MaterialTextureData`]) its row reads when it carries
 /// [`crate::FLAG_TEXTURE_DATA`]. Whoever writes the row writes the data
 /// beside it, at the same row index of [`crate::MATERIAL_TEXTURE_DATA`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ResolvedMaterial {
     pub row: GpuMaterial,
     pub material_class: u32,
     pub graph_hash: u64,
     /// `Some` exactly when `row` carries [`crate::FLAG_TEXTURE_DATA`].
     pub texture_data: Option<crate::MaterialTextureData>,
+    /// A graph material's textures, one handle per texture it samples in its
+    /// own order (empty for any other material). Whoever writes the row stores
+    /// the list in [`crate::MATERIAL_GRAPH_TEXTURES`] and its start in
+    /// `texture_data`.
+    pub graph_textures: Vec<u32>,
 }
 
 impl ResolvedMaterial {
@@ -170,6 +193,7 @@ impl ResolvedMaterial {
             material_class: crate::MATERIAL_CLASS_DEFAULT,
             graph_hash: 0,
             texture_data: None,
+            graph_textures: Vec::new(),
         }
     }
 }
@@ -190,6 +214,10 @@ pub trait MaterialAsset: Send + Sync {
         fallback: &SurfaceValues,
     ) -> Result<ResolvedMaterial, String>;
 
+    /// What the material's appearance is made of, for derived data that has
+    /// to be redone when it changes (a mesh impostor's atlas).
+    fn inputs(&self) -> MaterialInputs;
+
     /// Whether the material reads the frame clock (its surface animates).
     fn reads_time(&self) -> bool {
         false
@@ -204,6 +232,15 @@ pub trait MaterialAsset: Send + Sync {
     fn held_bytes(&self) -> usize {
         0
     }
+}
+
+/// See [`MaterialAsset::inputs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaterialInputs {
+    /// The material itself, the same on every machine.
+    pub definition: Vec<u8>,
+    /// The image files it samples, whose contents are part of it.
+    pub files: Vec<std::path::PathBuf>,
 }
 
 /// The payload of a [`MATERIAL_ASSET_KIND`] asset, as the plugin's loader
@@ -234,6 +271,12 @@ mod tests {
     }
 
     #[test]
+    fn a_two_sided_surface_row_is_double_sided() {
+        let leaf = SurfaceValues { double_sided: true, ..Default::default() };
+        assert_eq!(leaf.row([GpuMaterial::NO_TEXTURE; 5]).flags, crate::FLAG_DOUBLE_SIDED);
+    }
+
+    #[test]
     fn a_document_round_trips_its_values() {
         let values = SurfaceValues {
             base_color: [0.1, 0.2, 0.3, 1.0],
@@ -242,6 +285,7 @@ mod tests {
             emissive: [1.0, 0.5, 0.0],
             emissive_intensity: 3.0,
             alpha: 1.0,
+            ..Default::default()
         };
         let document = SurfaceMaterialDocument::from(values);
         assert_eq!(document.version, 1);

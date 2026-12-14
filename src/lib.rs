@@ -29,6 +29,8 @@
 // the plugin; a project enables it or not (`pulsar_plugins`).
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
+mod texture_demand;
+
 /// Everything the plugin registers (runtime always, editor with the `editor`
 /// feature).
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {

@@ -58,6 +58,20 @@ and a hit's share. A reader that must not resolve an instance (a ray-traced
 scene's projection) reads its mirrored row and key with
 `instance::resolved_row` / `resolved_key`.
 
+### Evaluating materials at points
+
+`helio_mats::compute` is the one way anything outside the raster drawers
+evaluates a material class or graph. A user writes a kernel
+(`MaterialKernel`): WGSL that takes its point from `material_dispatch_point`,
+calls the evaluator and stores what it wants, and WGSL that says which
+program each point names. The module owns the rest: the program list
+(`MaterialPrograms`), compiles off the frame, the sort by program
+(`material_bins.wgsl`), the material bindings and the indirect dispatches
+(`MaterialDispatch`). A program that is not ready, or past
+`MAX_MATERIAL_BINS`, is evaluated by the table-driven one unless the user waits
+for it (`MaterialKernels::outstanding`). Its users are the meshes' ray hits
+and their impostor bake.
+
 ## Texture slots and their UV transforms
 
 A material row (`MaterialRow`, `"materials"`) names its textures by table
@@ -117,6 +131,36 @@ a slot on another set is read from set 0, with a warning at import.
 `tests/material_graph_rendering.rs` renders the node through the real
 template and both bindings against `TextureTransform::apply`, and checks the
 chained gradients of the lowering.
+
+### Parallax occlusion
+
+`parallax_occlusion_uv` (inputs `texture`, a height map, white high; `uv`;
+`depth`, the relief's depth in UV units, default 0.02) and
+`parallax_occlusion_blend_uv` (two height maps, `texture` and `texture_b`,
+mixed by `blend`, for a graph that blends two layers) give the UV at which
+the view ray meets the relief; a graph wires it into the `uv` of the samples
+it moves (`materials_component::graph_nodes`). The helper is
+`api/shaders/material_parallax.wgsl` (`helio_mats::parallax`); the template
+appends it only to a graph that calls it, so no other material's program
+changes.
+
+- **March.** A linear search from the top of the relief along the view in
+  tangent space, then one secant step between the last two samples. The
+  steps follow the shift on screen (half a step a pixel, at least 4, at most
+  the setting); under one pixel of shift there is no march at all and the
+  shift fades in over the next three, so distant ground pays nothing. The
+  view's cosine is clamped at 0.2, which bounds the shift at grazing angles.
+- **Reads.** Gradients are taken once, before the loop, from the
+  undisplaced UV (`dpdx`, which the explicit-gradient stages lower to the
+  chained `material_duv_*`), and every height read is a `textureSampleGrad`
+  of the table (`scene_texture_read_grad`), so the loop is uniform-safe and
+  compiles in every stage. The height maps are classed as data
+  (`TextureUse::Data`) and never fill a row's role. A diffuse-only consumer
+  (`MATERIAL_SURFACE_DIFFUSE`: GI bounces) skips the march.
+- **Setting.** `texture_sampling.parallax_steps` (Project Settings >
+  Parallax): `0` (off: the node returns its UV), `16`, `32`, `64` (default),
+  `128`, the cap on steps; written into the helper as a constant, so a
+  change rebuilds the programs as the other keys of `texture_sampling` do.
 
 ## Building and testing
 

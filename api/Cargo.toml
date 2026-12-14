@@ -26,6 +26,8 @@ helio-frame-api = { workspace = true }
 pulsar_scenedb = { workspace = true }
 # The engine state store the graph registry lives in (one per process, not one per library).
 engine_state = { workspace = true }
+# `project::residency`: whether the tiled read is needed.
+pulsar_settings = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 log = { workspace = true }
