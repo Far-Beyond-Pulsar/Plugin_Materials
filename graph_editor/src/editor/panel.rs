@@ -151,6 +151,10 @@ pub struct ShaderEditorPanel {
 
     // Details panel state
     pub(crate) pin_property_state: PropertyStateManager,
+    pub(crate) inline_pin: Option<(String, String)>,
+    pub(crate) inline_pin_state: ui_common::PropertyStateManager,
+    pub(crate) node_inspector: Option<ui_common::inspector::Inspector<Self>>,
+    pub(crate) inspected_node: Option<std::sync::Arc<graphy::NodeInstance>>,
     pub(crate) detail_inputs: std::collections::HashMap<String, Entity<InputState>>,
 
     // Shader model
@@ -340,6 +344,10 @@ impl ShaderEditorPanel {
             find_output_scrollbar_state: ScrollbarState::default(),
             undo_service: None,
             pin_property_state: PropertyStateManager::new(),
+            inline_pin: None,
+            inline_pin_state: ui_common::PropertyStateManager::new(),
+            node_inspector: None,
+            inspected_node: None,
             detail_inputs: std::collections::HashMap::new(),
             last_compiled: None,
             preview_mesh: MeshType::Sphere,
@@ -377,6 +385,9 @@ impl ShaderEditorPanel {
             history.mark_saved();
         }
         self.editing_comment = None;
+        self.inline_pin = None;
+        self.inline_pin_state.clear();
+        self.pin_property_state.clear();
         self.detail_inputs.clear();
         cx.notify();
     }
@@ -458,8 +469,17 @@ impl ShaderEditorPanel {
                 self.after_edit(cx);
             }
             CanvasEvent::Rejected(why) => tracing::warn!("graph edit rejected: {why}"),
-            CanvasEvent::SelectionChanged => cx.notify(),
-            CanvasEvent::ViewChanged => {}
+            CanvasEvent::SelectionChanged => {
+                self.inline_pin = None;
+                self.inline_pin_state.clear();
+                cx.notify();
+            }
+            CanvasEvent::ViewChanged => {
+                if self.inline_pin.take().is_some() {
+                    self.inline_pin_state.clear();
+                    cx.notify();
+                }
+            }
             CanvasEvent::Request(action) => self.on_canvas_request(action.clone(), window, cx),
             CanvasEvent::NodePicked {
                 definition,
@@ -471,6 +491,11 @@ impl ShaderEditorPanel {
 
     fn on_canvas_request(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
+            Action::EditPinWidget { node, pin } => {
+                self.inline_pin_state.clear();
+                self.inline_pin = Some((node, pin));
+                cx.notify();
+            }
             Action::CommentActivated(index) => self.start_comment_editing(index, window, cx),
             Action::ConnectionRefused(why) => tracing::debug!("connection refused: {why}"),
             _ => {}

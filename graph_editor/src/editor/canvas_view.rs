@@ -10,7 +10,7 @@ impl ShaderEditorPanel {
     /// The canvas of the document and the overlays over it.
     pub(crate) fn render_center(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = crate::theme::graph_theme(cx);
@@ -26,7 +26,45 @@ impl ShaderEditorPanel {
             .on_action(cx.listener(|editor, _: &plugin_editor_api::Redo, _, cx| editor.redo(cx)))
             .child(div().size_full().child(canvas))
             .child(self.render_comment_editor(cx))
+            .children(self.render_inline_pin_editor(window, cx))
             .into_any_element()
+    }
+
+    fn render_inline_pin_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (node_id, pin_id) = self.inline_pin.clone()?;
+        let canvas = self.canvas.read(cx);
+        if canvas.read_only() {
+            return None;
+        }
+        let scene = canvas.scene();
+        let node_index = scene.node_index(&node_id)?;
+        let pin_index = scene
+            .node(&node_id)?
+            .inputs
+            .iter()
+            .position(|pin| pin.id == pin_id && !pin.connected && !pin.hidden)?;
+        let rect = scene.widget_rect(node_index, pin_index)?;
+        let position = canvas.graph_to_window(rect.min);
+        let node = self.canvas.read(cx).graph().nodes.get(&node_id)?.clone();
+        let pin = node.inputs.get(pin_index)?;
+        let editor = crate::ui_components::properties::PropertiesRenderer::render_input_pin_row(
+            self, &node, pin, false, true, window, cx,
+        );
+        let panel = cx.weak_entity();
+        let close = move |_: &mut Window, cx: &mut App| {
+            let _ = panel.update(cx, |this, cx| {
+                this.inline_pin = None;
+                this.inline_pin_state.clear();
+                cx.notify();
+            });
+        };
+        Some(ui_common::inspector::pin_editor_overlay(
+            position, editor, close, cx,
+        ))
     }
 
     /// Title editor over the comment being renamed.

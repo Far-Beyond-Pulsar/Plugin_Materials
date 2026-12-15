@@ -106,6 +106,22 @@ pub struct ShaderPresenter {
 }
 
 impl Presenter for ShaderPresenter {
+    fn pin_widget(
+        &self,
+        node: &NodeInstance,
+        pin: &PinInstance,
+        side: PinSide,
+    ) -> Option<graphy_render::PinWidget> {
+        if side != PinSide::Input {
+            return None;
+        }
+        crate::ui_components::properties::shader_pin_editor_type(pin.data_type())?;
+        Some(graphy_render::PinWidget {
+            text: ui_common::inspector::pin_value_label(node.properties.get(&pin.id)),
+            width: 88.0,
+        })
+    }
+
     fn node(&self, node: &NodeInstance) -> NodePresentation {
         if node.is_reroute() {
             let mut p = NodePresentation::card("", rgba(0x8b, 0x8b, 0x8b, 1.0));

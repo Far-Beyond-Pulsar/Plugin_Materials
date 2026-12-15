@@ -1,8 +1,8 @@
 //! Workspace initialization and layout
 //!
 //! Handles setting up the docking workspace: the canvas in the centre, the
-//! compiler output and graph index on the left, the material preview over the
-//! details on the right.
+//! preview and graph tools on the left, and a full-height details inspector
+//! on the right.
 
 use gpui::*;
 use std::sync::Arc;
@@ -47,26 +47,24 @@ impl ShaderEditorPanel {
                 window,
                 cx,
             );
-            let left = DockItem::split(
-                Axis::Vertical,
-                vec![
-                    DockItem::tabs(vec![Arc::new(compiler)], None, &dock, window, cx),
-                    DockItem::tabs(vec![Arc::new(find)], None, &dock, window, cx),
-                ],
-                &dock,
-                window,
-                cx,
-            );
-            let right = DockItem::split(
+            let left = DockItem::split_with_sizes(
                 Axis::Vertical,
                 vec![
                     DockItem::tabs(vec![Arc::new(preview)], None, &dock, window, cx),
-                    DockItem::tabs(vec![Arc::new(properties)], None, &dock, window, cx),
+                    DockItem::tabs(
+                        vec![Arc::new(find), Arc::new(compiler)],
+                        None,
+                        &dock,
+                        window,
+                        cx,
+                    ),
                 ],
+                vec![Some(px(260.)), None],
                 &dock,
                 window,
                 cx,
             );
+            let right = DockItem::tabs(vec![Arc::new(properties)], None, &dock, window, cx);
             workspace.initialize(center, Some(left), Some(right), None, window, cx);
         });
 

@@ -6,7 +6,6 @@
 //! values (colours, textures, vectors), plain text for the basic WGSL types, and
 //! text fields for a node's other properties.
 
-use gpui::prelude::FluentBuilder;
 use gpui::*;
 use graphy::{DataType, NodeInstance, PinInstance};
 use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
@@ -15,6 +14,8 @@ use std::any::Any;
 use std::sync::Arc;
 use ui::input::{InputEvent, InputState, TextInput};
 use ui::{h_flex, v_flex, ActiveTheme as _, IconName, StyledExt};
+use ui_common::inspector::{Inspector, InspectorRow};
+use ui_common::inspector_model::{CardDesc, PropDesc};
 use ui_common::reflected_properties_panel::rgba_to_hsla;
 
 use crate::definitions::NodeDefinitions;
@@ -38,6 +39,12 @@ impl PropertiesRenderer {
                 selection.comments.iter().copied().collect::<Vec<_>>(),
             )
         };
+        if let ([id], []) = (nodes.as_slice(), comments.as_slice()) {
+            let node = panel.canvas.read(cx).graph().nodes.get(id).cloned();
+            if let Some(node) = node {
+                return Self::render_node(panel, node, window, cx);
+            }
+        }
         let count = nodes.len() + comments.len();
         let content = Self::render_properties_content(panel, &nodes, &comments, window, cx);
         v_flex()
@@ -86,6 +93,7 @@ impl PropertiesRenderer {
                     .scrollable(Axis::Vertical)
                     .child(content),
             )
+            .into_any_element()
     }
 
     fn render_properties_content(
@@ -96,14 +104,7 @@ impl PropertiesRenderer {
         cx: &mut Context<ShaderEditorPanel>,
     ) -> AnyElement {
         match (nodes, comments) {
-            ([id], []) => {
-                let node = panel.canvas.read(cx).graph().nodes.get(id).cloned();
-                match node {
-                    Some(node) => Self::render_node(panel, &node, window, cx),
-                    // Stale selection pointing at a node that no longer exists.
-                    None => Self::render_empty_state(cx),
-                }
-            }
+            ([_], []) => Self::render_empty_state(cx),
             ([], [index]) => Self::render_comment(panel, *index, window, cx),
             ([], []) => Self::render_empty_state(cx),
             (nodes, comments) => {
@@ -158,117 +159,133 @@ impl PropertiesRenderer {
 
     fn render_node(
         panel: &mut ShaderEditorPanel,
-        node: &NodeInstance,
+        node: NodeInstance,
         window: &mut Window,
         cx: &mut Context<ShaderEditorPanel>,
     ) -> AnyElement {
         let definitions = NodeDefinitions::load();
-        let definition = definitions.get_node_definition(&node.node_type);
-        let title = definition.map_or_else(|| node.node_type.replace('_', " "), |d| d.name.clone());
-        let category = definitions
-            .get_category_for_node(&node.node_type)
-            .map_or("Node".to_string(), |c| c.name.clone());
-        let (x, y) = (node.position.x, node.position.y);
-
-        let pin_ids: Vec<&str> = node.inputs.iter().map(|p| p.id.as_str()).collect();
-        let mut other_properties: Vec<(String, Value)> = node
+        let title = definitions
+            .get_node_definition(&node.node_type)
+            .map_or_else(|| format_property_name(&node.node_type), |d| d.name.clone());
+        let mut fields = Vec::new();
+        fields.extend(node.inputs.iter().map(|pin| {
+            PropDesc::graph_field(
+                &pin.id,
+                format_property_name(&pin.pin.name),
+                "Inputs",
+                0,
+                false,
+            )
+        }));
+        fields.extend(node.outputs.iter().map(|pin| {
+            PropDesc::graph_field(
+                &pin.id,
+                format_property_name(&pin.pin.name),
+                "Outputs",
+                1,
+                true,
+            )
+        }));
+        let inputs: std::collections::HashSet<_> = node.inputs.iter().map(|pin| &pin.id).collect();
+        let mut keys: Vec<_> = node
             .properties
-            .iter()
-            .filter(|(key, _)| !pin_ids.contains(&key.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .keys()
+            .filter(|key| !inputs.contains(key))
             .collect();
-        other_properties.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let connected_inputs: Vec<String> = panel
-            .canvas
-            .read(cx)
-            .graph()
-            .connections
-            .iter()
-            .filter(|c| c.target_node == node.id)
-            .map(|c| c.target_pin.clone())
-            .collect();
-
-        let mut input_rows = Vec::new();
-        for pin in &node.inputs {
-            let connected = connected_inputs.contains(&pin.id);
-            input_rows.push(Self::render_input_pin_row(
-                panel, node, pin, connected, window, cx,
-            ));
-        }
-        let mut property_rows = Vec::new();
-        for (key, value) in &other_properties {
-            property_rows.push(Self::render_property_field(
-                panel, node, key, value, window, cx,
-            ));
-        }
-
-        v_flex()
-            .gap_4()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_bold()
-                            .text_color(cx.theme().foreground)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .bg(cx.theme().primary.opacity(0.15))
-                            .border_1()
-                            .border_color(cx.theme().primary.opacity(0.3))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().primary)
-                            .child(format!("{category} Node")),
-                    ),
+        keys.sort_unstable();
+        fields.extend(keys.into_iter().map(|key| {
+            PropDesc::graph_field(key, format_property_name(key), "Properties", 2, false)
+        }));
+        fields.extend(
+            ["Node ID", "Type", "Position"]
+                .map(|label| PropDesc::graph_field(label, label, "Node Info", 3, true)),
+        );
+        let card = CardDesc {
+            key: node.node_type.clone(),
+            title,
+            props: fields,
+            custom: false,
+            note: None,
+        };
+        panel.inspected_node = Some(Arc::new(node));
+        let inspector = panel.node_inspector.get_or_insert_with(|| {
+            Inspector::new(
+                "shader-node-details",
+                "Search node properties…",
+                0,
+                |this: &mut ShaderEditorPanel| {
+                    this.node_inspector
+                        .as_mut()
+                        .expect("node inspector initialized")
+                },
+                window,
+                cx,
             )
-            .when(!input_rows.is_empty(), |el| {
-                el.child(Self::render_separator(cx)).child(
-                    v_flex()
-                        .gap_3()
-                        .child(Self::render_section_header("Inputs", cx))
-                        .child(v_flex().gap_1p5().children(input_rows)),
-                )
-            })
-            .when(!node.outputs.is_empty(), |el| {
-                el.child(Self::render_separator(cx)).child(
-                    v_flex()
-                        .gap_3()
-                        .child(Self::render_section_header("Outputs", cx))
-                        .child(v_flex().gap_1p5().children(
-                            node.outputs.iter().map(|pin| Self::render_pin_row(pin, cx)),
-                        )),
-                )
-            })
-            .when(!property_rows.is_empty(), |el| {
-                el.child(Self::render_separator(cx)).child(
-                    v_flex()
-                        .gap_3()
-                        .child(Self::render_section_header("Properties", cx))
-                        .child(v_flex().gap_3().children(property_rows)),
-                )
-            })
-            .child(Self::render_separator(cx))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(Self::render_section_header("Node Info", cx))
-                    .child(Self::render_info_row("Node ID", &node.id, cx))
-                    .child(Self::render_info_row("Type", &node.node_type, cx))
-                    .child(Self::render_info_row(
-                        "Position",
-                        &format!("({x:.0}, {y:.0})"),
-                        cx,
-                    )),
-            )
-            .into_any_element()
+        });
+        inspector.set_cards(vec![card]);
+        inspector.render(Self::render_inspector_row, cx)
+    }
+
+    fn render_inspector_row(
+        panel: &mut ShaderEditorPanel,
+        row: InspectorRow,
+        window: &mut Window,
+        cx: &mut Context<ShaderEditorPanel>,
+    ) -> AnyElement {
+        let InspectorRow::Property { card, prop } = row else {
+            return div().into_any_element();
+        };
+        let Some(node) = panel.inspected_node.clone() else {
+            return div().into_any_element();
+        };
+        let Some(field) = panel
+            .node_inspector
+            .as_ref()
+            .and_then(|i| i.card(card))
+            .and_then(|c| c.props.get(prop))
+            .cloned()
+        else {
+            return div().into_any_element();
+        };
+        let element = match field.category.as_deref() {
+            Some("Inputs") => node
+                .inputs
+                .iter()
+                .find(|pin| pin.id == field.name)
+                .map(|pin| {
+                    let connected = panel
+                        .canvas
+                        .read(cx)
+                        .graph()
+                        .connections
+                        .iter()
+                        .any(|c| c.target_node == node.id && c.target_pin == pin.id);
+                    Self::render_input_pin_row(panel, &node, pin, connected, false, window, cx)
+                }),
+            Some("Outputs") => node
+                .outputs
+                .iter()
+                .find(|pin| pin.id == field.name)
+                .map(|pin| Self::render_pin_row(pin, cx).into_any_element()),
+            Some("Properties") => node.properties.get(&field.name).map(|value| {
+                Self::render_property_field(panel, &node, &field.name, value, window, cx)
+            }),
+            Some("Node Info") => {
+                let value = match field.name.as_str() {
+                    "Node ID" => node.id.clone(),
+                    "Type" => node.node_type.clone(),
+                    _ => format!("({:.0}, {:.0})", node.position.x, node.position.y),
+                };
+                Some(Self::render_info_row(&field.display_name, &value, cx).into_any_element())
+            }
+            _ => None,
+        };
+        let element = element.unwrap_or_else(|| div().into_any_element());
+        panel
+            .node_inspector
+            .as_ref()
+            .expect("node inspector initialized")
+            .wrap_row(card, prop, element, cx)
     }
 
     fn render_comment(
@@ -447,22 +464,23 @@ impl PropertiesRenderer {
     /// An input pin with the control that edits its default value, unless a wire
     /// feeds it. Reflected types get their registered widget (colour picker,
     /// texture slot, vector fields); the basic WGSL types get a text field.
-    fn render_input_pin_row(
+    pub(crate) fn render_input_pin_row(
         panel: &mut ShaderEditorPanel,
         node: &NodeInstance,
         pin: &PinInstance,
         connected: bool,
+        inline: bool,
         window: &mut Window,
         cx: &mut Context<ShaderEditorPanel>,
     ) -> AnyElement {
         let row = Self::render_pin_row(pin, cx);
-        if connected {
+        if connected || panel.canvas.read(cx).read_only() {
             return row.into_any_element();
         }
         let ty = pin.data_type();
         let name = type_name(ty);
 
-        let Some(type_info) = runtime_type(ty) else {
+        let Some(type_info) = shader_pin_editor_type(ty) else {
             if !matches!(
                 name,
                 "f32"
@@ -493,11 +511,11 @@ impl PropertiesRenderer {
                 window,
                 cx,
             );
-            return h_flex()
-                .gap_1()
-                .child(row)
-                .child(TextInput::new(&input))
-                .into_any_element();
+            return pulsar_reflection::prims::style::property_row(
+                &format_property_name(&pin.pin.name),
+                TextInput::new(&input).w_full(),
+                cx,
+            );
         };
 
         let state_key = format!("{}#{}", node.id, pin.id);
@@ -524,12 +542,16 @@ impl PropertiesRenderer {
         );
 
         let widget = ui_common::render_property_row_runtime(
-            &mut panel.pin_property_state,
+            if inline {
+                &mut panel.inline_pin_state
+            } else {
+                &mut panel.pin_property_state
+            },
             "node-input",
             &state_key,
+            &node.node_type,
             &format_property_name(&pin.pin.name),
             &pin.id,
-            &pin.pin.name,
             type_info,
             current_any.as_ref(),
             write_back,
@@ -537,11 +559,7 @@ impl PropertiesRenderer {
             cx,
         );
 
-        v_flex()
-            .gap_1p5()
-            .child(row)
-            .child(widget)
-            .into_any_element()
+        widget
     }
 
     fn render_pin_row(pin: &PinInstance, cx: &mut Context<ShaderEditorPanel>) -> impl IntoElement {
@@ -563,40 +581,31 @@ impl PropertiesRenderer {
             pin.pin.name.clone()
         };
 
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .px_3()
-            .py_2()
-            .rounded(px(4.0))
-            .hover(|style| style.bg(cx.theme().muted.opacity(0.1)))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(8.0)).rounded_full().bg(badge_color))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .child(name),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .bg(badge_color.opacity(0.15))
-                    .border_1()
-                    .border_color(badge_color.opacity(0.4))
-                    .text_xs()
-                    .font_family("JetBrainsMono-Regular")
-                    .text_color(badge_color)
-                    .child(type_label),
-            )
+        use pulsar_reflection::prims::style;
+        let name = name;
+        style::property_row(
+            &name,
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(badge_color)
+                        .flex_none(),
+                )
+                .child(
+                    style::mono()
+                        .text_color(cx.theme().muted_foreground)
+                        .min_w_0()
+                        .truncate()
+                        .child(type_label),
+                ),
+            cx,
+        )
     }
 
     /// A property of the node that is not a pin default (a constant's value).
@@ -622,17 +631,11 @@ impl PropertiesRenderer {
             window,
             cx,
         );
-        v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format_property_name(key)),
-            )
-            .child(div().w_full().child(TextInput::new(&input)))
-            .into_any_element()
+        pulsar_reflection::prims::style::property_row(
+            &format_property_name(key),
+            TextInput::new(&input).w_full(),
+            cx,
+        )
     }
 
     fn render_info_row(
@@ -640,44 +643,37 @@ impl PropertiesRenderer {
         value: &str,
         cx: &mut Context<ShaderEditorPanel>,
     ) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .px_3()
-            .py_2()
-            .rounded(px(4.0))
-            .hover(|style| style.bg(cx.theme().muted.opacity(0.1)))
-            .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.to_string()),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .bg(cx.theme().muted.opacity(0.2))
-                    .text_xs()
-                    .font_family("JetBrainsMono-Regular")
-                    .text_color(cx.theme().foreground)
-                    .child(value.to_string()),
-            )
+        use pulsar_reflection::prims::style;
+        style::property_row(
+            label,
+            style::mono()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(value.to_owned()),
+            cx,
+        )
     }
 }
 
 /// The registered reflection info for a pin's type, for pins whose value is
 /// edited with a reflected widget. `None` for execution, wildcard and the basic
 /// WGSL types the registry does not know.
-fn runtime_type(ty: &DataType) -> Option<&'static pulsar_reflection::RuntimeTypeInfo> {
+pub(crate) fn shader_pin_editor_type(
+    ty: &DataType,
+) -> Option<&'static pulsar_reflection::RuntimeTypeInfo> {
     let name = type_name(ty);
     if ty.is_execution() || matches!(name, "?" | "_") || name.len() == 1 {
         return None;
     }
-    RUNTIME_TYPE_REGISTRY.get_by_name(name)
+    let name = match name {
+        "int" => "i32",
+        "uint" => "u32",
+        other => other,
+    };
+    RUNTIME_TYPE_REGISTRY
+        .get_by_name(name)
+        .filter(|ty| ui_common::property_editor_registry::PROPERTY_EDITOR_REGISTRY.has(ty.type_id))
 }
 
 /// A property value as the text field shows it.
