@@ -1,3 +1,4 @@
+//!use helio_prelude
 // Material evaluation in WGSL (helio-mats `MATERIAL_SURFACE_SNIPPET`,
 // `//!use material_surface`): what a drawer of any kind calls to shade a
 // point of its surface with a material. Use it with `//!use material_row`,
@@ -185,14 +186,8 @@ fn material_detail_normal(n: vec3<f32>, detail: vec4<f32>, strength: f32) -> vec
     return normalize(frame[2] + (frame[0] * d.x + frame[1] * d.y) * strength);
 }
 
-// PCG hash (Jarzynski and Olano 2020) and the value in [0, 1) it makes.
-fn material_hash(v: u32) -> u32 {
-    let s = v * 747796405u + 2891336453u;
-    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
-}
 fn material_hash_unit(v: u32) -> f32 {
-    return f32(material_hash(v) >> 8u) * (1.0 / 16777216.0);
+    return f32(helio_pcg(v) >> 8u) * (1.0 / 16777216.0);
 }
 
 // Value noise in [0, 1] on the integer lattice (hashed corners, smooth blend).
