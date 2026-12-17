@@ -21,7 +21,10 @@ use graphy_render::{
 use serde_json::Value;
 
 use crate::definitions::{NodeDefinition, NodeDefinitions};
-use crate::previews::{PinPreviews, PREVIEW_MIN_WIDTH, PREVIEW_ROW_H};
+use crate::previews::{
+    texture_input_value, PinPreviews, PREVIEW_MIN_WIDTH, PREVIEW_ROW_H, TEXTURE_INPUT_PREVIEW_ROW_H,
+    TEXTURE_INPUT_SLOT,
+};
 use crate::types::{is_texture_previewable, pin_color, resolver};
 
 /// `#RRGGBB` to a canvas colour.
@@ -115,9 +118,10 @@ impl Presenter for ShaderPresenter {
         if side != PinSide::Input {
             return None;
         }
-        crate::ui_components::properties::shader_pin_editor_type(pin.data_type())?;
+        let editor_type =
+            crate::ui_components::properties::shader_pin_editor_type(pin.data_type())?;
         Some(graphy_render::PinWidget {
-            text: ui_common::inspector::pin_value_label(node.properties.get(&pin.id)),
+            text: ui_common::inspector::pin_value_label(node.properties.get(&pin.id), editor_type),
             width: 88.0,
         })
     }
@@ -140,6 +144,17 @@ impl Presenter for ShaderPresenter {
             .unwrap_or_else(|| category_accent(&node.node_type));
         let mut presentation = NodePresentation::card(title, accent);
         presentation.subtitle = None;
+        for (index, pin) in node.inputs.iter().enumerate() {
+            if texture_input_value(node, pin).is_some() {
+                presentation.extra_rows.push(ExtraRow {
+                    position: RowPosition::AfterUnconnectedInput(index),
+                    slot: TEXTURE_INPUT_SLOT + index as u32,
+                    height: TEXTURE_INPUT_PREVIEW_ROW_H,
+                    min_width: 0.0,
+                    width: Some(TEXTURE_INPUT_PREVIEW_ROW_H),
+                });
+            }
+        }
 
         // Variable-height rows: each previewable output gets a row under its pin.
         if self.previews_enabled.load(Ordering::Relaxed) {
@@ -150,6 +165,7 @@ impl Presenter for ShaderPresenter {
                         slot: index as u32,
                         height: PREVIEW_ROW_H,
                         min_width: PREVIEW_MIN_WIDTH,
+                        width: None,
                     });
                 }
             }
@@ -293,6 +309,65 @@ mod tests {
         assert!(node.is_reroute());
         assert_eq!(node.inputs[0].id, "input");
         assert_eq!(node.outputs[0].id, "output");
+    }
+
+    #[test]
+    fn assigned_texture_preview_moves_the_following_pin_until_wired() {
+        use graphy::{ChangeSet, Connection, ConnectionType, GraphChange};
+        use graphy_render::{FixedAdvance, Rect, Scene, Vec2};
+
+        let profile = profile();
+        let mut graph = graphy::GraphDescription::new("g");
+        let mut sample = NodeInstance::new("sample", "sample_texture", Position::new(0., 0.));
+        sample.add_input_pin("texture", DataType::typed("TextureSrc"));
+        sample.add_input_pin("uv", DataType::typed("vec2<f32>"));
+        sample
+            .properties
+            .insert("texture".into(), serde_json::json!("assets/test.png"));
+        graph.add_node(sample);
+        let mut source = NodeInstance::new("source", "x", Position::new(-250., 0.));
+        source.add_output_pin("texture", DataType::typed("TextureSrc"));
+        graph.add_node(source);
+
+        let mut scene = Scene::new(LayoutMetrics::default());
+        let measure = FixedAdvance::default();
+        scene.rebuild(&graph, profile.presenter(), &measure);
+        let visible = Rect::around(Vec2::new(0., 0.), 1000.);
+        let preview = scene.slot_rects(visible)[0].rect;
+        assert_eq!(
+            preview.height(),
+            TEXTURE_INPUT_PREVIEW_ROW_H - LayoutMetrics::default().pin_inset
+        );
+        let uv_y = |scene: &Scene| {
+            scene
+                .node("sample")
+                .unwrap()
+                .pin_pos(PinSide::Input, 1)
+                .unwrap()
+                .y
+        };
+        assert_eq!(preview.width(), preview.height());
+        let expanded_y = uv_y(&scene);
+        assert!(expanded_y > preview.max.y);
+
+        let connection = Connection::new(
+            "source",
+            "texture",
+            "sample",
+            "texture",
+            ConnectionType::Data,
+        );
+        graph.add_connection(connection.clone());
+        scene.apply_changes(
+            &graph,
+            &ChangeSet {
+                changes: vec![GraphChange::ConnectionAdded(connection)],
+            },
+            profile.presenter(),
+            &measure,
+        );
+        assert!(scene.slot_rects(visible).is_empty());
+        assert!(uv_y(&scene) < expanded_y);
     }
 
     /// Previews are off by default: a colour output is an ordinary pin row. Turned

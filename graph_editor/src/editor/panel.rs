@@ -475,8 +475,7 @@ impl ShaderEditorPanel {
                 cx.notify();
             }
             CanvasEvent::ViewChanged => {
-                if self.inline_pin.take().is_some() {
-                    self.inline_pin_state.clear();
+                if self.inline_pin.is_some() {
                     cx.notify();
                 }
             }

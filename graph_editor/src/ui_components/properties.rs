@@ -473,6 +473,11 @@ impl PropertiesRenderer {
         window: &mut Window,
         cx: &mut Context<ShaderEditorPanel>,
     ) -> AnyElement {
+        let label = if inline {
+            String::new()
+        } else {
+            format_property_name(&pin.pin.name)
+        };
         let row = Self::render_pin_row(pin, cx);
         if connected || panel.canvas.read(cx).read_only() {
             return row.into_any_element();
@@ -512,14 +517,18 @@ impl PropertiesRenderer {
                 cx,
             );
             return pulsar_reflection::prims::style::property_row(
-                &format_property_name(&pin.pin.name),
+                &label,
                 TextInput::new(&input).w_full(),
                 cx,
             );
         };
 
         let state_key = format!("{}#{}", node.id, pin.id);
-        let current_json = node.properties.get(&pin.id).cloned().unwrap_or(Value::Null);
+        let current_json = node
+            .properties
+            .get(&pin.id)
+            .map(|value| ui_common::inspector::normalize_pin_value(value, type_info).into_owned())
+            .unwrap_or(Value::Null);
         let current_any: Box<dyn Any> = if current_json.is_null() {
             Box::new(())
         } else {
@@ -550,7 +559,7 @@ impl PropertiesRenderer {
             "node-input",
             &state_key,
             &node.node_type,
-            &format_property_name(&pin.pin.name),
+            &label,
             &pin.id,
             type_info,
             current_any.as_ref(),

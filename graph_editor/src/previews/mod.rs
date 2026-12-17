@@ -12,7 +12,7 @@ pub mod renderer;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
@@ -34,6 +34,25 @@ use renderer::PinPreviewRenderer;
 pub const PREVIEW_ROW_H: f32 = 56.0;
 /// Narrowest card that shows a preview comfortably, in graph units.
 pub const PREVIEW_MIN_WIDTH: f32 = 220.0;
+pub const TEXTURE_INPUT_PREVIEW_ROW_H: f32 = 48.0;
+pub const TEXTURE_INPUT_SLOT: u32 = 1 << 31;
+const TEXTURE_THUMBNAIL_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct TextureThumbnails {
+    images: HashMap<String, Option<Arc<RenderImage>>>,
+    order: VecDeque<String>,
+}
+
+pub(crate) fn texture_input_value<'a>(
+    node: &'a graphy::NodeInstance,
+    pin: &graphy::PinInstance,
+) -> Option<&'a str> {
+    (type_name(pin.data_type()) == "TextureSrc")
+        .then(|| node.properties.get(&pin.id)?.as_str())
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+}
 /// Edge of the preview's backing texture, in texels.
 const PIN_PREVIEW_TEXELS: u32 = 96;
 /// Quiet period after the last graph edit before a preview rebuilds, so dragging
@@ -114,6 +133,7 @@ pub struct PinPreviews {
     editor: RefCell<Option<WeakEntity<ShaderEditorPanel>>>,
     views: RefCell<HashMap<(String, u32), Entity<PinPreview>>>,
     errors: Rc<RefCell<HashMap<(String, u32), PinPreviewError>>>,
+    texture_thumbnails: Rc<RefCell<TextureThumbnails>>,
 }
 
 impl PinPreviews {
@@ -124,6 +144,7 @@ impl PinPreviews {
             editor: RefCell::new(None),
             views: RefCell::new(HashMap::new()),
             errors: Rc::new(RefCell::new(HashMap::new())),
+            texture_thumbnails: Default::default(),
         }
     }
 
@@ -170,6 +191,11 @@ impl PinPreviews {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if let Some(index) = slot.checked_sub(TEXTURE_INPUT_SLOT) {
+            let node = graph.nodes.get(node)?;
+            let value = texture_input_value(node, node.inputs.get(index as usize)?)?;
+            return self.texture_slot(value, cx);
+        }
         if !self.enabled() {
             return None;
         }
@@ -197,6 +223,73 @@ impl PinPreviews {
         let view = cx.new(|_| PinPreview::new(key.clone(), canvas, editor, errors));
         self.views.borrow_mut().insert(key, view.clone());
         Some(view.into_any_element())
+    }
+
+    fn texture_slot(&self, value: &str, cx: &mut App) -> Option<AnyElement> {
+        let mut cache = self.texture_thumbnails.borrow_mut();
+        if let Some(image) = cache.images.get(value) {
+            return image.clone().map(|image| {
+                div()
+                    .size_full()
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Render(image))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element()
+            });
+        }
+        let canvas = self.canvas.borrow().clone()?;
+        let root = std::path::PathBuf::from(engine_state::get_project_path()?);
+        if cache.images.len() >= TEXTURE_THUMBNAIL_LIMIT {
+            if let Some(old) = cache.order.pop_front() {
+                cache.images.remove(&old);
+            }
+        }
+        cache.order.push_back(value.to_owned());
+        cache.images.insert(value.to_owned(), None);
+        drop(cache);
+        let value = value.to_owned();
+        let cache = self.texture_thumbnails.clone();
+        cx.spawn(async move |cx| {
+            let resolve_root = root.clone();
+            let resolve_value = value.clone();
+            let path = smol::unblock(move || {
+                if let Some(reference) = pulsar_reflection::TextureRef::parse(&resolve_value) {
+                    return ui_common::AssetPicker::resolve_asset_ref_path(
+                        &resolve_root,
+                        &reference,
+                    );
+                }
+                Some(if engine_fs::is_cloud_path(&resolve_root) {
+                    engine_fs::cloud_join(&resolve_root.to_string_lossy(), &resolve_value).into()
+                } else {
+                    resolve_root.join(&resolve_value)
+                })
+            })
+            .await;
+            let Some(path) = path else {
+                return;
+            };
+            let (tx, rx) = smol::channel::bounded(1);
+            ui_common::thumbnails::service().request(path, root, move |rgba| {
+                let _ = tx.try_send(rgba);
+            });
+            let Ok(Some(rgba)) = rx.recv().await else {
+                return;
+            };
+            let image = Arc::new(RenderImage::new([image::Frame::new((*rgba).clone())]));
+            let _ = cx.update(|cx| {
+                if let Some(entry) = cache.borrow_mut().images.get_mut(&value) {
+                    *entry = Some(image);
+                }
+                let _ = canvas.update(cx, |_, cx| cx.notify());
+            });
+        })
+        .detach();
+        None
     }
 }
 
@@ -485,7 +578,7 @@ impl Render for PinPreview {
                 div()
                     .relative()
                     .h_full()
-                    .aspect_ratio(1.0)
+                    .aspect_square()
                     .rounded(px(3.0))
                     .overflow_hidden()
                     .child(display)
