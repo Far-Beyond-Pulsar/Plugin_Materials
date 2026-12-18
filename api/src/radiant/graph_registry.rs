@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{OnceLock, RwLock};
 
 const MAX_GRAPH_SNIPPETS: usize = 4096;
 
@@ -62,9 +61,10 @@ impl RadiantGraphRegistry {
 /// plugin library links its own copy of this crate, and a static would give the
 /// materials library one registry (the graphs it compiles) and the mesh
 /// library's G-buffer pass another, empty one, so every graph material drew as
-/// the default. Without an engine (tests, standalone hosts) the copy's own
-/// registry answers.
-static OWN_GRAPHS: OnceLock<RwLock<RadiantGraphRegistry>> = OnceLock::new();
+/// the default ([`engine_state::shared_store`]).
+fn shared_graphs() -> engine_state::resource::ResourceHandle<RadiantGraphRegistry> {
+    engine_state::shared_store().get_or_init()
+}
 
 impl Default for RadiantGraphRegistry {
     fn default() -> Self {
@@ -72,24 +72,12 @@ impl Default for RadiantGraphRegistry {
     }
 }
 
-fn shared_graphs() -> Option<engine_state::resource::ResourceHandle<RadiantGraphRegistry>> {
-    engine_state::EngineContext::global().map(|context| context.store.get_or_init())
-}
-
 /// Register graph WGSL for render rows that reference `graph_hash`.
 pub fn register_graph_source(graph_hash: u64, wgsl_snippet: String) {
     if graph_hash == 0 {
         return;
     }
-    match shared_graphs() {
-        Some(shared) => shared.update(|registry| registry.register(graph_hash, wgsl_snippet)),
-        None => {
-            let own = OWN_GRAPHS.get_or_init(|| RwLock::new(RadiantGraphRegistry::new()));
-            if let Ok(mut registry) = own.write() {
-                registry.register(graph_hash, wgsl_snippet);
-            }
-        }
-    }
+    shared_graphs().update(|registry| registry.register(graph_hash, wgsl_snippet));
 }
 
 /// Clone a graph snippet so a render pass can compile it without holding the
@@ -98,13 +86,5 @@ pub fn graph_source(graph_hash: u64) -> Option<String> {
     if graph_hash == 0 {
         return None;
     }
-    match shared_graphs() {
-        Some(shared) => shared.read().get(graph_hash).map(str::to_owned),
-        None => OWN_GRAPHS
-            .get()?
-            .read()
-            .ok()?
-            .get(graph_hash)
-            .map(str::to_owned),
-    }
+    shared_graphs().read().get(graph_hash).map(str::to_owned)
 }

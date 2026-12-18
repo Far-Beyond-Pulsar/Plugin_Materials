@@ -445,17 +445,43 @@ pub const fn frame_key<T>() -> helio_core::ResourceKey<T> {
 #[derive(Clone, Copy)]
 pub struct FeedbackFrame<'a> {
     drawn: &'a std::sync::atomic::AtomicU64,
+    /// Whether the table's layout mismatch has been logged.
+    mismatch_logged: &'a std::sync::atomic::AtomicBool,
     layout: FeedbackLayout,
 }
 
 impl<'a> FeedbackFrame<'a> {
-    pub(crate) fn new(drawn: &'a std::sync::atomic::AtomicU64, layout: FeedbackLayout) -> Self {
-        Self { drawn, layout }
+    pub(crate) fn new(
+        drawn: &'a std::sync::atomic::AtomicU64,
+        mismatch_logged: &'a std::sync::atomic::AtomicBool,
+        layout: FeedbackLayout,
+    ) -> Self {
+        Self {
+            drawn,
+            mismatch_logged,
+            layout,
+        }
     }
 
     /// A pass encoded draws this frame.
     pub fn note_drawn(&self) {
         self.drawn.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Log, once per table, that a pass drew at 1/`pass` of the frame.
+    fn log_mismatch(&self, pass: u32) {
+        if !self
+            .mismatch_logged
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let table = self.layout.divisor;
+            log::error!(
+                "a texture feedback pass drew at 1/{pass} of the frame while the texture feedback \
+                 settings ask for 1/{table}: its viewport and footprint do not match the guard, so \
+                 it measures wrong levels. A kind's pass takes the resolution from \
+                 `helio_mats::FeedbackLayout` (`BuildEnv::setting`)."
+            );
+        }
     }
 
     /// The layout the table was made with.
@@ -501,23 +527,12 @@ pub fn skips(registry: &helio_core::ResourceRegistry<'_>) -> bool {
 pub fn note_drawn_at(registry: &helio_core::ResourceRegistry<'_>, divisor: u32) {
     if let Some(frame) = registry.get::<FeedbackFrame<'_>>(frame_key()) {
         if frame.layout.divisor != divisor {
-            log_mismatch(frame.layout.divisor, divisor);
+            frame.log_mismatch(divisor);
         }
         frame.note_drawn();
     }
 }
 
-fn log_mismatch(table: u32, pass: u32) {
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        log::error!(
-            "a texture feedback pass drew at 1/{pass} of the frame while the texture feedback \
-             settings ask for 1/{table}: its viewport and footprint do not match the guard, so it \
-             measures wrong levels. A kind's pass takes the resolution from \
-             `helio_mats::FeedbackLayout` (`BuildEnv::setting`)."
-        );
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -886,7 +901,8 @@ mod tests {
         // pass registered, nothing to draw, a pipeline still compiling): not a
         // measurement.
         assert_eq!(port.measurements(), 0);
-        let frame = FeedbackFrame::new(&drawn, FeedbackLayout::default());
+        let logged = Default::default();
+        let frame = FeedbackFrame::new(&drawn, &logged, FeedbackLayout::default());
         frame.note_drawn();
         assert_eq!(port.measurements(), 1);
         frame.note_drawn();

@@ -299,6 +299,8 @@ pub struct MaterialTextureTable {
     written: crate::feedback::TextureFeedbackParams,
     /// Feedback passes that drew, counted for the host (see [`TextureDemandPort`]).
     drawn: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether a feedback pass drawing at another resolution has been logged.
+    mismatch_logged: std::sync::atomic::AtomicBool,
     /// One entry per slot; never resized, so the views' addresses are
     /// stable until an entry is replaced (then `view_refs` is rebuilt).
     slots: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
@@ -410,6 +412,7 @@ impl MaterialTextureTable {
                 Default::default(),
             ),
             drawn: port.map(TextureDemandPort::counter).unwrap_or_default(),
+            mismatch_logged: Default::default(),
             slots: vec![None; binding.max_textures],
             view_refs: Vec::with_capacity(binding.max_textures),
             partial: helio_core::texture_table_binds_partially(device.features()),
@@ -706,7 +709,7 @@ impl MaterialTextureTable {
     /// What the feedback passes of this frame count their draws in
     /// ([`crate::feedback::FeedbackFrame`]), published beside the table.
     pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame<'_> {
-        crate::feedback::FeedbackFrame::new(&self.drawn, self.layout)
+        crate::feedback::FeedbackFrame::new(&self.drawn, &self.mismatch_logged, self.layout)
     }
 
     /// The table as drawers bind it: every slot, or where the device binds
