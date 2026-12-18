@@ -172,8 +172,9 @@ fn input_text(graph: &GraphDescription, key: &str) -> Option<String> {
     })
 }
 
-/// The graph with its connections keyed by their ends, so that two people
-/// wiring different pins both keep their wire.
+/// The graph with its connections keyed by the pin that takes only one, so that
+/// two people wiring different pins both keep their wire, and of two wires into
+/// one pin the newer wins.
 fn graph_to_model(graph: &GraphDescription) -> Option<Value> {
     let mut model = serde_json::to_value(graph).ok()?;
     let mut connections = Map::new();
@@ -181,10 +182,7 @@ fn graph_to_model(graph: &GraphDescription) -> Option<Value> {
         // One string: a connection is never half one and half another.
         let text = serde_json::to_string(c).ok()?;
         connections.insert(
-            format!(
-                "{}|{}|{}|{}",
-                c.source_node, c.source_pin, c.target_node, c.target_pin
-            ),
+            c.slot_key(),
             Value::String(text),
         );
     }
@@ -228,10 +226,7 @@ fn graph_from_model(model: &Value, current: &GraphDescription) -> GraphDescripti
         .connections
         .iter()
         .filter_map(|c| {
-            wires.remove(&format!(
-                "{}|{}|{}|{}",
-                c.source_node, c.source_pin, c.target_node, c.target_pin
-            ))
+            wires.remove(&c.slot_key())
         })
         .collect();
     texts.extend(wires.into_iter().map(|(_, text)| text));
