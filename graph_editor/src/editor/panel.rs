@@ -170,6 +170,11 @@ pub struct ShaderEditorPanel {
     pub preview_rotation: (f32, f32),
 
     pub subscriptions: Vec<Subscription>,
+
+    /// Others' changes not yet saved here (they are not undo steps).
+    pub(crate) remote_dirty: bool,
+    /// Live sharing of the graph with others in the session.
+    pub(crate) share: ui::collab::ModelShare,
 }
 
 impl ShaderEditorPanel {
@@ -206,7 +211,8 @@ impl ShaderEditorPanel {
                     match result {
                         Ok(()) => {
                             panel.load_error = None;
-                            crate::upsert_ai_session(file_path, panel.graph_snapshot(cx));
+                            crate::upsert_ai_session(file_path.clone(), panel.graph_snapshot(cx));
+                            panel.serve_tool_edits(&file_path, window, cx);
                         }
                         Err(error) => {
                             tracing::error!("Failed to load shader: {error}");
@@ -220,6 +226,36 @@ impl ShaderEditorPanel {
         .detach();
 
         Ok(panel)
+    }
+
+    /// Answer the AI tools' reads and edits of this material on its canvas.
+    fn serve_tool_edits(&mut self, file: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = crate::ai_tools::register_live_editor(file);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(request) = requests.recv().await {
+                let answered = this.update(cx, |panel, cx| match request {
+                    crate::ai_tools::LiveRequest::Read(reply) => {
+                        let _ = reply.try_send(panel.graph_snapshot(cx));
+                    }
+                    crate::ai_tools::LiveRequest::Apply(after, reply) => {
+                        let result = panel.canvas.update(cx, |canvas, cx| {
+                            let commands = graphy::diff_commands(canvas.graph(), &after);
+                            if !commands.is_empty() {
+                                canvas
+                                    .apply("AI edit", &commands, cx)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            Ok(canvas.graph().clone())
+                        });
+                        let _ = reply.try_send(result);
+                    }
+                });
+                if answered.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Create a new shader editor for an engine library (virtual shader)
@@ -320,6 +356,13 @@ impl ShaderEditorPanel {
         let history: SharedHistory<Command> =
             Arc::new(std::sync::Mutex::new(History::with_capacity(100)));
         let meta = DocMeta::default();
+        let share = ui::collab::share_model(super::sharing::SHARED_FIELDS, window, cx);
+        // What we select and drag is shown to the others in a session.
+        subscriptions.push(cx.subscribe(&canvas, |this, _, presence: &graphy_gpui::CanvasPresence, cx| {
+            if let Ok(what) = serde_json::to_string(presence) {
+                this.share.set_activity(what, cx);
+            }
+        }));
         Self {
             focus_handle: cx.focus_handle(),
             canvas,
@@ -354,6 +397,8 @@ impl ShaderEditorPanel {
             preview_auto_rotate: true,
             preview_rotation: (0.0, 0.3),
             subscriptions,
+            remote_dirty: false,
+            share,
         }
     }
 
@@ -384,6 +429,7 @@ impl ShaderEditorPanel {
             history.clear();
             history.mark_saved();
         }
+        self.remote_dirty = false;
         self.editing_comment = None;
         self.inline_pin = None;
         self.inline_pin_state.clear();
@@ -393,7 +439,7 @@ impl ShaderEditorPanel {
     }
 
     pub fn is_dirty(&self) -> bool {
-        plugin_editor_api::undo::lock(&self.history).is_dirty()
+        self.remote_dirty || plugin_editor_api::undo::lock(&self.history).is_dirty()
     }
 
     // ── Undo ───────────────────────────────────────────────────────────────
@@ -417,7 +463,16 @@ impl ShaderEditorPanel {
         let (history, canvas) = (self.history.clone(), self.canvas.clone());
         let undone = plugin_editor_api::undo::lock(&history)
             .undo(|command| {
-                canvas.update(cx, |canvas, cx| canvas.undo_changes(&command.changes, cx));
+                canvas.update(cx, |canvas, cx| {
+                    // In a session others edit this graph: take back only what is
+                    // still as this edit left it.
+                    if ui::collab::Shared::get(cx).is_some() {
+                        let own = command.changes.still_mine(canvas.graph());
+                        canvas.undo_changes(&own, cx)
+                    } else {
+                        canvas.undo_changes(&command.changes, cx)
+                    }
+                });
                 true
             })
             .is_some();

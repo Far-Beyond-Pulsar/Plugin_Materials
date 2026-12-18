@@ -6,6 +6,7 @@
 pub mod canvas_view;
 pub mod panel;
 pub mod panel_render;
+mod sharing;
 pub mod toolbar;
 pub mod workspace;
 pub mod workspace_panels;

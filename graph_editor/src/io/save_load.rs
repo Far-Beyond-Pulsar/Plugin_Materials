@@ -81,6 +81,7 @@ impl ShaderEditorPanel {
         match self.save_to_path(&path, window, cx) {
             Ok(()) => {
                 plugin_editor_api::undo::lock(&self.history).mark_saved();
+                self.remote_dirty = false;
                 cx.notify();
             }
             Err(e) => {

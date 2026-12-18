@@ -30,6 +30,89 @@ struct RuntimeState {
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
 
+/// A request to the editor showing a material, answered on the UI thread.
+pub(crate) enum LiveRequest {
+    Read(smol::channel::Sender<GraphDescription>),
+    /// Make the canvas's graph this one, as one undo step.
+    Apply(GraphDescription, smol::channel::Sender<Result<GraphDescription, String>>),
+}
+
+type LiveEditors = HashMap<PathBuf, smol::channel::Sender<LiveRequest>>;
+
+fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
+    static LIVE: OnceLock<Mutex<LiveEditors>> = OnceLock::new();
+    LIVE.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Route the tools' reads and edits of `file_path` to the editor showing it.
+pub(crate) fn register_live_editor(file_path: &Path) -> smol::channel::Receiver<LiveRequest> {
+    let (sender, receiver) = smol::channel::unbounded();
+    live_editors().insert(normalize_file_key(file_path), sender);
+    receiver
+}
+
+/// The editor showing the active material, if one is open.
+fn live_route() -> Option<(PathBuf, smol::channel::Sender<LiveRequest>)> {
+    let key = {
+        let guard = state().lock().ok()?;
+        let requested = guard.active_file.clone()?;
+        resolve_session_key(&guard, &requested)?
+    };
+    let route = live_editors().get(&key).cloned()?;
+    (!route.is_closed()).then_some((key, route))
+}
+
+/// Copy the canvas into the session, so a call sees what the editor shows.
+/// Neither lock is held while the UI thread answers.
+fn refresh_session() -> Result<()> {
+    let Some((key, route)) = live_route() else {
+        return Ok(());
+    };
+    let (response, answer) = smol::channel::bounded(1);
+    route
+        .send_blocking(LiveRequest::Read(response))
+        .map_err(|_| anyhow!("The material editor is no longer available"))?;
+    let graph = answer
+        .recv_blocking()
+        .map_err(|_| anyhow!("The material editor did not answer"))?;
+    if let Some(session) = state()
+        .lock()
+        .map_err(|_| anyhow!("AI session state lock poisoned"))?
+        .sessions
+        .get_mut(&key)
+    {
+        session.graph = graph;
+    }
+    Ok(())
+}
+
+/// Put the session's graph, just edited by a tool, on the canvas.
+fn publish_session() -> Result<()> {
+    let Some((key, route)) = live_route() else {
+        return Ok(());
+    };
+    let Some(graph) = state()
+        .lock()
+        .map_err(|_| anyhow!("AI session state lock poisoned"))?
+        .sessions
+        .get(&key)
+        .map(|session| session.graph.clone())
+    else {
+        return Ok(());
+    };
+    let (response, answer) = smol::channel::bounded(1);
+    route
+        .send_blocking(LiveRequest::Apply(graph, response))
+        .map_err(|_| anyhow!("The material editor is no longer available"))?;
+    answer
+        .recv_blocking()
+        .map_err(|_| anyhow!("The material editor did not answer"))?
+        .map_err(|error| anyhow!("Could not apply the edit: {error}"))?;
+    Ok(())
+}
+
 fn state() -> &'static Mutex<RuntimeState> {
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
@@ -89,6 +172,7 @@ fn resolve_session_key(guard: &RuntimeState, requested: &Path) -> Option<PathBuf
 }
 
 fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
+    refresh_session()?;
     let guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
@@ -110,6 +194,7 @@ fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
 }
 
 fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
+    refresh_session()?;
     let mut guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
@@ -127,7 +212,10 @@ fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R>
         .sessions
         .get_mut(&key)
         .ok_or_else(|| anyhow!("Blueprint is not open in editor: {}", key.display()))?;
-    f(session)
+    let result = f(session)?;
+    drop(guard);
+    publish_session()?;
+    Ok(result)
 }
 
 fn is_blueprint_file(file_path: &Path) -> bool {

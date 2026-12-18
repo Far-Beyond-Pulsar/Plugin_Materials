@@ -125,6 +125,7 @@ impl PropertiesRenderer {
         cx: &mut Context<ShaderEditorPanel>,
     ) -> Entity<InputState> {
         if let Some(existing) = panel.detail_inputs.get(&key) {
+            panel.share.caret(existing, &key, window, cx);
             let existing = existing.clone();
             let focused = existing.read(cx).focus_handle(cx).is_focused(window);
             if !focused && existing.read(cx).text().to_string() != current {
@@ -153,6 +154,7 @@ impl PropertiesRenderer {
             },
         )
         .detach();
+        panel.share.caret(&input, &key, window, cx);
         panel.detail_inputs.insert(key, input.clone());
         input
     }
@@ -305,12 +307,26 @@ impl PropertiesRenderer {
             a: a.max(0.35),
         };
         let key = format!("comment#{}", comment.id);
+        let id = comment.id.clone();
         let input = Self::text_input(
             panel,
             key,
             &comment.text,
             "Comment text...",
-            move |this, text, cx| this.set_comment_text(index, text, cx),
+            move |this, text, cx| {
+                // By id: others may add or remove comments before this one.
+                let found = this
+                    .canvas
+                    .read(cx)
+                    .graph()
+                    .comments
+                    .iter()
+                    .position(|c| c.id == id);
+                let index = if id.is_empty() { Some(index) } else { found };
+                if let Some(index) = index {
+                    this.set_comment_text(index, text, cx);
+                }
+            },
             window,
             cx,
         );

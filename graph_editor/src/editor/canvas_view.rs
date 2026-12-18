@@ -19,6 +19,13 @@ impl ShaderEditorPanel {
                 .update(cx, |canvas, cx| canvas.set_theme(theme, cx));
         }
         let canvas = self.canvas.clone();
+        if let Some(comment) = self
+            .editing_comment
+            .and_then(|i| canvas.read(cx).graph().comments.get(i))
+        {
+            let name = format!("comment#{}", comment.id);
+            self.share.caret(&self.comment_input, &name, window, cx);
+        }
         div()
             .relative()
             .size_full()
