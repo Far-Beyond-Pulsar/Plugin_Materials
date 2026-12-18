@@ -143,7 +143,7 @@ fn two_textures_use_their_own_ordinals() {
 /// the preview program must validate for each. A node whose type has an output pin sits alone on the
 /// first pin of its type (the editor connects only equal types); any other goes through the first
 /// node that takes its type and returns an output pin's type (a conversion, or a consumer such as
-/// `vec2_to_vec4`); a node with a texture takes one.
+/// `vec2_to_vec4`); a node with textures takes one for each.
 #[test]
 fn every_value_node_validates_alone_on_a_pin_of_its_type() {
     let nodes = get_shader_nodes();
@@ -163,8 +163,8 @@ fn every_value_node_validates_alone_on_a_pin_of_its_type() {
         };
         let mut graph = with_output();
         let mut subject = node("n", &name);
-        if meta.params.iter().any(|param| param.param_type == "TextureSrc") {
-            subject.properties.insert("texture".into(), serde_json::json!("test.png"));
+        for param in meta.params.iter().filter(|param| param.param_type == "TextureSrc") {
+            subject.properties.insert(param.name.to_string(), serde_json::json!("test.png"));
         }
         graph.add_node(subject);
         if let Some(pin) = pin_of(&return_type) {

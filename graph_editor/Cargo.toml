@@ -8,8 +8,8 @@ description = "Materials (pulsar.materials): the material graph editor -- the no
 name = "materials_graph_editor"
 
 [[example]]
-name = "standalone"
-path = "examples/standalone.rs"
+name = "materials_graph_editor_standalone"
+path = "examples/materials_graph_editor_standalone.rs"
 
 [dependencies]
 graphy-blueprint = { workspace = true }

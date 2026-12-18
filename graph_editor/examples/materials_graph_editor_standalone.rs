@@ -3,7 +3,7 @@
 //! without a full engine build.
 //!
 //! Run with:
-//!   cargo run --example standalone
+//!   cargo run --example materials_graph_editor_standalone
 
 use gpui::*;
 use materials_graph_editor::ShaderEditorPanel;
