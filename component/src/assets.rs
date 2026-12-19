@@ -29,8 +29,7 @@ use helio_component::cooked_texture::TextureUse;
 use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
     MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument,
-    SurfaceValues,
-    SHADER_GRAPH_FILE,
+    SurfaceValues, SHADER_GRAPH_FILE,
 };
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
 
@@ -68,6 +67,9 @@ pub struct GraphMaterial {
     /// Whether the graph can emit light (`crate::graph::emits`): its rows
     /// carry `FLAG_EMITS`.
     emits: bool,
+    /// Whether its emission lights the scene, as the graph's output says
+    /// (`crate::graph::emissive_lights_scene`); `None`: the source material's.
+    emissive_lights_scene: Option<bool>,
     /// What drives the graph's cut-out coverage (`crate::graph::opacity_mask`).
     mask: crate::graph::GraphMask,
     /// The alpha a translucent graph blends with (`crate::graph::translucency`).
@@ -109,7 +111,9 @@ impl MaterialAsset for LoadedMaterial {
                         graph.alpha_cutoff,
                         graph.emits,
                         graph.transmission,
-                        graph.glass.map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
+                        graph
+                            .glass
+                            .map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
                         true,
                     ))
                 } else if let Some(glass) = graph.glass {
@@ -160,17 +164,26 @@ impl MaterialAsset for LoadedMaterial {
                 let mirror = mirror.ok_or("a material graph draws only in a scene")?;
                 let (hash, textures) = compiled_graph(id, version, graph, mirror)?;
                 let mut row = fallback.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]);
-                if graph.emits {
-                    row.flags |= helio_mats::FLAG_EMITS;
-                }
+                row.flags = with_emission(
+                    row.flags,
+                    graph.emits,
+                    graph
+                        .emissive_lights_scene
+                        .unwrap_or(fallback.emissive_lights_scene),
+                );
                 // The graph reads its textures from its list. The row's own
                 // roles hold the textures that play them, for the readers that
                 // do not run the graph.
                 let mut data = helio_mats::MaterialTextureData::derived(&row);
                 let roles = crate::graph::role_textures(&graph.graph).map(|role| {
                     role.and_then(|role| {
-                        let (_, slot) = textures.iter().find(|(asset, _)| *asset == role.texture)?;
-                        Some(helio_mats::MaterialTextureSlot::new(*slot, 0, &role.transform))
+                        let (_, slot) =
+                            textures.iter().find(|(asset, _)| *asset == role.texture)?;
+                        Some(helio_mats::MaterialTextureSlot::new(
+                            *slot,
+                            0,
+                            &role.transform,
+                        ))
                     })
                     .unwrap_or(helio_mats::MaterialTextureSlot::NONE)
                 });
@@ -249,6 +262,14 @@ impl MaterialAsset for LoadedMaterial {
             }
         }
     }
+}
+
+/// `flags` (the fallback surface's row) with a graph's emission: it glows where
+/// the graph or the fallback does, and `lights_scene` says whether that lights.
+fn with_emission(flags: u32, graph_emits: bool, lights_scene: bool) -> u32 {
+    let bits = helio_mats::FLAG_EMITS | helio_mats::FLAG_GLOW_ONLY;
+    let glows = graph_emits || flags & bits != 0;
+    (flags & !bits) | helio_mats::emission_flags(glows, lights_scene)
 }
 
 /// Row `flags` with `FLAG_DOUBLE_SIDED` as the graph's output says (`set`), or as they
@@ -465,7 +486,9 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
     }
     let transmission = crate::graph::transmission(&graph);
     if transmission > 0.0 {
-        tracing::info!("material '{source}': a thin surface that lets {transmission} of the light through");
+        tracing::info!(
+            "material '{source}': a thin surface that lets {transmission} of the light through"
+        );
     }
     Ok(MaterialSource::Graph {
         material: GraphMaterial {
@@ -477,6 +500,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             double_sided: crate::graph::double_sided_set(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),
             emits: crate::graph::emits(&graph),
+            emissive_lights_scene: crate::graph::emissive_lights_scene(&graph),
             graph,
             textures: Vec::new(),
             compiled_snippet: snippet,
@@ -564,7 +588,9 @@ fn compiled_graph(
         .iter()
         .find(|(_, slot)| *slot == helio_mats::GpuMaterial::NO_TEXTURE)
     {
-        return Err(format!("texture '{asset}' was not loaded with the material"));
+        return Err(format!(
+            "texture '{asset}' was not loaded with the material"
+        ));
     }
     let mut compiled = compiled_graphs()
         .lock()
@@ -700,20 +726,82 @@ mod full_texture_table_tests {
             MaterialSource::Graph { material, .. } => material,
             MaterialSource::Surface(_) => panic!("a graph"),
         };
-        assert_eq!(graph.double_sided, None, "the test graph says nothing of its sides");
+        assert_eq!(
+            graph.double_sided, None,
+            "the test graph says nothing of its sides"
+        );
         assert_eq!(graph.mask, crate::graph::GraphMask::None);
 
-        let leaf = SurfaceValues { double_sided: true, alpha_cutoff: Some(0.4), ..Default::default() };
+        let leaf = SurfaceValues {
+            double_sided: true,
+            alpha_cutoff: Some(0.4),
+            ..Default::default()
+        };
         let flags = leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]).flags;
-        assert_ne!(with_sidedness(flags, None) & helio_mats::FLAG_DOUBLE_SIDED, 0, "inherited");
-        assert_eq!(with_sidedness(flags, Some(false)) & helio_mats::FLAG_DOUBLE_SIDED, 0, "the graph's own");
-        assert_ne!(with_sidedness(0, Some(true)) & helio_mats::FLAG_DOUBLE_SIDED, 0);
+        assert_ne!(
+            with_sidedness(flags, None) & helio_mats::FLAG_DOUBLE_SIDED,
+            0,
+            "inherited"
+        );
+        assert_eq!(
+            with_sidedness(flags, Some(false)) & helio_mats::FLAG_DOUBLE_SIDED,
+            0,
+            "the graph's own"
+        );
+        assert_ne!(
+            with_sidedness(0, Some(true)) & helio_mats::FLAG_DOUBLE_SIDED,
+            0
+        );
 
-        let mut data = helio_mats::MaterialTextureData::derived(&leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]));
-        assert_eq!(inherited_cutoff(&graph, &leaf, &data), None, "nothing to cut by without a base colour role");
+        let mut data = helio_mats::MaterialTextureData::derived(
+            &leaf.row([helio_mats::GpuMaterial::NO_TEXTURE; 5]),
+        );
+        assert_eq!(
+            inherited_cutoff(&graph, &leaf, &data),
+            None,
+            "nothing to cut by without a base colour role"
+        );
         data.base_color = helio_mats::MaterialTextureSlot::new(3, 0, &Default::default());
         assert_eq!(inherited_cutoff(&graph, &leaf, &data), Some(0.4));
-        assert_eq!(inherited_cutoff(&graph, &SurfaceValues::default(), &data), None, "an opaque source");
+        assert_eq!(
+            inherited_cutoff(&graph, &SurfaceValues::default(), &data),
+            None,
+            "an opaque source"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A graph that says its glow lights nothing carries no `FLAG_EMITS`, the
+    /// bit emitter lists read, whatever its source material did.
+    #[test]
+    fn a_graph_can_glow_without_lighting_the_scene() {
+        use helio_mats::{FLAG_EMITS, FLAG_GLOW_ONLY};
+        assert_eq!(with_emission(0, true, true), FLAG_EMITS);
+        assert_eq!(with_emission(0, true, false), FLAG_GLOW_ONLY);
+        assert_eq!(with_emission(FLAG_EMITS, true, false), FLAG_GLOW_ONLY);
+        assert_eq!(with_emission(FLAG_GLOW_ONLY, false, true), FLAG_EMITS);
+        assert_eq!(with_emission(0, false, false), 0);
+
+        let dir = std::env::temp_dir().join(format!("materials-glow-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("lamp.png"));
+        let file = folder.join(SHADER_GRAPH_FILE);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let output = document["main_graph"]["nodes"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .find(|node| node["node_type"] == "fragment_output")
+            .unwrap();
+        output["properties"][crate::graph::EMISSIVE_LIGHTS_SCENE] = serde_json::json!(false);
+        std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
+        match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => {
+                assert_eq!(material.emissive_lights_scene, Some(false))
+            }
+            MaterialSource::Surface(_) => panic!("a graph"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

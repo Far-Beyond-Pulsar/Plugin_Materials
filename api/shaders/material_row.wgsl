@@ -51,6 +51,16 @@ struct MaterialInput {
     frame:          u32,
 }
 
+// `MATERIAL_FLAG_GLOW_ONLY` (`helio_mats::FLAG_GLOW_ONLY`): the surface glows
+// without lighting the scene.
+const MATERIAL_FLAG_GLOW_ONLY: u32 = 1u << 14u;
+
+// Whether a material's emission lights other surfaces: what a diffuse
+// consumer's hit (a probe, a radiance cache, a diffuse bounce) counts.
+fn material_emission_lights(flags: u32) -> bool {
+    return (flags & MATERIAL_FLAG_GLOW_ONLY) == 0u;
+}
+
 // The row as words, for a reader that binds the table as `array<u32>`.
 const MATERIAL_WORDS: u32 = 24u;
 const MATERIAL_FLAGS_WORD: u32 = 18u;

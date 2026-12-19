@@ -96,7 +96,11 @@ impl MaterialBindingConfig {
     }
 
     /// [`Self::graph_textures_binding`] under `sampling`.
-    pub fn graph_textures_binding_sampled(self, sampling: &SceneSampling, first_binding: u32) -> u32 {
+    pub fn graph_textures_binding_sampled(
+        self,
+        sampling: &SceneSampling,
+        first_binding: u32,
+    ) -> u32 {
         first_binding + self.binding_count_sampled(sampling) - 1
     }
 
@@ -117,7 +121,12 @@ impl MaterialBindingConfig {
         first_binding: u32,
         visibility: wgpu::ShaderStages,
     ) {
-        self.append_layout_entries_sampled(&SceneSampling::default(), entries, first_binding, visibility);
+        self.append_layout_entries_sampled(
+            &SceneSampling::default(),
+            entries,
+            first_binding,
+            visibility,
+        );
     }
 
     /// [`Self::append_layout_entries`] for a table with `sampling.extra_samplers()` more
@@ -348,9 +357,9 @@ impl MaterialBindingConfig {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(
-                    std::mem::size_of::<crate::feedback::TextureFeedbackParams>() as u64,
-                ),
+                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                    crate::feedback::TextureFeedbackParams,
+                >() as u64),
             },
             count: None,
         });
@@ -447,6 +456,21 @@ pub const FLAG_TEXTURE_DATA: u32 = 1 << 10;
 /// what lists emitters (the meshes' ray-traced scene). What it emits where is
 /// the material's evaluation, never this bit.
 pub const FLAG_EMITS: u32 = 1 << 11;
+/// The surface glows without lighting the scene: it carries emission but is no
+/// light (never [`FLAG_EMITS`], so no emitter) and a diffuse consumer's ray
+/// hit reads no emission from it (no bounce light). The raster and reflection
+/// hits still show the glow. WGSL: `material_emission_lights`.
+pub const FLAG_GLOW_ONLY: u32 = 1 << 14;
+
+/// The emission flags of a material row: `glows` whether it may emit,
+/// `lights_scene` whether that emission lights other surfaces.
+pub const fn emission_flags(glows: bool, lights_scene: bool) -> u32 {
+    match (glows, lights_scene) {
+        (false, _) => 0,
+        (true, true) => FLAG_EMITS,
+        (true, false) => FLAG_GLOW_ONLY,
+    }
+}
 /// A thin two-sided surface lets light through: `class_params[0]` is the share
 /// of the light on one side that leaves the other, whatever the class (a
 /// material graph that sets its `transmission` pin, whose class is the
@@ -664,8 +688,14 @@ mod material_binding_tests {
         // The entry buffer and the graph lists are the last of the table's bindings.
         assert_eq!(config.entries_binding(2), 20);
         assert_eq!(entries.last().map(|entry| entry.binding), Some(21));
-        assert_eq!(entries.last().map(|entry| entry.binding), Some(config.graph_textures_binding(2)));
-        assert!(matches!(entries.last().unwrap().ty, wgpu::BindingType::Buffer { .. }));
+        assert_eq!(
+            entries.last().map(|entry| entry.binding),
+            Some(config.graph_textures_binding(2))
+        );
+        assert!(matches!(
+            entries.last().unwrap().ty,
+            wgpu::BindingType::Buffer { .. }
+        ));
         assert_eq!(
             entries
                 .iter()

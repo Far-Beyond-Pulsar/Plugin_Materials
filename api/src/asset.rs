@@ -50,6 +50,20 @@ pub struct SurfaceValues {
     /// whose output wires no opacity mask inherits it over its base colour texture.
     #[serde(default)]
     pub alpha_cutoff: Option<f32>,
+    /// Whether its emission lights the scene. `false`: it glows and is seen
+    /// (also in reflections) but is no light and bounces none
+    /// ([`crate::FLAG_GLOW_ONLY`]).
+    // Not written when true: saved assets and derived-data keys stay as they were.
+    #[serde(default = "lights", skip_serializing_if = "is_true")]
+    pub emissive_lights_scene: bool,
+}
+
+fn lights() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for SurfaceValues {
@@ -63,6 +77,7 @@ impl Default for SurfaceValues {
             alpha: 1.0,
             double_sided: false,
             alpha_cutoff: None,
+            emissive_lights_scene: true,
         }
     }
 }
@@ -78,9 +93,8 @@ impl SurfaceValues {
         if alpha < 1.0 {
             flags |= FLAG_ALPHA_BLEND | FLAG_TRANSPARENT_ONLY;
         }
-        if self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0) {
-            flags |= crate::FLAG_EMITS;
-        }
+        let glows = self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0);
+        flags |= crate::emission_flags(glows, self.emissive_lights_scene);
         // `alpha_cutoff` is not applied here: a scalar surface has no texture to cut by.
         // A graph's row applies it over the graph's base colour texture.
         if self.double_sided {
@@ -125,6 +139,9 @@ pub struct SurfaceMaterialDocument {
     pub emissive_color: [f32; 3],
     pub emissive_intensity: f32,
     pub alpha: f32,
+    /// See [`SurfaceValues::emissive_lights_scene`].
+    #[serde(skip_serializing_if = "is_true")]
+    pub emissive_lights_scene: bool,
 }
 
 impl SurfaceMaterialDocument {
@@ -140,6 +157,7 @@ impl SurfaceMaterialDocument {
             emissive: self.emissive_color,
             emissive_intensity: self.emissive_intensity,
             alpha: self.alpha,
+            emissive_lights_scene: self.emissive_lights_scene,
             ..SurfaceValues::default()
         }
     }
@@ -161,6 +179,7 @@ impl From<SurfaceValues> for SurfaceMaterialDocument {
             emissive_color: value.emissive,
             emissive_intensity: value.emissive_intensity,
             alpha: value.alpha,
+            emissive_lights_scene: value.emissive_lights_scene,
         }
     }
 }
@@ -271,9 +290,52 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_that_does_not_light_the_scene_is_no_emitter() {
+        let glow = SurfaceValues {
+            emissive: [1.0, 0.5, 0.0],
+            emissive_intensity: 3.0,
+            ..Default::default()
+        };
+        let textures = [GpuMaterial::NO_TEXTURE; 5];
+        assert_eq!(glow.row(textures).flags, crate::FLAG_EMITS);
+        let opted_out = SurfaceValues {
+            emissive_lights_scene: false,
+            ..glow
+        };
+        let row = opted_out.row(textures);
+        assert_eq!(row.flags, crate::FLAG_GLOW_ONLY);
+        // It still emits what it did: only who it lights changes.
+        assert_eq!(row.emissive, glow.row(textures).emissive);
+        // A dark surface says nothing of emission either way.
+        let dark = SurfaceValues {
+            emissive_lights_scene: false,
+            ..Default::default()
+        };
+        assert_eq!(dark.row(textures).flags, 0);
+    }
+
+    #[test]
+    fn a_document_saved_without_the_switch_lights_the_scene() {
+        let old: SurfaceMaterialDocument = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(old.values().emissive_lights_scene);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("emissive_lights_scene"));
+        let off: SurfaceMaterialDocument =
+            serde_json::from_str(r#"{"version":1,"emissive_lights_scene":false}"#).unwrap();
+        assert!(!off.values().emissive_lights_scene);
+    }
+
+    #[test]
     fn a_two_sided_surface_row_is_double_sided() {
-        let leaf = SurfaceValues { double_sided: true, ..Default::default() };
-        assert_eq!(leaf.row([GpuMaterial::NO_TEXTURE; 5]).flags, crate::FLAG_DOUBLE_SIDED);
+        let leaf = SurfaceValues {
+            double_sided: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            leaf.row([GpuMaterial::NO_TEXTURE; 5]).flags,
+            crate::FLAG_DOUBLE_SIDED
+        );
     }
 
     #[test]

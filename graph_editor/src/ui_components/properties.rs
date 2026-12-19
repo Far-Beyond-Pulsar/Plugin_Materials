@@ -8,12 +8,14 @@
 
 use gpui::*;
 use graphy::{DataType, NodeInstance, PinInstance};
+use materials_component::graph::EMISSIVE_LIGHTS_SCENE;
 use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
 use serde_json::Value;
 use std::any::Any;
 use std::sync::Arc;
+use ui::checkbox::Checkbox;
 use ui::input::{InputEvent, InputState, TextInput};
-use ui::{h_flex, v_flex, ActiveTheme as _, IconName, StyledExt};
+use ui::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, StyledExt};
 use ui_common::inspector::{Inspector, InspectorRow};
 use ui_common::inspector_model::{CardDesc, PropDesc};
 use ui_common::reflected_properties_panel::rgba_to_hsla;
@@ -192,12 +194,22 @@ impl PropertiesRenderer {
         let mut keys: Vec<_> = node
             .properties
             .keys()
-            .filter(|key| !inputs.contains(key))
+            .filter(|key| !inputs.contains(key) && key.as_str() != EMISSIVE_LIGHTS_SCENE)
             .collect();
         keys.sort_unstable();
         fields.extend(keys.into_iter().map(|key| {
             PropDesc::graph_field(key, format_property_name(key), "Properties", 2, false)
         }));
+        // A switch of the material, listed whether or not the graph sets it.
+        if node.node_type == "fragment_output" {
+            fields.push(PropDesc::graph_field(
+                EMISSIVE_LIGHTS_SCENE,
+                format_property_name(EMISSIVE_LIGHTS_SCENE),
+                "Emission",
+                2,
+                false,
+            ));
+        }
         fields.extend(
             ["Node ID", "Type", "Position"]
                 .map(|label| PropDesc::graph_field(label, label, "Node Info", 3, true)),
@@ -272,6 +284,7 @@ impl PropertiesRenderer {
             Some("Properties") => node.properties.get(&field.name).map(|value| {
                 Self::render_property_field(panel, &node, &field.name, value, window, cx)
             }),
+            Some("Emission") => Some(Self::render_lights_scene(panel, &node, cx)),
             Some("Node Info") => {
                 let value = match field.name.as_str() {
                     "Node ID" => node.id.clone(),
@@ -631,6 +644,36 @@ impl PropertiesRenderer {
                 ),
             cx,
         )
+    }
+
+    /// Whether the material's glow lights the scene. Unticked writes `false` on
+    /// the output node; ticked removes it, so the source material's value stands.
+    fn render_lights_scene(
+        panel: &mut ShaderEditorPanel,
+        node: &NodeInstance,
+        cx: &mut Context<ShaderEditorPanel>,
+    ) -> AnyElement {
+        let lights = node
+            .properties
+            .get(EMISSIVE_LIGHTS_SCENE)
+            .is_none_or(|value| value != &Value::Bool(false) && value.as_str() != Some("false"));
+        let read_only = panel.canvas.read(cx).read_only();
+        let node_id = node.id.clone();
+        let editor = cx.entity();
+        pulsar_reflection::prims::style::property_row(
+            &format_property_name(EMISSIVE_LIGHTS_SCENE),
+            Checkbox::new("emissive-lights-scene")
+                .checked(lights)
+                .disabled(read_only)
+                .on_click(move |checked: &bool, _window, cx| {
+                    let value = (!*checked).then_some(Value::Bool(false));
+                    editor.update(cx, |editor, cx| {
+                        editor.set_node_property(&node_id, EMISSIVE_LIGHTS_SCENE, value, cx)
+                    });
+                }),
+            cx,
+        )
+        .into_any_element()
     }
 
     /// A property of the node that is not a pin default (a constant's value).

@@ -35,7 +35,12 @@ pub fn texture_assets(graph: &psgc::GraphDescription) -> Result<Vec<String>, Str
                 .get(*pin)
                 .and_then(serde_json::Value::as_str)
                 .filter(|a| !a.trim().is_empty())
-                .ok_or_else(|| format!("Texture read '{}' has no texture asset selected for `{pin}`", node.id))?;
+                .ok_or_else(|| {
+                    format!(
+                        "Texture read '{}' has no texture asset selected for `{pin}`",
+                        node.id
+                    )
+                })?;
             assets.insert(asset.to_string());
         }
     }
@@ -60,7 +65,11 @@ pub struct RoleTexture {
 /// A masked graph's base colour role is its mask texture: the cut-out passes
 /// test that slot's alpha (`material_cut_out`).
 pub fn role_textures(graph: &psgc::GraphDescription) -> [Option<RoleTexture>; 5] {
-    let Some(output) = graph.nodes.values().find(|n| n.node_type == "fragment_output") else {
+    let Some(output) = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")
+    else {
         return Default::default();
     };
     // The first texture sample feeding `pin`, with the component node it is
@@ -97,14 +106,19 @@ pub fn role_textures(graph: &psgc::GraphDescription) -> [Option<RoleTexture>; 5]
                 })
                 .collect();
             feeds.sort_by(|a, b| a.target_pin.cmp(&b.target_pin));
-            pending.extend(feeds.into_iter().map(|c| (c.source_node.as_str(), component)));
+            pending.extend(
+                feeds
+                    .into_iter()
+                    .map(|c| (c.source_node.as_str(), component)),
+            );
         }
         None
     };
     let role = |node: &psgc::NodeInstance| -> Option<RoleTexture> {
         Some(RoleTexture {
             texture: sample_texture_of(node)?.to_string(),
-            transform: sample_transform(graph, node).unwrap_or(helio_mats::TextureTransform::IDENTITY),
+            transform: sample_transform(graph, node)
+                .unwrap_or(helio_mats::TextureTransform::IDENTITY),
         })
     };
     let any = |pin: &str| sample_feeding(pin).and_then(|(node, _)| role(node));
@@ -204,7 +218,11 @@ pub fn opacity_mask(graph: &psgc::GraphDescription) -> GraphMask {
             .find(|c| c.target_node == node && c.target_pin == pin)
             .and_then(|c| graph.nodes.get(&c.source_node))
     };
-    let Some(output) = graph.nodes.values().find(|n| n.node_type == "fragment_output") else {
+    let Some(output) = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")
+    else {
         return GraphMask::None;
     };
     let Some(mask) = source_of(&output.id, "opacity_mask") else {
@@ -234,7 +252,10 @@ pub fn opacity_mask(graph: &psgc::GraphDescription) -> GraphMask {
 /// unset. Below 1 the material is translucent: its row takes the blended,
 /// transparent-only path with this alpha ([`crate::assets`]).
 pub fn constant_opacity(graph: &psgc::GraphDescription) -> Option<f32> {
-    let output = graph.nodes.values().find(|n| n.node_type == "fragment_output")?;
+    let output = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")?;
     if graph
         .connections
         .iter()
@@ -275,14 +296,20 @@ pub const CLEARCOAT_ROUGHNESS: &str = "clearcoat_roughness";
 /// The clear coat `graph` authors: strength and roughness, `None` for none.
 pub fn clearcoat(graph: &psgc::GraphDescription) -> Option<(f32, f32)> {
     let number = |name: &str| {
-        output_property(graph, name)
-            .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|t| t.trim().parse().ok())))
+        output_property(graph, name).and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|t| t.trim().parse().ok()))
+        })
     };
     let strength = (number(CLEARCOAT)? as f32).clamp(0.0, 1.0);
     if strength <= 0.0 {
         return None;
     }
-    Some((strength, (number(CLEARCOAT_ROUGHNESS).unwrap_or(0.0) as f32).clamp(0.0, 1.0)))
+    Some((
+        strength,
+        (number(CLEARCOAT_ROUGHNESS).unwrap_or(0.0) as f32).clamp(0.0, 1.0),
+    ))
 }
 
 /// The output property of a surface seen from both sides (glTF
@@ -299,7 +326,24 @@ pub fn double_sided(graph: &psgc::GraphDescription) -> bool {
 /// nothing, so the row keeps its source material's.
 pub fn double_sided_set(graph: &psgc::GraphDescription) -> Option<bool> {
     output_property(graph, DOUBLE_SIDED).map(|value| {
-        value.as_bool().unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
+        value
+            .as_bool()
+            .unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
+    })
+}
+
+/// The output property that says whether the graph's emission lights the scene
+/// (the surface's `emissive_lights_scene`): `false` makes its row
+/// `FLAG_GLOW_ONLY`.
+pub const EMISSIVE_LIGHTS_SCENE: &str = "emissive_lights_scene";
+
+/// What `graph`'s output says of [`EMISSIVE_LIGHTS_SCENE`]; `None` when it says
+/// nothing, so the row keeps its source material's.
+pub fn emissive_lights_scene(graph: &psgc::GraphDescription) -> Option<bool> {
+    output_property(graph, EMISSIVE_LIGHTS_SCENE).map(|value| {
+        value
+            .as_bool()
+            .unwrap_or_else(|| value.as_str().is_none_or(|text| text.trim() != "false"))
     })
 }
 
@@ -317,13 +361,24 @@ pub const SPECULAR_WEIGHT: &str = "specular_weight";
 pub fn specular_tint(graph: &psgc::GraphDescription) -> Option<([f32; 3], f32)> {
     let value = output_property(graph, SPECULAR_COLOR)?;
     let channels: Vec<f32> = match value {
-        serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect(),
-        serde_json::Value::String(text) => text.split_whitespace().filter_map(|t| t.parse().ok()).collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .map(|v| v as f32)
+            .collect(),
+        serde_json::Value::String(text) => text
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect(),
         _ => return None,
     };
     let color = [*channels.first()?, *channels.get(1)?, *channels.get(2)?].map(|c| c.max(0.0));
     let weight = output_property(graph, SPECULAR_WEIGHT)
-        .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|t| t.trim().parse().ok())))
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|t| t.trim().parse().ok()))
+        })
         .map_or(1.0, |w| (w as f32).clamp(0.0, 1.0));
     Some((color, weight))
 }
@@ -331,7 +386,9 @@ pub fn specular_tint(graph: &psgc::GraphDescription) -> Option<([f32; 3], f32)> 
 /// Whether `graph` draws its base colour as it is ([`UNLIT`]).
 pub fn unlit(graph: &psgc::GraphDescription) -> bool {
     output_property(graph, UNLIT).is_some_and(|value| {
-        value.as_bool().unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
+        value
+            .as_bool()
+            .unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
     })
 }
 pub const SHEEN_ROUGHNESS: &str = "sheen_roughness";
@@ -374,7 +431,9 @@ pub fn alpha_cutoff(graph: &psgc::GraphDescription) -> f32 {
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
         })
-        .map_or(DEFAULT_ALPHA_CUTOFF, |cutoff| (cutoff as f32).clamp(0.0, 1.0))
+        .map_or(DEFAULT_ALPHA_CUTOFF, |cutoff| {
+            (cutoff as f32).clamp(0.0, 1.0)
+        })
 }
 
 /// The sheen layer `graph` authors ([`SHEEN_COLOR`], [`SHEEN_ROUGHNESS`]): its
@@ -382,16 +441,28 @@ pub fn alpha_cutoff(graph: &psgc::GraphDescription) -> f32 {
 pub fn sheen(graph: &psgc::GraphDescription) -> Option<([f32; 3], f32)> {
     let value = output_property(graph, SHEEN_COLOR)?;
     let channels: Vec<f32> = match value {
-        serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect(),
-        serde_json::Value::String(text) => text.split_whitespace().filter_map(|t| t.parse().ok()).collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .map(|v| v as f32)
+            .collect(),
+        serde_json::Value::String(text) => text
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect(),
         _ => return None,
     };
-    let color = [*channels.first()?, *channels.get(1)?, *channels.get(2)?].map(|c| c.clamp(0.0, 1.0));
+    let color =
+        [*channels.first()?, *channels.get(1)?, *channels.get(2)?].map(|c| c.clamp(0.0, 1.0));
     if color.iter().all(|c| *c <= 0.0) {
         return None;
     }
     let roughness = output_property(graph, SHEEN_ROUGHNESS)
-        .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|t| t.trim().parse().ok())))
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|t| t.trim().parse().ok()))
+        })
         .map_or(0.5, |r| (r as f32).clamp(0.0, 1.0));
     Some((color, roughness))
 }
@@ -428,7 +499,11 @@ pub fn transmission_texture(graph: &psgc::GraphDescription) -> Option<&str> {
 pub fn glass(graph: &psgc::GraphDescription) -> Option<helio_mats::MaterialGlass> {
     let number = |name: &str| {
         output_property(graph, name)
-            .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|t| t.trim().parse().ok())))
+            .and_then(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|t| t.trim().parse().ok()))
+            })
             .map(|value| value as f32)
             .filter(|value| value.is_finite())
     };
@@ -438,14 +513,23 @@ pub fn glass(graph: &psgc::GraphDescription) -> Option<helio_mats::MaterialGlass
     }
     let colour = output_property(graph, ATTENUATION_COLOR).and_then(|value| {
         let channels: Vec<f32> = match value {
-            serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect(),
-            serde_json::Value::String(text) => text.split_whitespace().filter_map(|t| t.parse().ok()).collect(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|v| v.as_f64())
+                .map(|v| v as f32)
+                .collect(),
+            serde_json::Value::String(text) => text
+                .split_whitespace()
+                .filter_map(|t| t.parse().ok())
+                .collect(),
             _ => return None,
         };
         Some([*channels.first()?, *channels.get(1)?, *channels.get(2)?])
     });
     let absorption = match (colour, number(ATTENUATION_DISTANCE)) {
-        (Some(colour), Some(distance)) => helio_mats::MaterialGlass::absorption_of(colour, distance),
+        (Some(colour), Some(distance)) => {
+            helio_mats::MaterialGlass::absorption_of(colour, distance)
+        }
         _ => [0.0; 3],
     };
     Some(
@@ -469,7 +553,9 @@ pub fn transmission(graph: &psgc::GraphDescription) -> f32 {
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
         })
-        .map_or(0.0, |share| (share as f32).clamp(0.0, helio_mats::TRANSMISSION_MAX))
+        .map_or(0.0, |share| {
+            (share as f32).clamp(0.0, helio_mats::TRANSMISSION_MAX)
+        })
 }
 
 /// Whether `graph` can emit light: its emissive output is fed by a node, or
@@ -616,7 +702,11 @@ pub fn texture_uses(
                     .is_some_and(|node| node.node_type.starts_with("component_"));
                 if let Some(node) = graph.nodes.get(&id) {
                     // A parallax node's height maps steer UVs: numbers, never a colour.
-                    let usage = if is_texture_sample(&node.node_type) { usage } else { TextureUse::Data };
+                    let usage = if is_texture_sample(&node.node_type) {
+                        usage
+                    } else {
+                        TextureUse::Data
+                    };
                     for pin in texture_pins(&node.node_type) {
                         if let Some(asset) = node
                             .properties
@@ -636,7 +726,10 @@ pub fn texture_uses(
                         .iter()
                         .filter(|c| c.target_node == id)
                         .map(|c| {
-                            let weight = matches!(c.target_pin.as_str(), "factor" | "t" | "weight" | "mask" | "blend");
+                            let weight = matches!(
+                                c.target_pin.as_str(),
+                                "factor" | "t" | "weight" | "mask" | "blend"
+                            );
                             let upstream = if usage == TextureUse::Color && (scalar || weight) {
                                 TextureUse::Data
                             } else {
@@ -813,21 +906,31 @@ pub fn compile_material_graph_for(
             {
                 node.properties.insert(
                     (*pin).into(),
-                    serde_json::Value::String(format!("scene_textures[{}]", source.index(*ordinal))),
+                    serde_json::Value::String(format!(
+                        "scene_textures[{}]",
+                        source.index(*ordinal)
+                    )),
                 );
             }
         }
     }
     let generated = psgc::compile_shader(&graph)
         .map_err(|error| format!("shader graph compile failed: {error}"))?;
-    let mut adapted = adapt_graph_wgsl(&generated, source, transmits, sheen_layer, is_unlit, tint, coat)?;
+    let mut adapted = adapt_graph_wgsl(
+        &generated,
+        source,
+        transmits,
+        sheen_layer,
+        is_unlit,
+        tint,
+        coat,
+    )?;
     if let Some(line) = glass_texel {
         adapted.push('\n');
         adapted.push_str(&line);
     }
     Ok(adapted)
 }
-
 
 /// UV0's gradients in the graph function, which a texture transform chain's
 /// gradients start from ([`helio_mats::shader::uv_transform_gradients`]).
@@ -864,7 +967,15 @@ fn use_mesh_normal_frame(source: &str) -> String {
     out.replace("pn_normal_map(", "material_graph_normal_map(")
 }
 
-fn adapt_graph_wgsl(generated: &str, textures: TextureSource, transmits: bool, sheen_layer: Option<([f32; 3], f32)>, is_unlit: bool, tint: Option<([f32; 3], f32)>, coat: Option<(f32, f32)>) -> Result<String, String> {
+fn adapt_graph_wgsl(
+    generated: &str,
+    textures: TextureSource,
+    transmits: bool,
+    sheen_layer: Option<([f32; 3], f32)>,
+    is_unlit: bool,
+    tint: Option<([f32; 3], f32)>,
+    coat: Option<(f32, f32)>,
+) -> Result<String, String> {
     // A sample through texture transforms reads at the transforms' chained
     // gradients, so a stage without derivatives reads it at its own mip.
     let mut source = helio_mats::shader::uv_transform_gradients(generated, "uv", GRAPH_DUV);
@@ -1086,12 +1197,20 @@ mod usage_tests {
     fn a_parallax_height_map_is_needed_data_and_no_role() {
         let mut graph = GraphDescription::new("parallax");
         node(&mut graph, "out", "fragment_output", None);
-        node(&mut graph, "height", crate::graph_nodes::PARALLAX_OCCLUSION_UV, Some("height.png"));
+        node(
+            &mut graph,
+            "height",
+            crate::graph_nodes::PARALLAX_OCCLUSION_UV,
+            Some("height.png"),
+        );
         node(&mut graph, "albedo", "sample_texture", Some("albedo.png"));
         connect(&mut graph, "height", "albedo", "uv");
         connect(&mut graph, "albedo", "out", "base_color");
 
-        assert_eq!(texture_assets(&graph).unwrap(), ["albedo.png", "height.png"]);
+        assert_eq!(
+            texture_assets(&graph).unwrap(),
+            ["albedo.png", "height.png"]
+        );
         let uses = texture_uses(&graph);
         assert_eq!(uses["height.png"], TextureUse::Data);
         assert_eq!(uses["albedo.png"], TextureUse::Color);
@@ -1101,11 +1220,21 @@ mod usage_tests {
         // Two layers' height maps blended: both needed, both data.
         let height = graph.nodes.get_mut("height").unwrap();
         height.node_type = crate::graph_nodes::PARALLAX_OCCLUSION_BLEND_UV.into();
-        height.properties.insert("texture_b".into(), serde_json::json!("height_b.png"));
-        assert_eq!(texture_assets(&graph).unwrap(), ["albedo.png", "height.png", "height_b.png"]);
+        height
+            .properties
+            .insert("texture_b".into(), serde_json::json!("height_b.png"));
+        assert_eq!(
+            texture_assets(&graph).unwrap(),
+            ["albedo.png", "height.png", "height_b.png"]
+        );
         assert_eq!(texture_uses(&graph)["height_b.png"], TextureUse::Data);
         // A blended node without its second map is an error, not a missing read.
-        graph.nodes.get_mut("height").unwrap().properties.remove("texture_b");
+        graph
+            .nodes
+            .get_mut("height")
+            .unwrap()
+            .properties
+            .remove("texture_b");
         assert!(texture_assets(&graph).unwrap_err().contains("texture_b"));
     }
 
@@ -1129,9 +1258,19 @@ mod usage_tests {
         let mut graph = GraphDescription::new("detail");
         node(&mut graph, "out", "fragment_output", None);
         node(&mut graph, "base", "sample_texture", Some("z_base_n.png"));
-        node(&mut graph, "overlay", "sample_texture", Some("a_detail_n.png"));
+        node(
+            &mut graph,
+            "overlay",
+            "sample_texture",
+            Some("a_detail_n.png"),
+        );
         node(&mut graph, "decode", "normal_map", None);
-        node(&mut graph, "detail", crate::graph_nodes::DETAIL_NORMAL, None);
+        node(
+            &mut graph,
+            "detail",
+            crate::graph_nodes::DETAIL_NORMAL,
+            None,
+        );
         connect(&mut graph, "base", "decode", "texel");
         connect(&mut graph, "decode", "detail", "normal");
         connect(&mut graph, "overlay", "detail", "overlay");
@@ -1185,7 +1324,11 @@ mod usage_tests {
         match uv_through {
             Some(kind) => {
                 node(&mut graph, "warp", kind, None);
-                let pin = if kind == crate::graph_nodes::TEXTURE_TRANSFORM { "uv" } else { "a" };
+                let pin = if kind == crate::graph_nodes::TEXTURE_TRANSFORM {
+                    "uv"
+                } else {
+                    "a"
+                };
                 connect(&mut graph, "uv", "warp", pin);
                 connect(&mut graph, "warp", "leaf", "uv");
             }
@@ -1240,7 +1383,9 @@ mod usage_tests {
             }
         );
         assert_eq!(
-            role_textures(&graph)[0].as_ref().map(|role| role.texture.as_str()),
+            role_textures(&graph)[0]
+                .as_ref()
+                .map(|role| role.texture.as_str()),
             Some("z_leaf.png")
         );
 
@@ -1330,8 +1475,18 @@ mod opacity_tests {
     #[test]
     fn a_connected_opacity_has_no_constant() {
         let mut graph = graph_with_output(Some(serde_json::json!(0.25)));
-        graph.add_node(NodeInstance::new("src", "frag_uv", Position { x: 0.0, y: 0.0 }));
-        graph.add_connection(Connection::new("src", "result", "out", "opacity", ConnectionType::Data));
+        graph.add_node(NodeInstance::new(
+            "src",
+            "frag_uv",
+            Position { x: 0.0, y: 0.0 },
+        ));
+        graph.add_connection(Connection::new(
+            "src",
+            "result",
+            "out",
+            "opacity",
+            ConnectionType::Data,
+        ));
         assert_eq!(constant_opacity(&graph), None);
     }
 }
@@ -1348,7 +1503,9 @@ mod transmission_tests {
         let mut output = NodeInstance::new("out", "fragment_output", Position { x: 0.0, y: 0.0 });
         graph.add_node(output.clone());
         assert!(!double_sided(&graph));
-        output.properties.insert(DOUBLE_SIDED.into(), serde_json::json!(true));
+        output
+            .properties
+            .insert(DOUBLE_SIDED.into(), serde_json::json!(true));
         let mut graph = GraphDescription::new("sides");
         graph.add_node(output);
         assert!(double_sided(&graph));
@@ -1361,18 +1518,29 @@ mod transmission_tests {
     fn a_glass_transmission_texture_is_read_by_texel() {
         let mut graph = GraphDescription::new("glass");
         let mut output = NodeInstance::new("out", "fragment_output", Position { x: 0.0, y: 0.0 });
-        output.properties.insert(SPECULAR_TRANSMISSION_TEXTURE.into(), serde_json::json!("assets/t.png"));
+        output.properties.insert(
+            SPECULAR_TRANSMISSION_TEXTURE.into(),
+            serde_json::json!("assets/t.png"),
+        );
         graph.add_node(output.clone());
         assert_eq!(transmission_texture(&graph), None, "not glass");
         assert!(texture_assets(&graph).unwrap().is_empty());
-        output.properties.insert(SPECULAR_TRANSMISSION.into(), serde_json::json!(1.0));
+        output
+            .properties
+            .insert(SPECULAR_TRANSMISSION.into(), serde_json::json!(1.0));
         let mut graph = GraphDescription::new("glass");
         graph.add_node(output);
         assert_eq!(transmission_texture(&graph), Some("assets/t.png"));
-        assert_eq!(texture_assets(&graph).unwrap(), vec!["assets/t.png".to_string()]);
+        assert_eq!(
+            texture_assets(&graph).unwrap(),
+            vec!["assets/t.png".to_string()]
+        );
         let bindings = std::collections::HashMap::from([("assets/t.png".to_string(), 0u32)]);
         let source = compile_material_graph(&graph, &bindings).unwrap();
-        assert!(source.contains("material_graph_transmission = material_graph_sample("), "{source}");
+        assert!(
+            source.contains("material_graph_transmission = material_graph_sample("),
+            "{source}"
+        );
     }
 
     fn graph_with_transmission(value: Option<serde_json::Value>) -> GraphDescription {
@@ -1388,11 +1556,26 @@ mod transmission_tests {
     #[test]
     fn a_graph_transmits_only_where_it_says_so() {
         assert_eq!(transmission(&graph_with_transmission(None)), 0.0);
-        assert_eq!(transmission(&graph_with_transmission(Some(serde_json::json!(0.4)))), 0.4);
-        assert_eq!(transmission(&graph_with_transmission(Some(serde_json::json!(" 0.25 ")))), 0.25);
-        assert_eq!(transmission(&graph_with_transmission(Some(serde_json::json!(2.4)))), 2.4);
-        assert_eq!(transmission(&graph_with_transmission(Some(serde_json::json!(70.0)))), helio_mats::TRANSMISSION_MAX);
-        assert_eq!(transmission(&graph_with_transmission(Some(serde_json::json!(-1.0)))), 0.0);
+        assert_eq!(
+            transmission(&graph_with_transmission(Some(serde_json::json!(0.4)))),
+            0.4
+        );
+        assert_eq!(
+            transmission(&graph_with_transmission(Some(serde_json::json!(" 0.25 ")))),
+            0.25
+        );
+        assert_eq!(
+            transmission(&graph_with_transmission(Some(serde_json::json!(2.4)))),
+            2.4
+        );
+        assert_eq!(
+            transmission(&graph_with_transmission(Some(serde_json::json!(70.0)))),
+            helio_mats::TRANSMISSION_MAX
+        );
+        assert_eq!(
+            transmission(&graph_with_transmission(Some(serde_json::json!(-1.0)))),
+            0.0
+        );
     }
 
     /// A graph with a sheen layer compiles the sheen into its surface, and one
@@ -1403,8 +1586,12 @@ mod transmission_tests {
         let none = compile_material_graph(&graph, &Default::default()).unwrap();
         assert!(!none.contains("SURFACE_FLAG_SHEEN"));
         if let Some(output) = graph.nodes.get_mut("out") {
-            output.properties.insert(SHEEN_COLOR.into(), serde_json::json!([0.05, 0.17, 0.5]));
-            output.properties.insert(SHEEN_ROUGHNESS.into(), serde_json::json!(0.6));
+            output
+                .properties
+                .insert(SHEEN_COLOR.into(), serde_json::json!([0.05, 0.17, 0.5]));
+            output
+                .properties
+                .insert(SHEEN_ROUGHNESS.into(), serde_json::json!(0.6));
         }
         assert_eq!(sheen(&graph), Some(([0.05, 0.17, 0.5], 0.6)));
         let some = compile_material_graph(&graph, &Default::default()).unwrap();
@@ -1417,10 +1604,16 @@ mod transmission_tests {
     fn a_clearcoat_is_compiled_into_the_surface() {
         let mut graph = graph_with_transmission(None);
         assert!(clearcoat(&graph).is_none());
-        assert!(!compile_material_graph(&graph, &Default::default()).unwrap().contains("SURFACE_FLAG_CLEARCOAT"));
+        assert!(!compile_material_graph(&graph, &Default::default())
+            .unwrap()
+            .contains("SURFACE_FLAG_CLEARCOAT"));
         if let Some(output) = graph.nodes.get_mut("out") {
-            output.properties.insert(CLEARCOAT.into(), serde_json::json!(1.0));
-            output.properties.insert(CLEARCOAT_ROUGHNESS.into(), serde_json::json!(0.1));
+            output
+                .properties
+                .insert(CLEARCOAT.into(), serde_json::json!(1.0));
+            output
+                .properties
+                .insert(CLEARCOAT_ROUGHNESS.into(), serde_json::json!(0.1));
         }
         assert_eq!(clearcoat(&graph), Some((1.0, 0.1)));
         let some = compile_material_graph(&graph, &Default::default()).unwrap();
@@ -1435,7 +1628,9 @@ mod transmission_tests {
         let lit = compile_material_graph(&graph, &Default::default()).unwrap();
         assert!(!lit.contains("emissive = albedo.rgb;"));
         if let Some(output) = graph.nodes.get_mut("out") {
-            output.properties.insert(UNLIT.into(), serde_json::json!(true));
+            output
+                .properties
+                .insert(UNLIT.into(), serde_json::json!(true));
         }
         assert!(unlit(&graph));
         let some = compile_material_graph(&graph, &Default::default()).unwrap();
@@ -1448,12 +1643,25 @@ mod transmission_tests {
     /// row's share, the one every reader of the material takes.
     #[test]
     fn only_a_transmitting_graph_compiles_the_two_sided_lobe() {
-        let none = compile_material_graph(&graph_with_transmission(None), &Default::default()).unwrap();
+        let none =
+            compile_material_graph(&graph_with_transmission(None), &Default::default()).unwrap();
         assert!(!none.contains("SURFACE_FLAG_TWO_SIDED"), "{none}");
         assert!(!none.contains("material_transmission"));
-        let some = compile_material_graph(&graph_with_transmission(Some(serde_json::json!(0.4))), &Default::default()).unwrap();
+        let some = compile_material_graph(
+            &graph_with_transmission(Some(serde_json::json!(0.4))),
+            &Default::default(),
+        )
+        .unwrap();
         assert!(some.contains("SURFACE_FLAG_TWO_SIDED"));
         assert!(some.contains("material_transmission(material)"));
-        assert!(some.starts_with(none.split("/*RADIANT_GRAPH_BODY*/").next().unwrap().trim_end_matches('\n')), "the graph's own function is the same");
+        assert!(
+            some.starts_with(
+                none.split("/*RADIANT_GRAPH_BODY*/")
+                    .next()
+                    .unwrap()
+                    .trim_end_matches('\n')
+            ),
+            "the graph's own function is the same"
+        );
     }
 }
