@@ -10,7 +10,7 @@
 
 pub mod renderer;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use gpui::*;
 use graphy::GraphDescription;
 use graphy_gpui::canvas::GraphCanvas;
+use plugin_editor_api::surface_animation::{surface_animation, SurfaceAnimation};
 
 use crate::editor::panel::ShaderEditorPanel;
 use crate::features::compilation::lowering::{node_title, pin_preview_graph};
@@ -323,7 +324,7 @@ pub struct PinPreview {
     pending: Option<PendingBuild>,
     debounce: PreviewDebounce,
     started: Instant,
-    driver: Rc<Cell<u64>>,
+    animation: SurfaceAnimation,
 }
 
 impl PinPreview {
@@ -343,7 +344,7 @@ impl PinPreview {
             pending: None,
             debounce: PreviewDebounce::default(),
             started: Instant::now(),
-            driver: Rc::new(Cell::new(0)),
+            animation: Default::default(),
         }
     }
 
@@ -564,9 +565,14 @@ impl Render for PinPreview {
             Some(surface) => wgpu_surface(surface.clone()).size_full().into_any_element(),
             None => div().size_full().bg(gpui::rgb(0x0d0d0d)).into_any_element(),
         };
-        let driver = frame_driver(&cx.entity(), &self.driver)
-            .absolute()
-            .inset_0();
+        let driver = surface_animation(
+            &cx.entity(),
+            &mut self.animation,
+            FRAME_INTERVAL,
+            |view: &mut Self, _, window, cx| view.frame(window, cx),
+        )
+        .absolute()
+        .inset_0();
         div()
             .size_full()
             .flex()
@@ -585,59 +591,6 @@ impl Render for PinPreview {
                     .child(driver),
             )
     }
-}
-
-/// Invisible element that draws the preview when GPUI hands it geometry and
-/// re-ticks while the preview lives, without rebuilding views.
-struct FrameDriver {
-    generation: u64,
-    current: Rc<Cell<u64>>,
-    entity: WeakEntity<PinPreview>,
-    pending: Cell<bool>,
-}
-
-impl FrameDriver {
-    fn tick(self: &Rc<Self>, window: &mut Window, cx: &mut App) {
-        if self.current.get() != self.generation || self.pending.get() {
-            return;
-        }
-        let Some(entity) = self.entity.upgrade() else {
-            return;
-        };
-        let again = entity.update(cx, |view, cx| view.frame(window, cx));
-        if !again {
-            return;
-        }
-        self.pending.set(true);
-        let weak = Rc::downgrade(self);
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor().timer(FRAME_INTERVAL).await;
-                let Some(driver) = weak.upgrade() else { return };
-                driver.pending.set(false);
-                let _ = cx.update(|window, cx| {
-                    if driver.current.get() == driver.generation
-                        && window.was_view_rendered(driver.entity.entity_id())
-                    {
-                        driver.tick(window, cx);
-                        window.refresh_buffers();
-                    }
-                });
-            })
-            .detach();
-    }
-}
-
-fn frame_driver(entity: &Entity<PinPreview>, current: &Rc<Cell<u64>>) -> gpui::Div {
-    let generation = current.get().wrapping_add(1);
-    current.set(generation);
-    let driver = Rc::new(FrameDriver {
-        generation,
-        current: current.clone(),
-        entity: entity.downgrade(),
-        pending: Cell::new(false),
-    });
-    div().on_frame(move |_geometry, window, cx| driver.tick(window, cx))
 }
 
 #[cfg(test)]
