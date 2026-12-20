@@ -40,6 +40,8 @@ pulsar_reflection = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `asset`'s tests read and write documents.
+serde_json = { workspace = true }
 naga = { version = "30", features = ["wgsl-in"] }
 image = { workspace = true, features = ["png"] }
 

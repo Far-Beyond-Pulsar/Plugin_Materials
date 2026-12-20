@@ -124,6 +124,10 @@ fn scene_texture_slot_extent(slot: u32) -> vec2<u32> {
     return textureDimensions(scene_textures[slot]);
 }
 
+// Scales every screen footprint a texture is read at (`UpscaleOptions`): below
+// 1 in an upscaled view, whose entry points set it from `camera.view_info.x`.
+var<private> scene_texture_footprint: f32 = 1.0;
+
 // Implicit derivatives: a fragment stage.
 fn scene_texture_slot_read(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSample(scene_textures[slot], scene_sampler, uv);
@@ -158,11 +162,11 @@ fn scene_texture_extent(handle: u32) -> vec2<u32> {
 // Implicit derivatives: a fragment stage.
 fn scene_texture_read(handle: u32, uv: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
-    let dx = dpdx(uv);
-    let dy = dpdy(uv);
+    let dx = dpdx(uv) * scene_texture_footprint;
+    let dy = dpdy(uv) * scene_texture_footprint;
     // The implicit read is taken in uniform control flow whatever the texture is (a derivative
     // may not follow a branch on data); a tiled texture's own read replaces it.
-    let texel = scene_texture_slot_read(entry.physical, uv);
+    let texel = scene_texture_slot_read_grad(entry.physical, uv, dx, dy);
     if scene_tiled_is(entry) {
         return scene_tiled_read_grad(entry, uv, dx, dy);
     }
@@ -193,10 +197,10 @@ fn scene_texture_read_grad(handle: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f
 // texture unit is given (`dpdx(uv)`, `dpdy(uv)`).
 fn scene_texture_sample(handle: u32, uv: vec2<f32>) -> vec4<f32> {
     let entry = scene_texture_entry(handle);
-    let dx = dpdx(uv);
-    let dy = dpdy(uv);
+    let dx = dpdx(uv) * scene_texture_footprint;
+    let dy = dpdy(uv) * scene_texture_footprint;
     texture_demand_note(handle, entry, uv, dx, dy);
-    let texel = scene_texture_slot_read(entry.physical, uv);
+    let texel = scene_texture_slot_read_grad(entry.physical, uv, dx, dy);
     if scene_tiled_is(entry) {
         return scene_tiled_read_grad(entry, uv, dx, dy);
     }

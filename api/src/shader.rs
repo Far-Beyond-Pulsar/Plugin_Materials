@@ -254,8 +254,8 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
     // first (`let dx = dpdx(uv);`: the note, the tiled read and the expanded read all use them),
     // before the generic derivative rewrites below, which would zero them.
     let takes_derivatives = has_table || has_read || src.contains("fn scene_texture_read(");
-    rewrite(&mut out, "let dx = dpdx(uv);", "let dx = material_duv_dx;", takes_derivatives, &mut missing);
-    rewrite(&mut out, "let dy = dpdy(uv);", "let dy = material_duv_dy;", takes_derivatives, &mut missing);
+    rewrite(&mut out, "let dx = dpdx(uv) * scene_texture_footprint;", "let dx = material_duv_dx;", takes_derivatives, &mut missing);
+    rewrite(&mut out, "let dy = dpdy(uv) * scene_texture_footprint;", "let dy = material_duv_dy;", takes_derivatives, &mut missing);
     // Specular anti-aliasing's normal derivatives.
     let has_specular = src.contains("let du = dpdx(");
     rewrite(&mut out, "dpdx(n)", "material_dn_dx", has_specular, &mut missing);
@@ -860,9 +860,9 @@ mod loud_rewrites {
             crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
             MATERIAL_SURFACE_SNIPPET.source
         );
-        let moved = source.replace("let dx = dpdx(uv);", "let dx = dpdx(uv * 1.0);");
+        let moved = source.replace("let dx = dpdx(uv) * scene_texture_footprint;", "let dx = dpdx(uv * 1.0);");
         let error = try_explicit_gradients(&moved, true).expect_err("a derivative that did not lower");
-        assert!(error.missing.iter().any(|text| text.contains("let dx = dpdx(uv);")), "{error}");
+        assert!(error.missing.iter().any(|text| text.contains("let dx = dpdx(uv)")), "{error}");
         // A source with none of the functions is not an input the checks apply to.
         assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", true).is_ok());
         // The evaluator's read moved.

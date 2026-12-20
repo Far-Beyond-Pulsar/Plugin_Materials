@@ -142,8 +142,7 @@ fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<
     if !text.contains("fn scene_texture_entry(") {
         return;
     }
-    const CALLS: [(&str, &str); 2] = [
-        ("scene_texture_slot_read(entry.physical, uv)", "scene_texture_aniso_read(entry, uv)"),
+    const CALLS: [(&str, &str); 1] = [
         (
             "scene_texture_slot_read_grad(entry.physical, uv, dx, dy)",
             "scene_texture_aniso_read_grad(entry, uv, dx, dy)",
