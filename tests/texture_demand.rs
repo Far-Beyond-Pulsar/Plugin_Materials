@@ -570,3 +570,47 @@ fn a_compute_stage_notes_levels_and_bounds_the_slot() {
         assert_eq!(words[7], UNSEEN);
     });
 }
+
+/// A compute stage's points take turns (`texture_demand_take_turn`): one in sixteen notes in a
+/// frame, and each gets its turn within seventeen frames, also where only every second or fourth
+/// frame is the view's.
+#[test]
+fn a_compute_stages_points_take_turns() {
+    each_mode("turns", |gpu, bindless| {
+        let words = gpu.dispatch(
+            bindless,
+            r#"
+    // Slots 1 to 3: every point is reached in 17 frames of a view drawn every `step`th.
+    for (var s = 0u; s < 3u; s++) {
+        var reached = 0u;
+        for (var point = 100u; point < 164u; point++) {
+            var turns = 0u;
+            for (var k = 0u; k < 17u; k++) {
+                texture_demand_take_turn(point, 5u + (k << s));
+                turns += select(0u, 1u, texture_demand_live);
+            }
+            reached += select(0u, 1u, turns >= 1u && turns <= 2u);
+        }
+        texture_demand_live = reached == 64u;
+        scene_texture_note_level(1u + s, 1.0);
+    }
+    // Slot 4: one point in sixteen notes in a frame.
+    var noted = 0u;
+    for (var point = 0u; point < 64u; point++) {
+        texture_demand_take_turn(point, 3u);
+        noted += select(0u, 1u, texture_demand_live);
+    }
+    texture_demand_live = true;
+    scene_texture_note_level(4u, f32(noted));
+    // Slot 5: a point whose turn it is not notes nothing.
+    texture_demand_take_turn(4u, 3u);
+    scene_texture_note_level(5u, 1.0);
+"#,
+        );
+        for slot in 1..=3 {
+            assert_eq!(level(words[slot]), 1, "every point has a turn (a view of every {}th frame)", 1 << (slot - 1));
+        }
+        assert_eq!(level(words[4]), 4);
+        assert_eq!(words[5], UNSEEN);
+    });
+}
