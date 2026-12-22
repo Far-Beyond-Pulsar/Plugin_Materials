@@ -41,6 +41,8 @@ engine_state = { workspace = true }
 wgpu = { workspace = true }
 helio_component = { workspace = true }
 plugin_editor_api = { workspace = true }
+# The exporter and surface reader registrations.
+asset_export = { workspace = true }
 pulsar_scenedb = { workspace = true }
 # The editor's extension points.
 plugin_manager = { workspace = true, optional = true }
@@ -51,6 +53,7 @@ plugin_manager = { workspace = true, optional = true }
 # class a level decodes.
 meshes_component = { workspace = true }
 meshes_plugin = { workspace = true }
+asset_import = { workspace = true }
 pulsar_world_registry = { workspace = true }
 psgc = { workspace = true }
 pollster = "=0.4.0"

@@ -22,10 +22,18 @@ pollster = "=0.4.0"
 engine_state = { workspace = true }
 # Texture references in graphs resolve through the project's file index.
 engine_fs = { workspace = true }
+# The PNG exporter and the surface reader (`export`), and the neutral surface
+# description they speak.
+asset_export = { workspace = true }
+plugin_editor_api = { workspace = true }
 pulsar_reflection = { workspace = true }
 wgpu = { workspace = true }
 helio = { workspace = true }
+# The engine's depth convention (the preview program's depth test).
+helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
+# The frame's BSDF, which the preview program lights with.
+helio-frame-api = { workspace = true }
 helio-mats = { workspace = true }
 helio-pass-materials = { workspace = true }
 # The material assets: asset sources, texture residency and cooking (images

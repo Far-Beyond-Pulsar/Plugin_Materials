@@ -381,7 +381,7 @@ const MODES: [(MaterialBindingMode, bool); 2] =
 const ANGLES: [f32; 3] = [0.0, 0.5, 1.2];
 
 fn sampling(method: AnisotropyMethod) -> SceneSampling {
-    SceneSampling { method, project: PROJECT, alternative: ALTERNATIVE }
+    SceneSampling { method, project: PROJECT, alternative: ALTERNATIVE, anisotropic_demand: false }
 }
 
 /// A project with no key: the global method reads every texture with the project's sampler

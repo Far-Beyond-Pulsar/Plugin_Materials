@@ -7,7 +7,11 @@
 //! template exactly as a drawer composes it (`RadiantTemplate::compose`), so
 //! `radiant_eval_surface` produces the albedo, emissive and alpha the engine
 //! would. The program is a drawer's: a vertex stage (position, normal, UV)
-//! and a small fragment stage that lights the surface.
+//! and a small fragment stage that lights the surface with the frame's BSDF
+//! (`helio_frame_api::gbuffer::BSDF_SNIPPET`, the one every lighting model
+//! evaluates) under a fixed studio: one directional light and a sky-to-ground
+//! environment, so roughness, metallic, occlusion, specular and the normal
+//! output read as they do in a level. Opacity is not drawn (opaque).
 
 use crate::graph_preview::GraphPreview;
 
@@ -22,6 +26,7 @@ enable wgpu_binding_array;
 //!use texture_demand
 //!use scene_texture_table
 //!use frame_surface
+//!use frame_bsdf
 
 // The viewer's clock: its frame, and the time graph `time` nodes read (the
 // template's `radiant_graph_time` reads `globals.time` from the tag below).
@@ -65,6 +70,52 @@ struct VertexOutput {
     return out;
 }
 
+// Where the eye is, from the view-projection: the point whose clip x, y and w
+// are 0 (three planes, rows 0, 1 and 3, meeting). `w` of the answer is 0 for
+// a parallel projection, which has no such point.
+fn viewer_eye() -> vec4<f32> {
+    let rows = transpose(viewer_uniforms.view_proj);
+    let a = rows[0];
+    let b = rows[1];
+    let c = rows[3];
+    let det = dot(a.xyz, cross(b.xyz, c.xyz));
+    if abs(det) < 1e-8 {
+        return vec4<f32>(0.0);
+    }
+    let p = a.w * cross(b.xyz, c.xyz) + b.w * cross(c.xyz, a.xyz) + c.w * cross(a.xyz, b.xyz);
+    return vec4<f32>(-p / det, 1.0);
+}
+
+// The studio's environment radiance toward `d`, blurred toward its mean as
+// `roughness` grows.
+fn viewer_environment(d: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let ground = vec3<f32>(0.10, 0.09, 0.08);
+    let horizon = vec3<f32>(0.55, 0.57, 0.60);
+    let zenith = vec3<f32>(0.30, 0.36, 0.46);
+    let y = clamp(d.y, -1.0, 1.0);
+    let sharp = select(mix(horizon, ground, smoothstep(0.0, 0.25, -y)), mix(horizon, zenith, smoothstep(0.0, 0.8, y)), y >= 0.0);
+    let mean = mix(ground, mix(horizon, zenith, 0.5), y * 0.5 + 0.5);
+    return mix(sharp, mean, clamp(roughness, 0.0, 1.0));
+}
+
+fn viewer_lit(surface: SurfaceData, n_geom: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    var s = surface;
+    s.normal = normalize(s.normal);
+    let eye = viewer_eye();
+    var v = n_geom;
+    if eye.w > 0.0 {
+        v = normalize(eye.xyz - world_position);
+    }
+    let cos_o = clamp(dot(s.normal, v), 1e-4, 1.0);
+    let light_dir = normalize(vec3<f32>(0.5, 1.0, 0.8));
+    let direct = bsdf_eval(s, v, light_dir) * 2.4;
+    let diffuse = bsdf_diffuse_reflectance(s, cos_o) * viewer_environment(s.normal, 1.0);
+    let alpha = bsdf_alphas(s);
+    let specular = bsdf_specular_reflectance(cos_o, sqrt(alpha.x * alpha.y), s.specular_f0)
+        * viewer_environment(reflect(-v, s.normal), s.roughness);
+    return direct + (diffuse + specular) * s.ao;
+}
+
 @fragment fn viewer_fs(input: VertexOutput) -> @location(0) vec4<f32> {
     var material: GpuMaterial;
     material.base_color = vec4<f32>(1.0);
@@ -77,17 +128,28 @@ struct VertexOutput {
     textures.occlusion.texture_index = MATERIAL_NO_TEXTURE;
     textures.specular_color.texture_index = MATERIAL_NO_TEXTURE;
     textures.specular_weight.texture_index = MATERIAL_NO_TEXTURE;
+    // The preview's vertices carry no tangent: the frame a normal map is read
+    // on comes from the screen's derivatives, in the engine's convention
+    // (`bitangent = cross(normal, tangent) * sign`, toward decreasing V).
+    let n_geom = normalize(input.world_normal);
+    let dp1 = dpdx(input.world_position);
+    let dp2 = dpdy(input.world_position);
+    let duv1 = dpdx(input.tex_coords);
+    let duv2 = dpdy(input.tex_coords);
+    let turn = sign(duv1.x * duv2.y - duv2.x * duv1.y);
+    let tangent = (dp1 * duv2.y - dp2 * duv1.y) * turn;
+    let up_image = (dp1 * duv2.x - dp2 * duv1.x) * turn;
+    let bitangent_sign = select(1.0, -1.0, dot(cross(n_geom, tangent), up_image) < 0.0);
+    let eye = viewer_eye();
     let surface = radiant_eval_surface(material, textures, MaterialInput(
         input.clip_position, input.world_position, input.world_normal,
-        vec3<f32>(1.0, 0.0, 0.0), 1.0, input.tex_coords, input.tex_coords,
-        vec3<f32>(0.0), globals.frame,
+        tangent, bitangent_sign, input.tex_coords, input.tex_coords,
+        eye.xyz, globals.frame,
     ));
 
     var rgb = surface.albedo.rgb;
     if viewer_uniforms.render_mode.x == 0u {
-        let n = normalize(input.world_normal);
-        let light_dir = normalize(vec3<f32>(0.5, 1.0, 0.8));
-        rgb = rgb * (0.3 + 0.7 * max(dot(n, light_dir), 0.0));
+        rgb = viewer_lit(surface, n_geom, input.world_position);
     }
     rgb = clamp(rgb + surface.emissive, vec3<f32>(0.0), vec3<f32>(1.0));
     // Surface values are linear; the viewer's target is not sRGB.
@@ -349,7 +411,7 @@ pub fn build(
         depth_stencil: ctx.depth_format.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(helio_core::depth::NEARER),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -385,5 +447,10 @@ pub fn program_source(preview: &GraphPreview) -> Result<String, String> {
     let template = template
         .get(helio_mats::MATERIAL_CLASS_DEFAULT)
         .ok_or("the default Radiant template is missing")?;
-    Ok(template.compose(VIEWER_PROGRAM, &preview.snippet, preview_binding(slots), &[]))
+    Ok(template.compose(
+        VIEWER_PROGRAM,
+        &preview.snippet,
+        preview_binding(slots),
+        &[helio_frame_api::gbuffer::BSDF_SNIPPET],
+    ))
 }
