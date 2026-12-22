@@ -44,6 +44,8 @@ serde_json = { workspace = true, optional = true }
 serde_json = { workspace = true }
 naga = { version = "30", features = ["wgsl-in"] }
 image = { workspace = true, features = ["png"] }
+# `tests/bins_gpu.rs`: a device.
+pollster = { version = "0.4" }
 
 [lints]
 workspace = true

@@ -67,10 +67,10 @@ calls the evaluator and stores what it wants, and WGSL that says which
 program each point names. The module owns the rest: the program list
 (`MaterialPrograms`), compiles off the frame, the sort by program
 (`material_bins.wgsl`), the material bindings and the indirect dispatches
-(`MaterialDispatch`). A program that is not ready, or past
-`MAX_MATERIAL_BINS`, is evaluated by the table-driven one unless the user waits
-for it (`MaterialKernels::outstanding`). Its users are the meshes' ray hits
-and their impostor bake.
+(`MaterialDispatch`). A program that is not ready, or one of more than
+`MAX_MATERIAL_BINS` with points in one frame, is evaluated by the table-driven
+one unless the user waits for it (`MaterialKernels::outstanding`). Its users are
+the meshes' ray hits, their virtual geometry and their impostor bake.
 
 ## Texture slots and their UV transforms
 

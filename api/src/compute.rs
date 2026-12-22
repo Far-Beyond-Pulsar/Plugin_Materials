@@ -30,9 +30,12 @@
 //! a count with workgroup-local histograms, a prefix over the bins, a scatter
 //! into each bin's list) and each bin's program runs over its own list by an
 //! indirect dispatch. At most [`MAX_MATERIAL_BINS`] bins, bin 0 the
-//! table-driven one: a program not compiled yet, one that failed, and
-//! programs past the bound are evaluated by the table-driven program (their
-//! row's factors and textures), never left without a surface.
+//! table-driven one: a program not compiled yet, one that failed, and one
+//! without a bin are evaluated by the table-driven program (their row's
+//! factors and textures), never left without a surface. The count marks each
+//! program it met without a bin, so a program that comes into view takes one
+//! once the mark is read back, frames later; with fewer programs than bins
+//! [`MaterialDispatch::bin_every_program`] avoids even that.
 //!
 //! The bins' dispatches overlap (`ComputeCmds::begin_overlap`: no barrier
 //! between them, their arguments validated together): a bin with few points
@@ -45,7 +48,7 @@
 //! dispatch no workgroups), each kernel over its own points only, the bins
 //! running concurrently.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -58,9 +61,11 @@ use crate::{
 };
 
 /// The most bins an evaluation takes in a frame (bin 0 the table-driven
-/// evaluation): programs past it are evaluated by the table-driven program
-/// that frame. `MATERIAL_BINS` in the shaders.
-pub const MAX_MATERIAL_BINS: usize = 64;
+/// evaluation): what a point's rank word has bits for. It bounds the programs
+/// with points in one frame, not the programs a scene has: with more ready
+/// than bins, those the points named last take them. `MATERIAL_BINS` in the
+/// shaders.
+pub const MAX_MATERIAL_BINS: usize = 256;
 /// `u32` words of a bin (`material_bin_layout.wgsl`).
 const BIN_WORDS: u64 = 8;
 /// The bin-table entry of a dispatch over every point.
@@ -569,18 +574,22 @@ pub struct MaterialDispatch {
     /// Program index to bin, as last uploaded.
     remap: wgpu::Buffer,
     remap_rows: Vec<u32>,
+    /// The programs of the remap's rows.
+    listed: Vec<MaterialProgram>,
     /// This frame's bins: bin 0 the table-driven program, bin `k` the
     /// program of its entry.
     bins: Vec<Pipelines>,
     /// Bin `k`'s program (bin 0 the table's).
     bin_programs: Vec<MaterialProgram>,
-    /// How many points each program had in the last frame read back
-    /// ([`Self::set_programs`]): a program known to have had none takes no
-    /// bin (no dispatch) and its points, if it gets some, are evaluated by
-    /// the table for the frame or two before its count comes back.
-    points_of: HashMap<MaterialProgram, u32>,
-    /// The bins' counts, copied each binned frame and read back without
-    /// waiting: three slots in flight.
+    /// The programs known to have had no point in the last frame read back
+    /// ([`Self::set_programs`]): they take no bin (no dispatch), or only one
+    /// that is left over, and their points, if they get some, are evaluated
+    /// by the table for the frame or two before their mark comes back.
+    without_points: HashSet<MaterialProgram>,
+    /// Ready programs without a bin this frame.
+    unbinned: usize,
+    /// The bins' counts and the programs' marks, copied each binned frame and
+    /// read back without waiting: three slots in flight.
     readback: [Readback; 3],
     readback_next: usize,
     /// Measurement only: each bin in a pass of its own, its end stamped.
@@ -595,7 +604,7 @@ pub struct MaterialDispatch {
     binning: Option<(u64, wgpu::Buffer, wgpu::Buffer)>,
     /// Each bin's indirect arguments, list offset and count.
     bin_args: wgpu::Buffer,
-    /// The count pass's counter a bin.
+    /// The count pass's counter a bin, then the programs' marks.
     counters: wgpu::Buffer,
     /// A profile's stage timestamps ([`Self::set_stage_timestamps`]).
     timestamps: Option<(wgpu::QuerySet, u32)>,
@@ -613,10 +622,12 @@ impl MaterialDispatch {
             variant,
             remap: remap_buffer(device, 1),
             remap_rows: vec![0],
+            listed: vec![MaterialProgram::TABLE],
             bins: vec![table],
             bin_programs: vec![MaterialProgram::TABLE],
-            points_of: HashMap::new(),
-            readback: std::array::from_fn(|_| Readback::new(device)),
+            without_points: HashSet::new(),
+            unbinned: 0,
+            readback: std::array::from_fn(|_| Readback::new(device, 1)),
             readback_next: 0,
             bin_timestamps: None,
             every: false,
@@ -631,12 +642,7 @@ impl MaterialDispatch {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
-            counters: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Material bin counters"),
-                size: MAX_MATERIAL_BINS as u64 * 4,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
+            counters: counter_buffer(device, 1),
             timestamps: None,
             groups: None,
             materials: None,
@@ -649,7 +655,7 @@ impl MaterialDispatch {
 
     /// Takes this frame's programs (`None`: the table-driven one alone):
     /// starts the compiles of those not asked for yet, gives each compiled
-    /// one a bin while there are bins, and writes the program-to-bin table
+    /// one a bin while there are bins (those with points first), and writes the program-to-bin table
     /// through `write` (buffer, offset, bytes) when it changed.
     pub fn set_programs(
         &mut self,
@@ -664,24 +670,29 @@ impl MaterialDispatch {
         self.bin_programs.truncate(1);
         self.seen = programs.map_or(0, |p| p.programs().len());
         self.waiting = 0;
-        for (index, program) in list.iter().enumerate() {
-            let Some(pipelines) = self.kernels.ready(device, *program) else {
-                self.waiting += usize::from(self.kernels.waits_for_graph(*program));
-                continue;
-            };
-            // A program last seen with no points here: no bin.
-            if !self.every && self.points_of.get(program) == Some(&0) {
-                continue;
-            }
-            if self.bins.len() < MAX_MATERIAL_BINS {
-                rows[index] = self.bins.len() as u32;
-                self.bins.push(pipelines);
-                self.bin_programs.push(*program);
+        let mut ready = Vec::new();
+        for (index, program) in list.iter().enumerate().skip(1) {
+            match self.kernels.ready(device, *program) {
+                Some(pipelines) => ready.push((index, *program, pipelines)),
+                None => self.waiting += usize::from(self.kernels.waits_for_graph(*program)),
             }
         }
+        let programs: Vec<MaterialProgram> = ready.iter().map(|(_, program, _)| *program).collect();
+        let binned = programs_to_bin(&programs, &self.without_points, self.every);
+        self.unbinned = ready.len() - binned.iter().filter(|binned| **binned).count();
+        for ((index, program, pipelines), _) in
+            ready.into_iter().zip(binned).filter(|(_, binned)| *binned)
+        {
+            rows[index] = self.bins.len() as u32;
+            self.bins.push(pipelines);
+            self.bin_programs.push(program);
+        }
+        self.listed.clear();
+        self.listed.extend_from_slice(list);
         if rows != self.remap_rows {
             if self.remap.size() < (rows.len() * 4) as u64 {
                 self.remap = remap_buffer(device, rows.len());
+                self.counters = counter_buffer(device, rows.len());
                 self.groups = None;
             }
             write(&self.remap, 0, bytemuck::cast_slice(&rows));
@@ -700,8 +711,17 @@ impl MaterialDispatch {
                         if let Ok(view) = view {
                             let words: &[u32] = bytemuck::cast_slice(&view);
                             for (k, program) in slot.programs.iter().enumerate().skip(1) {
-                                self.points_of
-                                    .insert(*program, words[k * BIN_WORDS as usize + 4]);
+                                if words[k * BIN_WORDS as usize + 4] == 0 {
+                                    self.without_points.insert(*program);
+                                } else {
+                                    self.without_points.remove(program);
+                                }
+                            }
+                            let marks = &words[MAX_MATERIAL_BINS * BIN_WORDS as usize..];
+                            for (index, program) in slot.listed.iter().enumerate() {
+                                if marks[index / 32] & (1 << (index % 32)) != 0 {
+                                    self.without_points.remove(program);
+                                }
                             }
                         }
                     }
@@ -729,9 +749,9 @@ impl MaterialDispatch {
         }
     }
 
-    /// Every ready program takes a bin, whatever points it had last time: for
-    /// points that differ from one record to the next, where last time's
-    /// counts say nothing.
+    /// Every ready program takes a bin, whatever points it had last time,
+    /// while there are bins for all: for points that differ from one record to
+    /// the next, where last time's counts say little.
     pub fn bin_every_program(&mut self) {
         self.every = true;
     }
@@ -887,7 +907,7 @@ impl MaterialDispatch {
                 end_of_pass_write_index: Some(base + 2 * stage + 1),
             })
         };
-        if self.bins.len() == 1 {
+        if self.bins.len() == 1 && self.unbinned == 0 {
             // Every point's program is the table-driven one: no binning.
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
@@ -957,12 +977,20 @@ impl MaterialDispatch {
             }
             pass.end_overlap();
         }
-        // The bins' counts, read back frames later, so programs with no
-        // points take no bin.
+        // The bins' counts and the programs' marks, read back frames later, so
+        // programs with no points take no bin and those that got some do.
         let slot = &mut self.readback[self.readback_next];
         if slot.state.load(Ordering::Acquire) == READBACK_IDLE {
-            cmds.copy_buffer_to_buffer(bins, 0, &slot.buffer, 0, slot.buffer.size());
+            let marks_at = MAX_MATERIAL_BINS as u64 * 4;
+            let marks = self.counters.size() - marks_at;
+            if slot.buffer.size() != bins.size() + marks {
+                *slot = Readback::new(device, marks / 4);
+            }
+            cmds.copy_buffer_to_buffer(bins, 0, &slot.buffer, 0, bins.size());
+            cmds.copy_buffer_to_buffer(&self.counters, marks_at, &slot.buffer, bins.size(), marks);
+            cmds.clear_buffer(&self.counters, marks_at, Some(marks));
             slot.programs.clone_from(&self.bin_programs);
+            slot.listed.clone_from(&self.listed);
             slot.state.store(READBACK_COPIED, Ordering::Release);
             self.readback_next = (self.readback_next + 1) % self.readback.len();
         }
@@ -979,22 +1007,63 @@ struct Readback {
     buffer: wgpu::Buffer,
     /// Bin `k`'s program when the counts were copied.
     programs: Vec<MaterialProgram>,
+    /// The programs of the marks.
+    listed: Vec<MaterialProgram>,
     state: Arc<AtomicU8>,
 }
 
 impl Readback {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, mark_words: u64) -> Self {
         Self {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Material bin counts"),
-                size: MAX_MATERIAL_BINS as u64 * BIN_WORDS * 4,
+                size: (MAX_MATERIAL_BINS as u64 * BIN_WORDS + mark_words) * 4,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
             programs: Vec::new(),
+            listed: Vec::new(),
             state: Arc::new(AtomicU8::new(READBACK_IDLE)),
         }
     }
+}
+
+/// Which of the ready `programs` take a bin (bin 0 is the table's): those not
+/// known to be without points, then, for `every`, the others while bins are
+/// left.
+fn programs_to_bin(
+    programs: &[MaterialProgram],
+    without_points: &HashSet<MaterialProgram>,
+    every: bool,
+) -> Vec<bool> {
+    let mut left = MAX_MATERIAL_BINS - 1;
+    let mut take = |wanted: bool| {
+        let taken = wanted && left > 0;
+        left -= usize::from(taken);
+        taken
+    };
+    let mut binned: Vec<bool> = programs
+        .iter()
+        .map(|program| take(!without_points.contains(program)))
+        .collect();
+    if every {
+        for (binned, program) in binned.iter_mut().zip(programs) {
+            *binned |= take(without_points.contains(program));
+        }
+    }
+    binned
+}
+
+/// The count pass's counters, then a mark bit for each of `programs`.
+fn counter_buffer(device: &wgpu::Device, programs: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Material bin counters"),
+        size: (MAX_MATERIAL_BINS as u64 + programs.div_ceil(32) as u64) * 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn remap_buffer(device: &wgpu::Device, rows: usize) -> wgpu::Buffer {
@@ -1020,6 +1089,30 @@ mod tests {
         ] {
             assert!(layout.contains(&line), "{line}");
         }
+    }
+
+    /// With more programs than bins, those with points take them; with fewer,
+    /// a user that asks for every program gets every one.
+    #[test]
+    fn the_programs_with_points_take_the_bins() {
+        let program = |graph_hash| MaterialProgram {
+            template: 0,
+            graph_hash,
+        };
+        let programs: Vec<_> = (1..=300).map(program).collect();
+        // Only the last 40 of 300 have points.
+        let without: HashSet<_> = programs[..260].iter().copied().collect();
+        let binned = programs_to_bin(&programs, &without, false);
+        assert!(binned[..260].iter().all(|b| !b) && binned[260..].iter().all(|b| *b));
+        let binned = programs_to_bin(&programs, &without, true);
+        assert!(binned[260..].iter().all(|b| *b));
+        assert_eq!(binned.iter().filter(|b| **b).count(), MAX_MATERIAL_BINS - 1);
+        assert!(programs_to_bin(&programs[..200], &without, true)
+            .iter()
+            .all(|b| *b));
+        // Nothing known yet: as many as there are bins.
+        let binned = programs_to_bin(&programs, &HashSet::new(), false);
+        assert_eq!(binned.iter().filter(|b| **b).count(), MAX_MATERIAL_BINS - 1);
     }
 
     #[test]
