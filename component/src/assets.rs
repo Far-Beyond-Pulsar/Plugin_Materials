@@ -122,6 +122,8 @@ impl MaterialAsset for LoadedMaterial {
             Self::Surface(surface) => MaterialInputs {
                 definition: serde_json::to_vec(surface).unwrap_or_default(),
                 files: Vec::new(),
+                emits: surface.glows(),
+                translucent: surface.alpha < 1.0,
             },
             Self::Graph(graph) => MaterialInputs {
                 // A graph with no transmission is keyed as it was, so the atlases
@@ -169,6 +171,8 @@ impl MaterialAsset for LoadedMaterial {
                     .iter()
                     .map(|texture| texture.image.source().to_path_buf())
                     .collect(),
+                emits: graph.emits,
+                translucent: graph.translucency.is_some() || graph.glass.is_some(),
             },
         }
     }
