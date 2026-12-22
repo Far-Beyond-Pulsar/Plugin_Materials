@@ -83,6 +83,11 @@ impl Default for SurfaceValues {
 }
 
 impl SurfaceValues {
+    /// Whether it gives off light of its own.
+    pub fn glows(&self) -> bool {
+        self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0)
+    }
+
     /// The values as a material row, sampling `texture_slots` (base colour,
     /// normal, roughness, emissive, occlusion; [`GpuMaterial::NO_TEXTURE`]
     /// for none). `alpha < 1` selects the blended, transparent-only path
@@ -93,8 +98,7 @@ impl SurfaceValues {
         if alpha < 1.0 {
             flags |= FLAG_ALPHA_BLEND | FLAG_TRANSPARENT_ONLY;
         }
-        let glows = self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0);
-        flags |= crate::emission_flags(glows, self.emissive_lights_scene);
+        flags |= crate::emission_flags(self.glows(), self.emissive_lights_scene);
         // `alpha_cutoff` is not applied here: a scalar surface has no texture to cut by.
         // A graph's row applies it over the graph's base colour texture.
         if self.double_sided {
@@ -281,6 +285,10 @@ pub struct MaterialInputs {
     pub definition: Vec<u8>,
     /// The image files it samples, whose contents are part of it.
     pub files: Vec<std::path::PathBuf>,
+    /// It gives off light of its own.
+    pub emits: bool,
+    /// What is behind it shows through it: it blends, or refracts.
+    pub translucent: bool,
 }
 
 /// The payload of a [`MATERIAL_ASSET_KIND`] asset, as the plugin's loader
