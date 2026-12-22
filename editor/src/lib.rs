@@ -6,6 +6,9 @@
 
 use plugin_editor_api::*;
 
+/// The file manager's double-sided switch over materials (the root registers it).
+pub use materials_graph_editor::DOUBLE_SIDED_SWITCH;
+
 /// The material graph editor as a linked editor provider: opens `.material`
 /// assets, offers the graph's AI tools, and does the graph editor's startup
 /// work (node definitions, thumbnails, the import companion) when the host

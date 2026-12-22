@@ -1,5 +1,5 @@
 //! What the materials plugin registers for the editor (the `editor`
-//! feature): the material graph editor.
+//! feature): the material graph editor and the double-sided switch.
 
 use materials_editor::MaterialGraphEditorProvider;
 
@@ -13,5 +13,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         id: MaterialGraphEditorProvider::ID,
         create: MaterialGraphEditorProvider::create,
+    });
+
+    // Double-sided, over a selection of materials in the file manager.
+    p.add(plugin_editor_api::AssetSwitchRegistration {
+        origin: p.origin(),
+        switch: &materials_editor::DOUBLE_SIDED_SWITCH,
     });
 }

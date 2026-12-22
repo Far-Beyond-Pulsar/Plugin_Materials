@@ -14,6 +14,7 @@ use graphy::{GraphCommand, GraphDescription, NodeInstance, Position};
 use graphy_gpui::canvas::{system_fonts, CanvasEvent, GraphCanvas};
 use graphy_gpui::{Action, GraphProfile as _};
 use graphy_render::Vec2;
+use materials_component::graph::DOUBLE_SIDED;
 use plugin_editor_api::{DocumentId, History, SharedHistory, UndoEntry, UndoService};
 use serde_json::Value;
 use ui::input::{InputEvent, InputState};
@@ -236,6 +237,9 @@ impl ShaderEditorPanel {
                 let answered = this.update(cx, |panel, cx| match request {
                     crate::ai_tools::LiveRequest::Read(reply) => {
                         let _ = reply.try_send(panel.graph_snapshot(cx));
+                    }
+                    crate::ai_tools::LiveRequest::SetSidedness(state) => {
+                        panel.set_sidedness(state, cx);
                     }
                     crate::ai_tools::LiveRequest::Apply(after, reply) => {
                         let result = panel.canvas.update(cx, |canvas, cx| {
@@ -626,6 +630,27 @@ impl ShaderEditorPanel {
         let _ = self.canvas.update(cx, |canvas, cx| {
             canvas.apply("Edit property", &[command], cx)
         });
+    }
+
+    /// Sets the material's sidedness (`features::sidedness`) on its output
+    /// node, as one edit.
+    pub(crate) fn set_sidedness(&mut self, state: usize, cx: &mut Context<Self>) {
+        let output = self
+            .canvas
+            .read(cx)
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.node_type == "fragment_output")
+            .map(|node| node.id.clone());
+        if let Some(output) = output {
+            self.set_node_property(
+                &output,
+                DOUBLE_SIDED,
+                crate::features::sidedness::property_of(state),
+                cx,
+            );
+        }
     }
 
     // ── Comments ───────────────────────────────────────────────────────────
