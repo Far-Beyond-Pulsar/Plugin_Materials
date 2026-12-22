@@ -327,7 +327,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         mode: helio_mats::MaterialBindingMode::BindingArray,
         max_textures: SLOTS,
     };
-    let global = SceneSampling { method: AnisotropyMethod::Global, project: 8, alternative: 2 };
+    let global = SceneSampling { method: AnisotropyMethod::Global, project: 8, alternative: 2, anisotropic_demand: false };
     let gradient = SceneSampling { method: AnisotropyMethod::Gradient, ..global };
     let classes = SceneSampling { method: AnisotropyMethod::Classes, ..global };
     let frag = wgpu::ShaderStages::FRAGMENT;
