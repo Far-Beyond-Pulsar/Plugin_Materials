@@ -26,6 +26,7 @@ use psgc::{
 };
 
 use crate::definitions::NodeDefinitions;
+use crate::features::unstated_sidedness;
 use crate::io::formats::{serialize_shader_with_header, ShaderAsset};
 
 /// The id stored with an import, so a re-import runs this companion again.
@@ -86,6 +87,7 @@ impl ImportCompanion for MaterialFromImages {
 
         let mut outputs = Vec::new();
         let mut used_names = Vec::<String>::new();
+        let mut written = Vec::new();
         // A surface the source states completely (factors) is a material even
         // with no image: glass, lamps.
         for surface in context
@@ -106,6 +108,10 @@ impl ImportCompanion for MaterialFromImages {
             if !engine_fs::virtual_fs::exists(&material.join(GRAPH_FILE)).unwrap_or(false) {
                 write_material(&material, folder, surface, context.project_root)?;
             }
+            written.push(unstated_sidedness::ImportedMaterial {
+                surface: surface.name.clone(),
+                graph_file: material.join(GRAPH_FILE),
+            });
             outputs.push(CompanionOutput {
                 path: material,
                 kind: "material".into(),
@@ -113,6 +119,7 @@ impl ImportCompanion for MaterialFromImages {
                 assign_to_slot: Some(surface.slot),
             });
         }
+        unstated_sidedness::report(context.project_root, context.source, &written);
         Ok(outputs)
     }
 }

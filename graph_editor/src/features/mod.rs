@@ -8,6 +8,7 @@ pub mod compilation;
 pub mod import_companion;
 pub mod preview;
 pub mod shader_model;
+mod unstated_sidedness;
 
 /// Initialize all feature modules that need startup registration
 pub fn initialize_features() {
