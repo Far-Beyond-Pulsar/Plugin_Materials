@@ -35,6 +35,8 @@ pub(crate) enum LiveRequest {
     Read(smol::channel::Sender<GraphDescription>),
     /// Make the canvas's graph this one, as one undo step.
     Apply(GraphDescription, smol::channel::Sender<Result<GraphDescription, String>>),
+    /// Take a sidedness saved outside the editor (`features::sidedness`).
+    SetSidedness(usize),
 }
 
 type LiveEditors = HashMap<PathBuf, smol::channel::Sender<LiveRequest>>;
@@ -51,6 +53,16 @@ pub(crate) fn register_live_editor(file_path: &Path) -> smol::channel::Receiver<
     let (sender, receiver) = smol::channel::unbounded();
     live_editors().insert(normalize_file_key(file_path), sender);
     receiver
+}
+
+/// Tell the editor showing the material in `folder`, if one is, that its
+/// saved sidedness is now `state`.
+pub(crate) fn set_live_sidedness(folder: &Path, state: usize) {
+    if let Some(editor) = live_editors().get(&normalize_file_key(folder)) {
+        // Unbounded, so this never waits for the UI thread; a closed editor
+        // is not an error.
+        let _ = editor.try_send(LiveRequest::SetSidedness(state));
+    }
 }
 
 /// The editor showing the active material, if one is open.

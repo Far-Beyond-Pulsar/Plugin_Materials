@@ -1,0 +1,11 @@
+# Material Graph Editor - hi
+
+Sidedness.Title: "दो-तरफ़ा"
+Sidedness.FromMesh: "मेश से"
+Sidedness.On: "चालू"
+Sidedness.Off: "बंद"
+Sidedness.NoOutput: "मटेरियल ग्राफ़ में कोई आउटपुट नोड नहीं है"
+Sidedness.Finding.Title: "%{asset} का नाम दो-तरफ़ा है पर वह एक तरफ़ से बनता है"
+Sidedness.Finding.Detail: "स्रोत मटेरियल '%{surface}' है, पर %{source} तरफ़ों के बारे में कुछ नहीं बताता, और नाम से यह तय नहीं होता। पीछे के फ़लक दिखने चाहिए तो मटेरियल को दो-तरफ़ा बनाएँ। दोबारा आयात करने पर ग्राफ़ बना रहता है।"
+Sidedness.Finding.Fix: "दो-तरफ़ा बनाएँ"
+Sidedness.Finding.OpenGraph: "ग्राफ़ फ़ाइल खोलें"

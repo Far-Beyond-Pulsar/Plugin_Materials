@@ -3,18 +3,23 @@
 //! FBX and OBJ materials carry no sidedness, so such a material is imported
 //! one-sided. Some libraries put it in the material's name instead
 //! (`Leaves.DoubleSided`). A name is not the source's data, so nothing is set
-//! from it: the import lists each such material in the Problems panel, and the
-//! person sets `double_sided` on its output node. A re-import keeps the graph,
-//! and so that choice.
+//! from it: the import lists each such material in the Problems panel, with a
+//! one-click fix.
+//! A re-import keeps the graph, and so that choice.
 
 use std::path::{Path, PathBuf};
 
-use materials_component::graph::{double_sided_set, DOUBLE_SIDED};
-use pulsar_findings::{Action, Category, Finding, Location, Severity};
+use editor_task_queue::{TaskDescription, TaskDuration};
+use materials_component::graph::double_sided_set;
+use pulsar_findings::{Action, Callback, Category, Finding, Location, Severity};
+use rust_i18n::t;
 
 /// The source formats with no way to state a material's sidedness. glTF states
 /// it (`doubleSided`), and the import takes it from there.
 const SILENT_FORMATS: [&str; 2] = ["fbx", "obj"];
+
+/// How the name of each import's findings starts.
+const SOURCE_PREFIX: &str = "Material sidedness#";
 
 /// The graph file of each material an import wrote or kept, with the name its
 /// surface has in the source.
@@ -45,7 +50,7 @@ pub(super) fn report(project_root: &Path, source: &Path, materials: &[ImportedMa
 
 /// The name the findings of an import of `source` are published under.
 fn findings_source(project_root: &Path, source: &Path) -> String {
-    format!("Material sidedness#{}", relative(project_root, source))
+    format!("{SOURCE_PREFIX}{}", relative(project_root, source))
 }
 
 fn relative(project_root: &Path, path: &Path) -> String {
@@ -75,6 +80,46 @@ fn states_sidedness(file: &Path) -> bool {
         .is_some_and(|asset| double_sided_set(&asset.main_graph).is_some())
 }
 
+/// Drop the entries about the material in `folder`: its graph now states its
+/// sidedness.
+pub(super) fn resolve(folder: &Path) {
+    let canonical = |path: &Path| {
+        engine_fs::virtual_fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let folder = canonical(folder);
+    for (name, findings) in pulsar_findings::snapshot().iter() {
+        if !name.starts_with(SOURCE_PREFIX) {
+            continue;
+        }
+        let left: Vec<Finding> = findings
+            .iter()
+            .filter(|finding| {
+                !matches!(&finding.location, Location::Asset(path) if canonical(path) == folder)
+            })
+            .cloned()
+            .collect();
+        if left.len() != findings.len() {
+            pulsar_findings::publish(name, left);
+        }
+    }
+}
+
+/// The one-click fix: save `double_sided` on in the graph, as an editor task.
+fn fix(graph_file: PathBuf) -> Action {
+    let id = format!("materials.double_sided|{}", graph_file.display());
+    Action::Run(Callback::new(id, move || {
+        let graph_file = graph_file.clone();
+        let description = TaskDescription::new(
+            t!("Sidedness.Finding.Fix").to_string(),
+            "Materials",
+            TaskDuration::Short,
+        );
+        editor_task_queue::global().submit(description, move |_| {
+            super::sidedness::write(&graph_file, super::sidedness::ON)
+        });
+    }))
+}
+
 fn finding(project_root: &Path, source: &Path, material: &ImportedMaterial) -> Finding {
     let folder = material.graph_file.parent().unwrap_or(&material.graph_file);
     let key = relative(project_root, folder);
@@ -82,19 +127,24 @@ fn finding(project_root: &Path, source: &Path, material: &ImportedMaterial) -> F
         key.clone(),
         Category::Project,
         Severity::Warning,
-        format!("{key} is named double sided but is drawn one-sided"),
+        t!("Sidedness.Finding.Title", asset = &key).to_string(),
     )
-    .detail(format!(
-        "The source material is '{}', but {} states no sidedness, and a name is not enough to \
-         set it. If its back faces should be seen, set \"{DOUBLE_SIDED}\": true in the output \
-         node's properties of the material's graph. A re-import keeps the graph.",
-        material.surface,
-        relative(project_root, source),
-    ))
+    .detail(
+        t!(
+            "Sidedness.Finding.Detail",
+            surface = &material.surface,
+            source = relative(project_root, source)
+        )
+        .to_string(),
+    )
     .subject(relative(project_root, source))
     .location(Location::Asset(folder.to_path_buf()))
     .action(
-        "Open graph file",
+        t!("Sidedness.Finding.Fix").to_string(),
+        fix(material.graph_file.clone()),
+    )
+    .action(
+        t!("Sidedness.Finding.OpenGraph").to_string(),
         Action::OpenFile {
             path: material.graph_file.clone(),
             line: 0,
@@ -105,6 +155,7 @@ fn finding(project_root: &Path, source: &Path, material: &ImportedMaterial) -> F
 
 #[cfg(test)]
 mod tests {
+    use materials_component::graph::DOUBLE_SIDED;
     use plugin_editor_api::{ImportCompanion, ImportCompanionContext, SourceSurface};
 
     use super::*;
@@ -186,5 +237,32 @@ mod tests {
         MaterialFromImages.run(&context).expect("re-import");
         assert_eq!(std::fs::read_to_string(&leaves).unwrap(), edited);
         assert!(published(root, &source).is_empty());
+    }
+
+    /// The entry's fix saves "on" and takes the entry off the list.
+    #[test]
+    fn choosing_a_side_clears_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("flag.obj");
+        let native = root.join("flag.mesh");
+        let image = root.join("cloth.png");
+        let surfaces = [surface(0, "Cloth.TwoSided", &image)];
+        let context = ImportCompanionContext {
+            project_root: root,
+            source: &source,
+            native_asset: &native,
+            surfaces: &surfaces,
+        };
+
+        let outputs = MaterialFromImages.run(&context).expect("materials");
+        let graph = outputs[0].path.join("shader_graph_save.json");
+        assert_eq!(published(root, &source).len(), 1);
+        crate::features::sidedness::write(&graph, crate::features::sidedness::ON).expect("fix");
+        assert!(published(root, &source).is_empty());
+        assert_eq!(
+            crate::features::sidedness::read(&graph),
+            Ok(crate::features::sidedness::ON)
+        );
     }
 }

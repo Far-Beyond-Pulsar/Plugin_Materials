@@ -1,0 +1,11 @@
+# Material Graph Editor - it
+
+Sidedness.Title: "Doppia faccia"
+Sidedness.FromMesh: "Dalla mesh"
+Sidedness.On: "Sì"
+Sidedness.Off: "No"
+Sidedness.NoOutput: "Il grafo del materiale non ha un nodo di uscita"
+Sidedness.Finding.Title: "%{asset} si chiama a doppia faccia ma è disegnato a faccia singola"
+Sidedness.Finding.Detail: "Il materiale di origine è '%{surface}', ma %{source} non indica le facce, e un nome non basta per impostarle. Se le facce posteriori devono vedersi, rendi il materiale a doppia faccia. Una reimportazione mantiene il grafo."
+Sidedness.Finding.Fix: "Rendi a doppia faccia"
+Sidedness.Finding.OpenGraph: "Apri il file del grafo"
