@@ -128,7 +128,9 @@ impl MaterialAsset for LoadedMaterial {
             Self::Graph(graph) => MaterialInputs {
                 // A graph with no transmission is keyed as it was, so the atlases
                 // baked from it stay valid.
-                definition: if graph.double_sided == Some(true) {
+                // An explicit "off" is its own key: "not set" takes the source material's
+                // sidedness.
+                definition: if let Some(double_sided) = graph.double_sided {
                     serde_json::to_vec(&(
                         &graph.compiled_snippet,
                         graph.translucency,
@@ -138,7 +140,7 @@ impl MaterialAsset for LoadedMaterial {
                         graph
                             .glass
                             .map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
-                        true,
+                        double_sided,
                     ))
                 } else if let Some(glass) = graph.glass {
                     serde_json::to_vec(&(
@@ -831,6 +833,35 @@ mod full_texture_table_tests {
             None,
             "an opaque source"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The impostor bake keys on the inputs: an explicit "off" is not "not
+    /// set", which takes the source material's sidedness.
+    #[test]
+    fn off_and_unset_sidedness_are_different_inputs() {
+        let dir = std::env::temp_dir().join(format!("materials-sides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("leaf.png"));
+        let mut material = match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => LoadedMaterial::Graph(material),
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        let mut definition = |set: Option<bool>| {
+            let LoadedMaterial::Graph(graph) = &mut material else {
+                panic!("a graph");
+            };
+            graph.double_sided = set;
+            material.inputs().definition
+        };
+        let (unset, on, off) = (
+            definition(None),
+            definition(Some(true)),
+            definition(Some(false)),
+        );
+        assert_ne!(unset, off);
+        assert_ne!(unset, on);
+        assert_ne!(on, off);
         std::fs::remove_dir_all(&dir).ok();
     }
 

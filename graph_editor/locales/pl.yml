@@ -1,0 +1,11 @@
+# Material Graph Editor - pl
+
+Sidedness.Title: "Dwustronny"
+Sidedness.FromMesh: "Z siatki"
+Sidedness.On: "Wł."
+Sidedness.Off: "Wył."
+Sidedness.NoOutput: "Graf materiału nie ma węzła wyjściowego"
+Sidedness.Finding.Title: "%{asset} ma w nazwie dwustronność, ale jest rysowany jednostronnie"
+Sidedness.Finding.Detail: "Materiał źródłowy to '%{surface}', ale %{source} nie określa stron, a sama nazwa nie wystarcza. Jeśli tylne ściany mają być widoczne, ustaw materiał jako dwustronny. Ponowny import zachowuje graf."
+Sidedness.Finding.Fix: "Ustaw jako dwustronny"
+Sidedness.Finding.OpenGraph: "Otwórz plik grafu"

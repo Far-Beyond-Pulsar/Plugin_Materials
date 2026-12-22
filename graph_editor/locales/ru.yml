@@ -1,0 +1,11 @@
+# Material Graph Editor - ru
+
+Sidedness.Title: "Двусторонний"
+Sidedness.FromMesh: "Из меша"
+Sidedness.On: "Вкл"
+Sidedness.Off: "Выкл"
+Sidedness.NoOutput: "В графе материала нет выходного узла"
+Sidedness.Finding.Title: "%{asset} назван двусторонним, но рисуется односторонним"
+Sidedness.Finding.Detail: "Исходный материал — '%{surface}', но %{source} не задаёт стороны, а одного имени для этого мало. Если обратные грани должны быть видны, сделайте материал двусторонним. Повторный импорт сохраняет граф."
+Sidedness.Finding.Fix: "Сделать двусторонним"
+Sidedness.Finding.OpenGraph: "Открыть файл графа"

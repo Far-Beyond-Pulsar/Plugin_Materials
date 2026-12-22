@@ -1,0 +1,11 @@
+# Material Graph Editor - es
+
+Sidedness.Title: "Doble cara"
+Sidedness.FromMesh: "De la malla"
+Sidedness.On: "Sí"
+Sidedness.Off: "No"
+Sidedness.NoOutput: "El grafo del material no tiene nodo de salida"
+Sidedness.Finding.Title: "%{asset} se llama de doble cara pero se dibuja con una sola"
+Sidedness.Finding.Detail: "El material de origen es '%{surface}', pero %{source} no indica sus caras, y un nombre no basta para fijarlo. Si deben verse las caras traseras, haz el material de doble cara. Al reimportar se conserva el grafo."
+Sidedness.Finding.Fix: "Hacer de doble cara"
+Sidedness.Finding.OpenGraph: "Abrir archivo del grafo"

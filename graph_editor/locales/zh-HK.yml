@@ -1,0 +1,11 @@
+# Material Graph Editor - zh-HK
+
+Sidedness.Title: "雙面"
+Sidedness.FromMesh: "跟隨網格"
+Sidedness.On: "開"
+Sidedness.Off: "關"
+Sidedness.NoOutput: "材質圖沒有輸出節點"
+Sidedness.Finding.Title: "%{asset} 名稱表示雙面，但按單面繪製"
+Sidedness.Finding.Detail: "來源材質為 '%{surface}'，但 %{source} 沒有說明是否雙面，單憑名稱不會設定。如需顯示背面，請將材質設為雙面。重新匯入會保留材質圖。"
+Sidedness.Finding.Fix: "設為雙面"
+Sidedness.Finding.OpenGraph: "開啟材質圖檔案"

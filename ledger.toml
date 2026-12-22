@@ -54,7 +54,7 @@ status = "verified"
 [[buffer]]
 key = "materials"
 producers = ["MaterialComponent"]
-consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-object-batch", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg", "helio-pass-vg-dense", "helio-pass-vg-raster", "helio-pass-vg-shade", "helio-pass-voxel-planet", "meshes_component"]
+consumers = ["helio-pass-forward-lit", "helio-pass-gbuffer", "helio-pass-mesh-rays", "helio-pass-object-batch", "helio-pass-ray-fog", "helio-pass-shadow", "helio-pass-shadow-matrix", "helio-pass-transparent", "helio-pass-vg", "helio-pass-vg-dense", "helio-pass-vg-raster", "helio-pass-vg-shade", "helio-pass-voxel-planet", "meshes_component"]
 owner = "helio-scene-derivations scene join (execution output, one row per drawn section)"
 disposition = "keep: material rows come from StaticMeshDraw's resolved slot materials; the default is the slot's imported surface, defined once in helio-component (Phase 2)"
 target_contract = "Phase 2; 03-gpu-reflection-and-rendering.md"
@@ -119,16 +119,4 @@ owner = "helio_mats (contract MATERIAL_TEXTURE_DATA)"
 disposition = "keep: one texture data row per material row, at the same index; the materials feature binds it for every material shader"
 target_contract = "p17; plugin-migration.md (material instances)"
 test = "none: no test reads this row"
-status = "unverified"
-
-# -- Material graph texture buffer row (Pulsar-Native#2312 gate run) --
-
-[[buffer]]
-key = "material_graph_textures"
-producers = []
-consumers = ["helio-mats", "helio-pass-materials", "meshes_component"]
-owner = "plugins/vendor/materials"
-disposition = "keep: the material graph's texture list, read by helio-mats, the materials pass and meshes_component (.agents/MATERIAL_IMPORT.md)"
-target_contract = ".agents/MATERIAL_IMPORT.md"
-test = "none: no named test covers this row yet"
 status = "unverified"

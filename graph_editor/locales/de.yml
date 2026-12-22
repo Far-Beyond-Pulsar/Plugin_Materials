@@ -1,0 +1,11 @@
+# Material Graph Editor - de
+
+Sidedness.Title: "Doppelseitig"
+Sidedness.FromMesh: "Vom Mesh"
+Sidedness.On: "An"
+Sidedness.Off: "Aus"
+Sidedness.NoOutput: "Der Materialgraph hat keinen Ausgabeknoten"
+Sidedness.Finding.Title: "%{asset} heißt doppelseitig, wird aber einseitig gezeichnet"
+Sidedness.Finding.Detail: "Das Quellmaterial ist '%{surface}', aber %{source} macht keine Angabe zur Seitigkeit, und ein Name reicht dafür nicht. Sollen die Rückseiten sichtbar sein, mache das Material doppelseitig. Ein erneuter Import behält den Graphen."
+Sidedness.Finding.Fix: "Doppelseitig machen"
+Sidedness.Finding.OpenGraph: "Graphdatei öffnen"
