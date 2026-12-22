@@ -16,7 +16,8 @@
 // re-draws what is visible with a shader that only notes, behind the guard of
 // `texture_feedback.wgsl`, and (2) compute stages (ray hits, the visibility
 // buffer's shade, decals), which have no early depth to lose and shade
-// visible points only.
+// visible points only. One that evaluates a screen of points takes turns
+// (`texture_demand_take_turn`).
 //
 // What mip each texture is read at, for the host's texture residency
 // (`helio_mats::TEXTURE_DEMAND_*`). The recording reader declares, in
@@ -120,8 +121,24 @@ fn texture_demand_note_tiled_level(entry: SceneTextureEntry, uv: vec2<f32>, leve
 // (`texture_feedback_begin`) and still evaluates the material on every lane:
 // a lane that returned or was discarded before the material's implicit
 // derivatives would leave the quad's other lanes with undefined ones, and a
-// silhouette quad would record a footprint far too small. Everything else notes.
+// silhouette quad would record a footprint far too small. A compute stage sets it by
+// turns (`texture_demand_take_turn`). Everything else notes.
 var<private> texture_demand_live: bool = true;
+
+// A compute stage's points take turns to note: one in this many, each within this
+// many frames (plus one).
+const TEXTURE_DEMAND_TURNS: u32 = 16u;
+
+// Whether point `point` (a pixel) notes in frame `frame`. Every pixel of a screen
+// asking for the same few words waits on them even where nothing is written: on a
+// screen of leaves the notes were seven eighths of the shade's time. The host holds
+// what was asked for seconds, so a point's turn may be frames away. The frames go
+// round in one more than there are turns, so a view drawn every second (or `k`th)
+// frame still reaches every point.
+fn texture_demand_take_turn(point: u32, frame: u32) {
+    texture_demand_live = point % TEXTURE_DEMAND_TURNS
+        == (frame % (TEXTURE_DEMAND_TURNS + 1u)) % TEXTURE_DEMAND_TURNS;
+}
 
 // Lowers id `id`'s word to `word`. Load first: once an id's word has converged the
 // atomic is never issued, which keeps the contention of every pixel hitting one word

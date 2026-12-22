@@ -5,6 +5,9 @@
 //     alpha = material.base_color.a * sample(base_color slot).a
 //     discard when alpha < cutoff        (and when alpha <= 0.001)
 //
+// for a cut-out material only (`vga_is_masked`): a caller that also draws others
+// (two-sided opaque ones) asks that first and samples nothing for them.
+//
 // including the texture data rule of `material_texture_data`: a row with
 // FLAG_TEXTURE_DATA reads its `MaterialTextureData` row (slot, UV transform,
 // cutoff); any other takes its GpuMaterial texture id with identity UVs and

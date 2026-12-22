@@ -76,6 +76,10 @@ pub struct GraphMaterial {
     translucency: Option<f32>,
     /// What a texture-masked graph cuts out under (`crate::graph::alpha_cutoff`).
     alpha_cutoff: f32,
+    /// Whether the texture that cuts it out (its base colour role) has no texel that is
+    /// not fully opaque: the material is not cut out then, whatever it says, and no pass
+    /// pays for a test that rejects nothing. Known once its textures are.
+    nothing_to_cut: bool,
     /// The share of the light a thin surface lets through (`crate::graph::transmission`):
     /// the row's `class_params[0]`, which the tracers and the impostor bake read.
     transmission: f32,
@@ -196,7 +200,10 @@ impl MaterialAsset for LoadedMaterial {
                 ] = roles;
                 // A texture-masked graph cuts out in every pass at the same
                 // cutoff, from its base colour role.
-                if matches!(graph.mask, crate::graph::GraphMask::TextureAlpha { .. }) {
+                if graph.nothing_to_cut {
+                    row.flags &= !helio_mats::FLAG_ALPHA_TEST;
+                    data.params[2] = 0.0;
+                } else if matches!(graph.mask, crate::graph::GraphMask::TextureAlpha { .. }) {
                     row.flags |= helio_mats::FLAG_ALPHA_TEST;
                     data.params[2] = graph.alpha_cutoff;
                 } else if let Some(cutoff) = inherited_cutoff(graph, fallback, &data) {
@@ -386,10 +393,27 @@ pub fn compose_material(
                     image,
                 });
             }
+            material.nothing_to_cut = nothing_to_cut(&material);
             LoadedMaterial::Graph(material)
         }
     };
     Ok(Arc::new(MaterialPayload(Arc::new(material))))
+}
+
+/// Whether `graph` could be cut out by its base colour role's alpha
+/// ([`GraphMaterial::resolve`]'s rule) and that texture is opaque everywhere.
+fn nothing_to_cut(graph: &GraphMaterial) -> bool {
+    if graph.mask == crate::graph::GraphMask::Other || graph.translucency.is_some() {
+        return false;
+    }
+    let [Some(role), ..] = crate::graph::role_textures(&graph.graph) else {
+        return false;
+    };
+    graph
+        .textures
+        .iter()
+        .find(|texture| texture.asset == role.texture)
+        .is_some_and(|texture| texture.image.is_opaque())
 }
 
 /// What `asset` is sampled as: a colour is stored as sRGB, a roughness or
@@ -495,6 +519,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             mask,
             translucency: crate::graph::translucency(&graph),
             alpha_cutoff: crate::graph::alpha_cutoff(&graph),
+            nothing_to_cut: false,
             transmission,
             glass: crate::graph::glass(&graph),
             double_sided: crate::graph::double_sided_set(&graph),
@@ -682,8 +707,8 @@ mod full_texture_table_tests {
         Some(EngineGpuContext::new(Arc::new(device), Arc::new(queue)))
     }
 
-    /// A scene whose texture table is full (it holds no textures at all).
-    fn full_scene(ctx: &EngineGpuContext) -> GpuMirrorHandle {
+    /// A scene whose texture table holds `textures` textures.
+    fn scene_of(ctx: &EngineGpuContext, textures: usize) -> GpuMirrorHandle {
         let store = Arc::new(SceneGpuStore::new(
             ctx,
             SceneGpuConfig {
@@ -693,7 +718,7 @@ mod full_texture_table_tests {
             },
         ));
         GpuMirrorHandle::new(store, Arc::clone(ctx.queue()))
-            .with_texture_store(Arc::new(RwLock::new(TextureStore::new(0))))
+            .with_texture_store(Arc::new(RwLock::new(TextureStore::new(textures as _))))
             .expect("a texture store on the mirror's device")
     }
 
@@ -771,6 +796,43 @@ mod full_texture_table_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A leaf whose texture has no hole is not cut out, whatever its source material says;
+    /// one clear texel and it is.
+    #[test]
+    fn a_texture_with_no_hole_cuts_nothing_out() {
+        let Some(ctx) = context() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("materials-no-hole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = scene_of(&ctx, 16);
+        let leaf = SurfaceValues {
+            double_sided: true,
+            alpha_cutoff: Some(0.4),
+            ..Default::default()
+        };
+        let resolved = |name: &str, alpha: u8| {
+            let texture = dir.join(name);
+            let texels = [60, 90, 20, 255, 60, 90, 20, alpha];
+            image::save_buffer(&texture, &texels, 2, 1, image::ColorType::Rgba8).unwrap();
+            let folder = write_graph(&dir, &texture);
+            let id = AssetId::of(helio_mats::asset::MATERIAL_ASSET_KIND, name);
+            load_material(&folder.to_string_lossy())
+                .and_then(|material| material.resolve(id, 1, Some(&scene), &leaf))
+                .unwrap()
+        };
+        for (name, alpha, cuts) in [("solid.png", 255, false), ("holed.png", 0, true)] {
+            let material = resolved(name, alpha);
+            let flags = material.row.flags;
+            assert_eq!(flags & helio_mats::FLAG_ALPHA_TEST != 0, cuts, "{name}");
+            assert_ne!(flags & helio_mats::FLAG_DOUBLE_SIDED, 0, "{name}");
+            let cutoff = material.texture_data.unwrap().params[2];
+            assert_eq!(cutoff, if cuts { 0.4 } else { 0.0 }, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A graph that says its glow lights nothing carries no `FLAG_EMITS`, the
     /// bit emitter lists read, whatever its source material did.
     #[test]
@@ -828,7 +890,7 @@ mod full_texture_table_tests {
         let folder = write_graph(&dir, &texture);
         let material = load_material(&folder.to_string_lossy()).expect("the graph loads");
 
-        let scene = full_scene(&ctx);
+        let scene = scene_of(&ctx, 0);
         let id = AssetId::of(
             helio_mats::asset::MATERIAL_ASSET_KIND,
             "full-texture-table-test",
