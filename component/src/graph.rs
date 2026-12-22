@@ -203,7 +203,7 @@ fn constant_base_color(graph: &psgc::GraphDescription) -> Option<[f32; 3]> {
 }
 
 /// The texture asset a sample node names.
-fn sample_texture_of(node: &psgc::NodeInstance) -> Option<&str> {
+pub(crate) fn sample_texture_of(node: &psgc::NodeInstance) -> Option<&str> {
     node.properties
         .get("texture")
         .and_then(serde_json::Value::as_str)
@@ -213,7 +213,7 @@ fn sample_texture_of(node: &psgc::NodeInstance) -> Option<&str> {
 /// The transform `sample` reads the mesh UV through: identity with the UV pin
 /// unconnected or fed by the mesh UV, a constant texture transform of it, else
 /// `None` (a UV only the graph can compute).
-fn sample_transform(
+pub(crate) fn sample_transform(
     graph: &psgc::GraphDescription,
     sample: &psgc::NodeInstance,
 ) -> Option<helio_mats::TextureTransform> {
@@ -690,7 +690,7 @@ pub fn texture_path(asset: &str, project_root: Option<&std::path::Path>) -> std:
     }
 }
 
-fn is_texture_sample(kind: &str) -> bool {
+pub(crate) fn is_texture_sample(kind: &str) -> bool {
     matches!(
         kind,
         "sample_texture" | "sample_texture_level" | "sample_texture_grad"

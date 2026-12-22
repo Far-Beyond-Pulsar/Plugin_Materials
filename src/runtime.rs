@@ -81,6 +81,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         kind_of: material_change,
     });
 
+    // Image files export as PNG; material assets are described for the
+    // exporters that carry surfaces (a mesh's glTF).
+    p.add(asset_export::ExporterRegistration {
+        origin: p.origin(),
+        exporter: &materials_component::export::PngExporter,
+    });
+    p.add(asset_export::SurfaceReaderRegistration {
+        origin: p.origin(),
+        reader: &materials_component::export::MaterialSurfaceReader,
+    });
+
     // A changed material file (a document or a graph save) reloads its material.
     p.add(AssetReloadRegistration {
         origin: p.origin(),
