@@ -163,7 +163,7 @@ impl ToolbarRenderer {
                             .icon(IconName::Refresh)
                             .tooltip("Reload Material from Disk")
                             .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.plugin_reload(window, cx);
+                                panel.request_reload(window, cx);
                             })),
                     )
                     // Add Comment box at the centre of the current viewport
