@@ -26,6 +26,8 @@ ui_common = { workspace = true }
 pulsar_reflection = { workspace = true }
 engine_state = { workspace = true }
 engine_fs = { workspace = true }
+# The Problems panel: materials whose source cannot state their sidedness.
+pulsar_findings = { workspace = true }
 
 # Shader compiler stack
 psgc = { workspace = true }
@@ -55,6 +57,9 @@ parking_lot = { workspace = true }
 bytemuck = { workspace = true }
 tool_registry = { workspace = true }
 tool_registry_macros = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
