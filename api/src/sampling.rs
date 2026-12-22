@@ -32,6 +32,7 @@ pub mod keys {
     pub const WRAP: &str = "wrap";
     pub const ANISOTROPY_METHOD: &str = "anisotropy_method";
     pub const ANISOTROPY_ALTERNATIVE: &str = "anisotropy_alternative";
+    pub const ANISOTROPIC_DEMAND: &str = "anisotropic_demand";
 }
 
 /// How texels, and the mip levels between them, are filtered.
@@ -98,12 +99,21 @@ pub struct SceneSampling {
     pub project: u32,
     /// The alternative sampler of [`AnisotropyMethod::Classes`] (1 to 16).
     pub alternative: u32,
+    /// Whether the texture demand asks for the finer level an anisotropic read
+    /// takes (`texture_sampling.anisotropic_demand`, trilinear filtering only). Off:
+    /// the level of the longer derivative.
+    pub anisotropic_demand: bool,
 }
 
 impl Default for SceneSampling {
     /// What a project with none of the keys has.
     fn default() -> Self {
-        Self { method: AnisotropyMethod::Global, project: 8, alternative: 2 }
+        Self {
+            method: AnisotropyMethod::Global,
+            project: 8,
+            alternative: 2,
+            anisotropic_demand: false,
+        }
     }
 }
 
@@ -130,7 +140,54 @@ impl SceneSampling {
             },
             project: anisotropy.map_or(defaults.project, clamp),
             alternative: alternative.map_or(defaults.alternative, clamp),
+            anisotropic_demand: false,
         }
+    }
+
+    /// This sampling with anisotropic demand as the setting says, for the raw
+    /// filter word: a filter that is not trilinear has no anisotropic sampler,
+    /// so there is nothing to follow.
+    pub fn with_anisotropic_demand(mut self, enabled: bool, filter: Option<&str>) -> Self {
+        self.anisotropic_demand = enabled
+            && filter
+                .and_then(Filter::parse)
+                .map_or(true, |filter| filter == Filter::Trilinear);
+        self
+    }
+
+    /// The anisotropy a texture of sampler class `class` is read with: what
+    /// `scene_texture_demand_limit` returns in WGSL.
+    pub fn demand_limit(self, class: u32) -> u32 {
+        match self.method {
+            AnisotropyMethod::Global => self.project,
+            AnisotropyMethod::Gradient if class != 0 => 1 << (class - 1).min(4),
+            AnisotropyMethod::Gradient => self.project,
+            AnisotropyMethod::Classes if (self.alternative_mask() >> class) & 1 != 0 => {
+                self.alternative
+            }
+            AnisotropyMethod::Classes => self.project,
+        }
+    }
+
+    /// The WGSL that replaces the table's demand footprint when anisotropic
+    /// demand is on: the limit of each sampler class, and the formula.
+    pub fn demand_wgsl(self) -> String {
+        let project = self.project;
+        let limit = match self.method {
+            AnisotropyMethod::Global => format!("return {project}.0;"),
+            AnisotropyMethod::Gradient => format!(
+                "return select({project}.0, exp2(f32(sampler_class) - 1.0), sampler_class != 0u);"
+            ),
+            AnisotropyMethod::Classes => format!(
+                "return select({project}.0, {}.0, (({}u >> sampler_class) & 1u) != 0u);",
+                self.alternative,
+                self.alternative_mask()
+            ),
+        };
+        format!(
+            "fn scene_texture_demand_limit(sampler_class: u32) -> f32 {{\n    {limit}\n}}\n{}",
+            include_str!("../shaders/scene_texture_demand_anisotropic.wgsl")
+        )
     }
 
     /// The project's settings now (`project.texture_sampling`), read from the database: call
@@ -146,11 +203,16 @@ impl SceneSampling {
             Some(ConfigValue::Int(value)) => Some(value),
             _ => None,
         };
+        let filter = text(keys::FILTER);
         let mut sampling = Self::from_values(
-            text(keys::FILTER).as_deref(),
+            filter.as_deref(),
             int(keys::ANISOTROPY),
             text(keys::ANISOTROPY_METHOD).as_deref(),
             int(keys::ANISOTROPY_ALTERNATIVE),
+        )
+        .with_anisotropic_demand(
+            matches!(get(keys::ANISOTROPIC_DEMAND), Some(ConfigValue::Bool(true))),
+            filter.as_deref(),
         );
         if sampling.method == AnisotropyMethod::Classes {
             log::warn!(
@@ -205,6 +267,25 @@ impl SceneSampling {
     }
 }
 
+/// The texel footprint the demand takes the mip level of, for the derivatives
+/// `tx`, `ty` (in texels) read by a sampler of anisotropy `limit`: the longer
+/// derivative over at most `limit`, or the minor axis of the ellipse the two
+/// span where that is longer. A limit of 1 is the longer derivative. The same
+/// formula as `scene_texture_demand_anisotropic.wgsl`.
+pub fn demand_rho(tx: [f32; 2], ty: [f32; 2], limit: u32) -> f32 {
+    let length = |v: [f32; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt();
+    let longest = length(tx).max(length(ty));
+    if !(longest > 0.0) || longest > 1.0e30 {
+        return longest;
+    }
+    let u = [tx[0] / longest, tx[1] / longest];
+    let v = [ty[0] / longest, ty[1] / longest];
+    let sum = u[0] * u[0] + u[1] * u[1] + v[0] * v[0] + v[1] * v[1];
+    let area = (u[0] * v[1] - u[1] * v[0]).abs();
+    let major = ((sum + (sum * sum - 4.0 * area * area).max(0.0).sqrt()) * 0.5).sqrt();
+    longest * (area / major).max(1.0 / limit.max(1) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +317,59 @@ mod tests {
     }
 
     #[test]
+    fn anisotropic_demand_is_off_by_default_and_needs_trilinear_filtering() {
+        assert!(!SceneSampling::default().anisotropic_demand);
+        let from = SceneSampling::from_values(None, Some(8), None, None);
+        assert!(!from.anisotropic_demand);
+        assert!(from.with_anisotropic_demand(true, None).anisotropic_demand);
+        assert!(!from.with_anisotropic_demand(true, Some("bilinear")).anisotropic_demand);
+        assert!(!from.with_anisotropic_demand(false, None).anisotropic_demand);
+    }
+
+    #[test]
+    fn the_demand_footprint_follows_the_minor_axis_down_to_the_limit() {
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1.0e-4 * b.max(1.0), "{a} is not {b}");
+        // Isotropic: the longer derivative whatever the limit.
+        close(demand_rho([4.0, 0.0], [0.0, 4.0], 16), 4.0);
+        // 16 by 1: an 8x sampler reads level log2(2), a 16x one level 0.
+        close(demand_rho([16.0, 0.0], [0.0, 1.0], 1), 16.0);
+        close(demand_rho([16.0, 0.0], [0.0, 1.0], 8), 2.0);
+        close(demand_rho([16.0, 0.0], [0.0, 1.0], 16), 1.0);
+        // The same ellipse turned 45 degrees on screen: both derivatives are long
+        // and nearly parallel, the minor axis is still 1.
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let tx = [16.0 * h, 1.0 * h];
+        let ty = [16.0 * h, -1.0 * h];
+        let longest = (tx[0] * tx[0] + tx[1] * tx[1]).sqrt();
+        close(demand_rho(tx, ty, 1), longest);
+        close(demand_rho(tx, ty, 16), 1.0);
+        // A degenerate footprint is a line: the limit bounds it.
+        close(demand_rho([0.0, 0.0], [8.0, 0.0], 4), 2.0);
+        assert_eq!(demand_rho([0.0, 0.0], [0.0, 0.0], 8), 0.0);
+    }
+
+    #[test]
+    fn a_classes_limit_is_the_groups_only_where_the_method_reads_it() {
+        let sampling = |method| SceneSampling {
+            method,
+            project: 8,
+            alternative: 2,
+            anisotropic_demand: true,
+        };
+        assert_eq!(sampling(AnisotropyMethod::Global).demand_limit(2), 8);
+        let gradient = sampling(AnisotropyMethod::Gradient);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|class| gradient.demand_limit(class)),
+            [8, 1, 2, 4, 8, 16]
+        );
+        let classes = sampling(AnisotropyMethod::Classes);
+        assert_eq!(
+            [0, 1, 2, 3].map(|class| classes.demand_limit(class)),
+            [8, 2, 2, 8]
+        );
+    }
+
+    #[test]
     fn values_clamp_like_the_samplers() {
         let sampling = SceneSampling::from_values(None, Some(99), None, Some(0));
         assert_eq!((sampling.project, sampling.alternative), (16, 1));
@@ -245,9 +379,19 @@ mod tests {
     fn the_alternative_mask_picks_the_nearer_sampler_in_octaves() {
         // Project 8 (octave 3), alternative 2 (octave 1): classes 1, 2 (1x, 2x) go to the
         // alternative, 4x (octave 2) ties and keeps the project's, 8x and 16x too.
-        let sampling = SceneSampling { method: AnisotropyMethod::Classes, project: 8, alternative: 2 };
+        let sampling = SceneSampling {
+            method: AnisotropyMethod::Classes,
+            project: 8,
+            alternative: 2,
+            ..Default::default()
+        };
         assert_eq!(sampling.alternative_mask(), 0b000110);
-        let sampling = SceneSampling { method: AnisotropyMethod::Classes, project: 16, alternative: 1 };
+        let sampling = SceneSampling {
+            method: AnisotropyMethod::Classes,
+            project: 16,
+            alternative: 1,
+            ..Default::default()
+        };
         assert_eq!(sampling.alternative_mask(), 0b000110, "1x and 2x are nearer 1x than 16x; 4x is level and keeps the project's");
         assert_eq!(sampling.alternative_mask() & 1, 0, "class 0 is never the alternative");
     }
