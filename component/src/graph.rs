@@ -140,6 +140,68 @@ pub fn role_textures(graph: &psgc::GraphDescription) -> [Option<RoleTexture>; 5]
     ]
 }
 
+/// `graph` as a still picture draws it ([`helio_mats::asset::StillSurface`]):
+/// its base colour role's texture (`path_of` gives the file; the graph's own
+/// maths on the sample is not applied), else the constant colour wired into
+/// `base_color`, else `None`. Cut out as the material row is: at the graph's
+/// cutoff with a mask, at the source's (`source_cutoff`) without one, never
+/// where `nothing_to_cut`.
+pub fn still_surface(
+    graph: &psgc::GraphDescription,
+    path_of: impl Fn(&str) -> Option<std::path::PathBuf>,
+    nothing_to_cut: bool,
+    source_cutoff: Option<f32>,
+) -> Option<helio_mats::asset::StillSurface> {
+    let [role, ..] = role_textures(graph);
+    if let Some((path, transform)) =
+        role.and_then(|role| Some((path_of(&role.texture)?, role.transform)))
+    {
+        let cutoff = match opacity_mask(graph) {
+            GraphMask::TextureAlpha { .. } => Some(alpha_cutoff(graph)),
+            GraphMask::None if translucency(graph).is_none() => source_cutoff,
+            _ => None,
+        };
+        return Some(helio_mats::asset::StillSurface {
+            texture: Some(path),
+            transform,
+            tint: [1.0; 3],
+            alpha_cutoff: cutoff.filter(|_| !nothing_to_cut),
+        });
+    }
+    Some(helio_mats::asset::StillSurface {
+        texture: None,
+        transform: helio_mats::TextureTransform::IDENTITY,
+        tint: constant_base_color(graph)?,
+        alpha_cutoff: None,
+    })
+}
+
+/// The colour of a constant vector node wired straight into `base_color`.
+fn constant_base_color(graph: &psgc::GraphDescription) -> Option<[f32; 3]> {
+    let output = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")?;
+    let source = graph
+        .connections
+        .iter()
+        .find(|c| c.target_node == output.id && c.target_pin == "base_color")?;
+    let node = graph.nodes.get(&source.source_node)?;
+    if !matches!(node.node_type.as_str(), "constant_vec3" | "constant_vec4")
+        || graph.connections.iter().any(|c| c.target_node == node.id)
+    {
+        return None;
+    }
+    let component = |name: &str| -> Option<f32> {
+        let value = node.properties.get(name)?;
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+            .map(|value| value as f32)
+    };
+    Some([component("x")?, component("y")?, component("z")?])
+}
+
 /// The texture asset a sample node names.
 fn sample_texture_of(node: &psgc::NodeInstance) -> Option<&str> {
     node.properties
@@ -1453,6 +1515,49 @@ mod opacity_tests {
         }
         graph.add_node(output);
         graph
+    }
+
+    #[test]
+    fn a_still_picture_of_a_graph_shows_its_texture_or_constant_colour() {
+        let mut graph = graph_with_output(None);
+        let none = |_: &str| None;
+        assert_eq!(still_surface(&graph, none, false, None), None);
+
+        let mut color = NodeInstance::new("c", "constant_vec3", Position { x: 0.0, y: 0.0 });
+        for (name, value) in [("x", 0.5), ("y", 0.25), ("z", 0.0)] {
+            color.properties.insert(name.into(), serde_json::json!(value));
+        }
+        graph.add_node(color);
+        graph.add_connection(psgc::Connection::new(
+            "c",
+            "result",
+            "out",
+            "base_color",
+            psgc::ConnectionType::Data,
+        ));
+        let still = still_surface(&graph, none, false, Some(0.5)).unwrap();
+        assert_eq!(still.tint, [0.5, 0.25, 0.0]);
+        assert_eq!((still.texture, still.alpha_cutoff), (None, None));
+
+        let mut graph = graph_with_output(None);
+        let mut sample = NodeInstance::new("t", "sample_texture", Position { x: 0.0, y: 0.0 });
+        sample
+            .properties
+            .insert("texture".into(), serde_json::json!("leaf.png"));
+        graph.add_node(sample);
+        graph.add_connection(psgc::Connection::new(
+            "t",
+            "result",
+            "out",
+            "base_color",
+            psgc::ConnectionType::Data,
+        ));
+        let file = |asset: &str| Some(std::path::PathBuf::from("project").join(asset));
+        let still = still_surface(&graph, file, false, Some(0.5)).unwrap();
+        assert_eq!(still.texture, file("leaf.png"));
+        assert_eq!((still.tint, still.alpha_cutoff), ([1.0; 3], Some(0.5)));
+        let opaque = still_surface(&graph, file, true, Some(0.5)).unwrap();
+        assert_eq!(opaque.alpha_cutoff, None);
     }
 
     #[test]

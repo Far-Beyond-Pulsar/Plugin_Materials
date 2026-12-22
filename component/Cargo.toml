@@ -26,6 +26,8 @@ pulsar_reflection = { workspace = true }
 wgpu = { workspace = true }
 helio = { workspace = true }
 helio-feature-api = { workspace = true }
+# The frame's BSDF, which the preview program lights with.
+helio-frame-api = { workspace = true }
 helio-mats = { workspace = true }
 helio-pass-materials = { workspace = true }
 # The material assets: asset sources, texture residency and cooking (images
