@@ -71,7 +71,7 @@ impl Exporter for PngExporter {
 }
 
 /// `image` as PNG bytes.
-fn encode_png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
+pub fn encode_png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
     use image::DynamicImage as D;
     let mut out = std::io::Cursor::new(Vec::new());
     let written = match image {
