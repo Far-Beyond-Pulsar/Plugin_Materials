@@ -25,6 +25,8 @@ engine_fs = { workspace = true }
 pulsar_reflection = { workspace = true }
 wgpu = { workspace = true }
 helio = { workspace = true }
+# The engine's depth convention (the preview program's depth test).
+helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-mats = { workspace = true }
 helio-pass-materials = { workspace = true }
