@@ -40,6 +40,14 @@
 //! A measurement, not a gate: `cargo test --release -p materials_plugin --test
 //! texture_table_read_bench -- --ignored --nocapture`. The design's gate: candidate 3
 //! over candidate 1 is at most 5 percent of the shading pass on the 12 layer scene.
+//!
+//! `default_path` runs only what a project's own read costs, after the tiled
+//! path was added: candidate 1, candidate 6, candidate 2 (the engine's lowering
+//! with every group whole, checked to hold no tiled code) and candidate 14, the
+//! same whole textures read by a program with the tiled path compiled in (what a
+//! project pays on its other textures once it holds one group tiled):
+//! `cargo test --release -p materials_plugin --test texture_table_read_bench --
+//! --ignored --nocapture default_path`.
 
 use std::sync::Mutex;
 
@@ -253,6 +261,8 @@ enum Candidate {
     GradOnly,
     /// 13: the gradient method's arithmetic with a square texture assumed (no texture query).
     GradientSquare,
+    /// 14: the shared read with the tiled path compiled in, entries whole (`default_path` only).
+    SharedTiled,
 }
 
 impl Candidate {
@@ -287,13 +297,14 @@ impl Candidate {
             Self::ClassesAlternative => "11. classes method, alternative sampler (D2)",
             Self::GradOnly => "12. explicit gradients only (no conditioning)",
             Self::GradientSquare => "13. gradient arithmetic, no texture query",
+            Self::SharedTiled => "14. shared read, tiled path compiled in",
         }
     }
 
     fn entry_point(self) -> &'static str {
         match self {
             Self::Today => "frag_today",
-            Self::Shared => "frag_shared",
+            Self::Shared | Self::SharedTiled => "frag_shared",
             Self::Entry => "frag_entry",
             Self::EntrySampler => "frag_entry_sampler",
             Self::EntryMode => "frag_entry_mode",
@@ -309,7 +320,7 @@ impl Candidate {
 
 /// The GPU milliseconds of the shading pass of each candidate: (mean of the rounds'
 /// medians, spread of the rounds' medians).
-fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
+fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
     let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
@@ -370,7 +381,12 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         program = program.replace(&format!("VID_{index}"), &format!("{vid}u"));
     }
     let program = program.replace("GENERATION_BITS", &format!("{GENERATION}u"));
-    let program = binding.lower_scene_texture_table(&helio_mats::without_texture_demand(&program));
+    let stripped = helio_mats::without_texture_demand(&program);
+    let program = binding.lower_scene_texture_table(&stripped);
+    // What candidate 2 measures is the default project's read: no tiled code in it.
+    assert!(!program.contains("fn scene_tiled_footprint"), "the default program holds the tiled path");
+    let program_tiled = binding.lower_scene_texture_table_with(&global, true, &stripped);
+    assert!(program_tiled.contains("fn scene_tiled_footprint"), "the tiled path is not compiled in");
     let program_of = |sampling: &SceneSampling, text: &str| {
         let text = text.to_string();
         let mut text = text;
@@ -387,6 +403,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         })
     };
     let module = make_module(program);
+    let module_tiled = make_module(program_tiled);
     // The methods' modules: the same text lowered under the method (the classes one without
     // the hand-written samplers, whose bindings its second sampler takes).
     let module_gradient = make_module(program_of(&gradient, COMMON));
@@ -424,10 +441,11 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         multiview_mask: None,
         cache: None,
     });
-    let shading: Vec<wgpu::RenderPipeline> = Candidate::ALL
+    let shading: Vec<wgpu::RenderPipeline> = candidates
         .iter()
         .map(|candidate| {
             let (module, layout) = match candidate {
+                Candidate::SharedTiled => (&module_tiled, &layout),
                 Candidate::Gradient | Candidate::GradientInherit => (&module_gradient, &layout),
                 Candidate::ClassesProject | Candidate::ClassesAlternative => (&module_classes, &layout_classes),
                 _ => (&module, &layout),
@@ -717,7 +735,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
                 multiview_mask: None,
             });
             pass.set_pipeline(&shading[index]);
-            let bound = match Candidate::ALL[index] {
+            let bound = match candidates[index] {
                 Candidate::SharedNormal => &group_normal,
                 Candidate::Gradient => &group_gradient,
                 Candidate::GradientInherit => &group_gradient_inherit,
@@ -743,20 +761,20 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
         (ticks[1] - ticks[0]) as f64 * period / 1.0e6
     };
 
-    for index in 0..Candidate::ALL.len() {
+    for index in 0..candidates.len() {
         for _ in 0..4 {
             frame(index);
         }
     }
-    let mut totals = vec![Vec::<f64>::new(); Candidate::ALL.len()];
+    let mut totals = vec![Vec::<f64>::new(); candidates.len()];
     for _ in 0..ROUNDS {
-        for index in 0..Candidate::ALL.len() {
+        for index in 0..candidates.len() {
             let mut times: Vec<f64> = (0..FRAMES).map(|_| frame(index)).collect();
             times.sort_by(|a, b| a.partial_cmp(b).unwrap());
             totals[index].push(times[times.len() / 2]);
         }
     }
-    Candidate::ALL
+    candidates
         .iter()
         .zip(&totals)
         .map(|(candidate, times)| {
@@ -772,7 +790,7 @@ fn measure(layers: u32, shade_all: bool) -> Vec<(Candidate, f64, f64)> {
 #[ignore = "a measurement; run by hand"]
 fn table_read_candidates() {
     for (layers, shade_all) in [(12, false), (12, true), (1, false)] {
-        let results = measure(layers, shade_all);
+        let results = measure(&Candidate::ALL, layers, shade_all);
         let today = results[0].1;
         let shared = results[1].1;
         eprintln!(
@@ -812,5 +830,34 @@ fn table_read_candidates() {
             (entry - today) / today * 100.0,
             (entry - shared) / shared * 100.0
         );
+    }
+}
+
+#[test]
+#[ignore = "a measurement; run by hand"]
+fn default_path() {
+    const CANDIDATES: [Candidate; 4] = [
+        Candidate::Today,
+        Candidate::SharedPlain,
+        Candidate::Shared,
+        Candidate::SharedTiled,
+    ];
+    for (layers, shade_all) in [(12, false), (12, true), (1, false)] {
+        let results = measure(&CANDIDATES, layers, shade_all);
+        let (today, shared) = (results[0].1, results[2].1);
+        eprintln!(
+            "{layers} layer(s){} of {WIDTH}x{HEIGHT}, 4 whole table textures a pixel (GPU ms of the shading pass, mean of {ROUNDS} round medians of {FRAMES} frames)",
+            if shade_all { ", every layer shaded" } else { ", the visible one shaded (prepass, EQUAL)" }
+        );
+        for (candidate, mean, spread) in &results {
+            eprintln!(
+                "  {:<46} {:>8.4} ms  ({:>+6.2} % over today, {:>+6.2} % over the default read, round spread {:.4})",
+                candidate.name(),
+                mean,
+                (mean - today) / today * 100.0,
+                (mean - shared) / shared * 100.0,
+                spread
+            );
+        }
     }
 }
