@@ -463,7 +463,8 @@ fn read_material(source: &str) -> Result<MaterialSource, String> {
     Ok(MaterialSource::Surface(material.values()))
 }
 
-fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
+/// The `main_graph` of a shader graph save.
+pub(crate) fn graph_of_document(bytes: &[u8]) -> Result<psgc::GraphDescription, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     // Shader graph saves may carry a line comment before their JSON body.
     let json_start = text
@@ -474,8 +475,12 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
     let graph_value = document
         .get("main_graph")
         .ok_or_else(|| "shader graph asset has no main_graph".to_string())?;
-    let graph: psgc::GraphDescription = serde_json::from_value(graph_value.clone())
-        .map_err(|error| format!("invalid main_graph: {error}"))?;
+    serde_json::from_value(graph_value.clone())
+        .map_err(|error| format!("invalid main_graph: {error}"))
+}
+
+fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
+    let graph = graph_of_document(bytes)?;
     let root = engine_state::get_project_path().map(PathBuf::from);
     let graph_textures = crate::graph::texture_assets(&graph)?;
     // The textures are assets of their own: named here with the use the graph

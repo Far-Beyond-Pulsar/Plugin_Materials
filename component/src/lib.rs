@@ -17,6 +17,7 @@
 //! reloads through the engine's generic seams.
 
 pub mod assets;
+pub mod export;
 pub mod graph;
 pub mod graph_nodes;
 pub mod graph_preview;

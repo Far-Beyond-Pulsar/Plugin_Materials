@@ -22,6 +22,10 @@ pollster = "=0.4.0"
 engine_state = { workspace = true }
 # Texture references in graphs resolve through the project's file index.
 engine_fs = { workspace = true }
+# The PNG exporter and the surface reader (`export`), and the neutral surface
+# description they speak.
+asset_export = { workspace = true }
+plugin_editor_api = { workspace = true }
 pulsar_reflection = { workspace = true }
 wgpu = { workspace = true }
 helio = { workspace = true }
