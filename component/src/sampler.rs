@@ -11,6 +11,7 @@
 //! |---|---|---|
 //! | `filter` | `"trilinear"` | `"trilinear"`, `"bilinear"` (no blend between mips) or `"nearest"` (pixel art) |
 //! | `anisotropy` | `8` | 1 to 16; only applies to `"trilinear"` |
+//! | `anisotropic_demand` | `false` | whether the texture demand asks for the finer mip an anisotropic read takes (more video memory) |
 //! | `wrap` | `"repeat"` | `"repeat"` or `"clamp"` |
 //! | `parallax_steps` | `"64"` | the parallax occlusion march's step cap (`helio_mats::Parallax`): `"0"` (off), `"16"`, `"32"`, `"64"`, `"128"` |
 
@@ -72,6 +73,16 @@ pub fn register(cfg: &'static ConfigManager) {
                 ],
             })
             .validator(Validator::string_one_of(["global", "gradient"])),
+        )
+        .setting(
+            helio_mats::sampling::keys::ANISOTROPIC_DEMAND,
+            SchemaEntry::new(
+                "Keep the finer mip levels anisotropic filtering reads on surfaces seen at an angle. Off, texture streaming keeps the level an unfiltered read takes, so such surfaces can be blurrier than the sampler allows. On, those textures can hold finer levels and use more video memory, within the streaming budget. Trilinear filtering only; applies when the renderer is rebuilt",
+                false,
+            )
+            .label("Anisotropic Texture Demand")
+            .page("Sampling")
+            .field_type(FieldType::Checkbox),
         )
         .setting(
             "wrap",
@@ -381,6 +392,18 @@ mod anisotropy_method_tests {
 
     /// A project with none of the new keys: the default is the global method, the sampler is the
     /// project's and the schema says the same.
+    #[test]
+    fn anisotropic_demand_is_registered_off() {
+        let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));
+        register(cfg);
+        let settings = cfg.list_settings(NS_PROJECT, OWNER).expect("registered");
+        let demand = settings
+            .iter()
+            .find(|info| info.key == helio_mats::sampling::keys::ANISOTROPIC_DEMAND)
+            .expect("the key is registered");
+        assert_eq!(demand.default_value, ConfigValue::Bool(false));
+    }
+
     #[test]
     fn the_schema_default_is_the_typed_default_and_global() {
         let cfg: &'static ConfigManager = Box::leak(Box::new(ConfigManager::new()));

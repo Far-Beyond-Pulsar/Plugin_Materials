@@ -234,6 +234,19 @@ fn scene_texture_note_level(handle: u32, level: f32) {
     texture_demand_note_level(handle, scene_texture_entry(handle), level);
 }
 
+// ── The footprint the demand is judged by ───────────────────────────────────
+//
+// The texel footprint, in texels of the bound view's first level, that
+// `texture_demand_note` takes the mip level of: the longer of the two
+// derivatives, the level an isotropic read takes. With
+// `texture_sampling.anisotropic_demand` on, the lowering puts
+// `scene_texture_demand_anisotropic.wgsl` in place of this block.
+// <scene_demand_rho>
+fn scene_texture_demand_rho(tx: vec2<f32>, ty: vec2<f32>, sampler_class: u32) -> f32 {
+    return max(length(tx), length(ty));
+}
+// </scene_demand_rho>
+
 // ── Tiled textures: the hooks (`scene_texture_tiled.wgsl`) ──────────────────
 //
 // A tiled texture (`TEXTURE_MODE_TILED`) is read by `scene_texture_tiled.wgsl`, which

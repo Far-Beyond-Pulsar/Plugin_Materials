@@ -50,6 +50,10 @@ const SCENE_TEXTURE_TILED: &str = include_str!("../shaders/scene_texture_tiled.w
 const TILED_HOOKS_BEGIN: &str = "// <scene_tiled_hooks>";
 const TILED_HOOKS_END: &str = "// </scene_tiled_hooks>";
 
+/// The block of `scene_texture_table.wgsl` anisotropic demand replaces.
+const DEMAND_RHO_BEGIN: &str = "// <scene_demand_rho>";
+const DEMAND_RHO_END: &str = "// </scene_demand_rho>";
+
 /// `TextureFeedbackParams` in WGSL (the one copy; [`crate::feedback::TextureFeedbackParams`]
 /// is its Rust side): emitted with every declaration of the parameters.
 const TEXTURE_FEEDBACK_PARAMS: &str = include_str!("../shaders/texture_feedback_params.wgsl");
@@ -161,6 +165,22 @@ fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<
     text.push_str(source);
 }
 
+/// `text` with the demand's footprint the anisotropic one, where `sampling` asks
+/// for it. A text that has none of the table's functions is left alone, and off
+/// (the default) the program is the one the table snippet holds.
+fn demand_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<String>) {
+    if !sampling.anisotropic_demand || !text.contains("fn scene_texture_entry(") {
+        return;
+    }
+    let (Some(begin), Some(end)) = (text.find(DEMAND_RHO_BEGIN), text.find(DEMAND_RHO_END)) else {
+        missing.push(format!(
+            "`{DEMAND_RHO_BEGIN}` and `{DEMAND_RHO_END}` (the demand footprint in the table's snippet)"
+        ));
+        return;
+    };
+    text.replace_range(begin..end + DEMAND_RHO_END.len(), &sampling.demand_wgsl());
+}
+
 /// `text` with the table's tiled hooks replaced by the tiled path. A text that has none of the
 /// table's functions is left alone.
 fn tiled_reads(text: &mut String, missing: &mut Vec<String>) {
@@ -266,6 +286,7 @@ impl MaterialBindingConfig {
         let text = src.replace(marker, SCENE_TEXTURE_TABLE_SNIPPET.source);
         let mut text = text;
         sampled_reads(sampling, &mut text, &mut missing);
+        demand_reads(sampling, &mut text, &mut missing);
         if tiled {
             tiled_reads(&mut text, &mut missing);
         }

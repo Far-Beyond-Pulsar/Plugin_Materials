@@ -75,9 +75,7 @@ fn texture_demand_note(handle: u32, entry: SceneTextureEntry, uv: vec2<f32>, duv
     // resident level, the reference the entry's first level is added to.
     let extent = scene_texture_slot_extent(entry.physical);
     let size = vec2<f32>(extent) * TEXTURE_DEMAND_FOOTPRINT;
-    let rho_x = length(duv_dx * size);
-    let rho_y = length(duv_dy * size);
-    let rho = max(rho_x, rho_y);
+    let rho = scene_texture_demand_rho(duv_dx * size, duv_dy * size, entry.sampler);
     // A zero or non-finite footprint (a constant UV, a degenerate triangle)
     // says nothing about the texture's size on screen.
     if !(rho > 0.0) || rho > 1.0e30 {
