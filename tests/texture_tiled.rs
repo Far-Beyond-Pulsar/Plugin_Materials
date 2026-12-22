@@ -343,7 +343,7 @@ fn scene(gpu: &Gpu, size: u32, usage: TextureUse, pool_mb: u64, hold_ms: u64) ->
     let whole = store.write().unwrap().register_shared(whole_texture(gpu, &cooked), 0).unwrap();
     let mut tiles = TileDevice::new(gpu.device.clone(), &policy(pool_mb, hold_ms)).unwrap();
     let (tiled, id) = tiles.register(&store, key("scene"), 1, Arc::new(MemorySource::new(cooked)), 0).unwrap();
-    tiles.advance(&gpu.queue, unlimited(), 1);
+    tiles.advance_and_wait(&gpu.queue, unlimited(), 1);
     Scene { store, tiles, whole, tiled, id, size }
 }
 
@@ -357,7 +357,7 @@ impl Scene {
             })
             .collect();
         self.tiles.request_tiles(self.id, &tiles, now);
-        self.tiles.advance(&gpu.queue, unlimited(), now);
+        self.tiles.advance_and_wait(&gpu.queue, unlimited(), now);
     }
 }
 
@@ -542,7 +542,7 @@ fn a_missing_tile_reads_the_parent_and_the_requested_tile_sharpens_the_pixel() {
         assert!(report.wanted > 0 && report.ignored == 0);
         // Before the frame that reads and writes them: still the parent.
         assert!(!scene.tiles.is_resident(scene.id, 0, wanted[0].1));
-        let advanced = scene.tiles.advance(&gpu.queue, unlimited(), 101);
+        let advanced = scene.tiles.advance_and_wait(&gpu.queue, unlimited(), 101);
         assert!(advanced.tiles_read >= 1 && advanced.pool.pages_written >= 1);
         assert!(scene.tiles.is_resident(scene.id, 0, wanted[0].1));
         // A tile is a sharp pixel only where its page is: the tiles of level 0 under the grid.
@@ -567,7 +567,7 @@ fn a_pool_far_smaller_than_the_texture_always_reads_a_defined_colour() {
         let mut device = TileDevice::new(gpu.device.clone(), &policy(1, 0)).unwrap();
         assert!(device.pool().capacity() < 100, "1 MB is {} pages", device.pool().capacity());
         let (tiled, id) = device.register(&store, key("huge"), 1, Arc::new(MemorySource::new(cooked.clone())), 0).unwrap();
-        device.advance(&gpu.queue, unlimited(), 1);
+        device.advance_and_wait(&gpu.queue, unlimited(), 1);
         let layout = device.layout(id).unwrap().clone();
         let mut harness = Harness::new(gpu);
         harness.sync(&store);
@@ -582,7 +582,7 @@ fn a_pool_far_smaller_than_the_texture_always_reads_a_defined_colour() {
             let wanted: Vec<(u32, u32)> = (0..capacity as u32 * 3).map(|n| (0, (n * 37 + round * 101) % (tiles_x * tiles_y))).collect();
             device.request_tiles(id, &wanted, now);
             for _ in 0..4 {
-                device.advance(&gpu.queue, UploadBudget { bytes: 64 * 1024, time: None }, now);
+                device.advance_and_wait(&gpu.queue, UploadBudget { bytes: 64 * 1024, time: None }, now);
                 now += 1;
             }
             replaced_seen |= device.pool().stats().pages_replaced > 0;
@@ -631,8 +631,9 @@ fn three_hundred_textures_are_held_tiled_on_a_device_with_sixteen_sampled_textur
     }
     // 300 tails are pending: the budget writes them over some frames.
     let mut frames = 0;
+    tiles.advance_and_wait(&gpu.queue, UploadBudget { bytes: 256 * 1024, time: None }, 1000);
     while tiles.pool().pages_pending() > 0 {
-        tiles.advance(&gpu.queue, UploadBudget { bytes: 256 * 1024, time: None }, 1000 + frames);
+        tiles.advance_and_wait(&gpu.queue, UploadBudget { bytes: 256 * 1024, time: None }, 1000 + frames);
         frames += 1;
         assert!(frames < 200);
     }
@@ -949,7 +950,7 @@ fn what_the_feedback_asked_for_arrives_and_sharpens_the_pixel() {
         let report = scene.tiles.request_words(&words, 100);
         assert_eq!(report.ignored, 0, "every word the feedback named is a tile of a texture of the pool");
         assert!(report.wanted >= grid.len() / 2, "{report:?}");
-        let advanced = scene.tiles.advance(&gpu.queue, unlimited(), 101);
+        let advanced = scene.tiles.advance_and_wait(&gpu.queue, unlimited(), 101);
         assert!(advanced.pool.pages_written >= 1);
 
         let sharpened = harness.read(&queries(scene.tiled));
