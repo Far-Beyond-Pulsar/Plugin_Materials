@@ -217,6 +217,20 @@ impl ResolvedMaterial {
     }
 }
 
+/// A material as a still picture made without a scene draws it (a
+/// thumbnail): what of it can be shown without running its shader.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StillSurface {
+    /// The image its base colour is read from, `None` for a plain colour.
+    pub texture: Option<std::path::PathBuf>,
+    /// How the mesh UV reads `texture`.
+    pub transform: crate::TextureTransform,
+    /// Linear RGB multiplying the texture (the colour itself without one).
+    pub tint: [f32; 3],
+    /// Cut out where the texture's alpha is below this.
+    pub alpha_cutoff: Option<f32>,
+}
+
 /// What a loaded material asset offers whoever draws with it.
 pub trait MaterialAsset: Send + Sync {
     /// The material for a draw in the scene `mirror` holds (its textures
@@ -236,6 +250,13 @@ pub trait MaterialAsset: Send + Sync {
     /// What the material's appearance is made of, for derived data that has
     /// to be redone when it changes (a mesh impostor's atlas).
     fn inputs(&self) -> MaterialInputs;
+
+    /// What a still picture draws it as, where its row alone
+    /// ([`Self::resolve`] without a scene) does not say: a graph's. `None`:
+    /// the row, or the drawer's own surface. `fallback` as in `resolve`.
+    fn still(&self, _fallback: &SurfaceValues) -> Option<StillSurface> {
+        None
+    }
 
     /// Whether the material reads the frame clock (its surface animates).
     fn reads_time(&self) -> bool {

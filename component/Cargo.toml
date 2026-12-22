@@ -28,6 +28,8 @@ helio = { workspace = true }
 # The engine's depth convention (the preview program's depth test).
 helio-core = { workspace = true }
 helio-feature-api = { workspace = true }
+# The frame's BSDF, which the preview program lights with.
+helio-frame-api = { workspace = true }
 helio-mats = { workspace = true }
 helio-pass-materials = { workspace = true }
 # The material assets: asset sources, texture residency and cooking (images

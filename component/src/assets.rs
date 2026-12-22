@@ -29,7 +29,7 @@ use helio_component::cooked_texture::TextureUse;
 use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
     MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument,
-    SurfaceValues, SHADER_GRAPH_FILE,
+    StillSurface, SurfaceValues, SHADER_GRAPH_FILE,
 };
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
 
@@ -99,6 +99,24 @@ struct CompiledGraph {
 }
 
 impl MaterialAsset for LoadedMaterial {
+    fn still(&self, fallback: &SurfaceValues) -> Option<StillSurface> {
+        let Self::Graph(graph) = self else {
+            return None;
+        };
+        crate::graph::still_surface(
+            &graph.graph,
+            |asset| {
+                graph
+                    .textures
+                    .iter()
+                    .find(|texture| texture.asset == asset)
+                    .map(|texture| texture.image.source().to_path_buf())
+            },
+            graph.nothing_to_cut,
+            fallback.alpha_cutoff,
+        )
+    }
+
     fn inputs(&self) -> MaterialInputs {
         match self {
             Self::Surface(surface) => MaterialInputs {
