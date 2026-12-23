@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "Sélectionnez un nœud pour voir ses propriét
 ShaderEditor.Details.Execution: "Exécution"
 ShaderEditor.Details.Wildcard: "Générique"
 ShaderEditor.Details.Unnamed: "(sans nom)"
+ShaderEditor.Properties.SearchNodeProperties: "Rechercher dans les propriétés du nœud…"

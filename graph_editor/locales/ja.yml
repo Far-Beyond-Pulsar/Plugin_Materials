@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "ノードを選択するとプロパティが�
 ShaderEditor.Details.Execution: "実行"
 ShaderEditor.Details.Wildcard: "ワイルドカード"
 ShaderEditor.Details.Unnamed: "(名前なし)"
+ShaderEditor.Properties.SearchNodeProperties: "ノードのプロパティを検索…"
