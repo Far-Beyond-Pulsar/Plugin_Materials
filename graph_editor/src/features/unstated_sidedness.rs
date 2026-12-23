@@ -1,10 +1,11 @@
-//! Materials whose name says two-sided although their source cannot say it.
+//! Materials whose name says two-sided although no sidedness was read from their
+//! source.
 //!
-//! FBX and OBJ materials carry no sidedness, so such a material is imported
-//! one-sided. Some libraries put it in the material's name instead
-//! (`Leaves.DoubleSided`). A name is not the source's data, so nothing is set
-//! from it: the import lists each such material in the Problems panel, with a
-//! one-click fix.
+//! FBX and OBJ materials carry no sidedness, and the USD reader does not read a
+//! mesh's `doubleSided`, so such a material is imported one-sided. Some
+//! libraries put it in the material's name instead (`Leaves.DoubleSided`). A
+//! name is not the source's data, so nothing is set from it: the import lists
+//! each such material in the Problems panel, with a one-click fix.
 //! A re-import keeps the graph, and so that choice.
 
 use std::path::{Path, PathBuf};
@@ -14,9 +15,10 @@ use materials_component::graph::double_sided_set;
 use pulsar_findings::{Action, Callback, Category, Finding, Location, Severity};
 use rust_i18n::t;
 
-/// The source formats with no way to state a material's sidedness. glTF states
-/// it (`doubleSided`), and the import takes it from there.
-const SILENT_FORMATS: [&str; 2] = ["fbx", "obj"];
+/// The source formats whose import may not know a material's sidedness: FBX and
+/// OBJ cannot state it, and USD states it on the mesh, which the reader does not
+/// read. glTF states it (`doubleSided`), and the import takes it from there.
+const SILENT_FORMATS: [&str; 6] = ["fbx", "obj", "usd", "usda", "usdc", "usdz"];
 
 /// How the name of each import's findings starts.
 const SOURCE_PREFIX: &str = "Material sidedness#";
@@ -237,6 +239,27 @@ mod tests {
         MaterialFromImages.run(&context).expect("re-import");
         assert_eq!(std::fs::read_to_string(&leaves).unwrap(), edited);
         assert!(published(root, &source).is_empty());
+    }
+
+    /// A USD mesh's `doubleSided` is not read, so a two-sided name is listed for it.
+    #[test]
+    fn a_usd_import_lists_a_two_sided_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let image = root.join("leaf.png");
+        let surfaces = [surface(0, "Leaves.DoubleSided", &image)];
+        for extension in ["usd", "usda", "usdc", "USDZ"] {
+            let source = root.join(format!("{extension}_tree.{extension}"));
+            let native = root.join(format!("{extension}_tree.mesh"));
+            let context = ImportCompanionContext {
+                project_root: root,
+                source: &source,
+                native_asset: &native,
+                surfaces: &surfaces,
+            };
+            MaterialFromImages.run(&context).expect("materials");
+            assert_eq!(published(root, &source).len(), 1, "{extension}");
+        }
     }
 
     /// The entry's fix saves "on" and takes the entry off the list.
