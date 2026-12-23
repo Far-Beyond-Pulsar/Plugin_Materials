@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "Zaznacz węzeł, aby zobaczyć jego właściwo
 ShaderEditor.Details.Execution: "Wykonanie"
 ShaderEditor.Details.Wildcard: "Dowolny"
 ShaderEditor.Details.Unnamed: "(bez nazwy)"
+ShaderEditor.Properties.SearchNodeProperties: "Szukaj właściwości węzła…"

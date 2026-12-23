@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "노드를 선택하면 속성이 표시됩니�
 ShaderEditor.Details.Execution: "실행"
 ShaderEditor.Details.Wildcard: "와일드카드"
 ShaderEditor.Details.Unnamed: "(이름 없음)"
+ShaderEditor.Properties.SearchNodeProperties: "노드 속성 검색…"

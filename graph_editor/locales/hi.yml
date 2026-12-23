@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "गुण देखने के लिए क
 ShaderEditor.Details.Execution: "निष्पादन"
 ShaderEditor.Details.Wildcard: "वाइल्डकार्ड"
 ShaderEditor.Details.Unnamed: "(अनाम)"
+ShaderEditor.Properties.SearchNodeProperties: "नोड के गुण खोजें…"

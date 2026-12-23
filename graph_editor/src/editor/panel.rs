@@ -78,8 +78,10 @@ pub struct Command {
 }
 
 impl UndoEntry for Command {
+    /// `label` is the canvas's fixed English name of the edit; it is
+    /// translated when shown.
     fn label(&self) -> String {
-        self.label.clone()
+        ui_common::canvas_edits::canvas_edit_label(&self.label)
     }
 }
 
