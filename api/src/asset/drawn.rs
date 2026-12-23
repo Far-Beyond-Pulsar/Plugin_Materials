@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::*;
 
-use pulsar_scenedb::gpu::GpuMirrorHandle;
 use crate::{GpuMaterial, FLAG_ALPHA_BLEND, FLAG_TRANSPARENT_ONLY};
+use pulsar_scenedb::gpu::GpuMirrorHandle;
 
 impl SurfaceValues {
     /// The values as a material row, sampling `texture_slots` (base colour,
