@@ -714,6 +714,67 @@ fn texture_pins(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// A pin that takes a number deciding how much of its node's other inputs show,
+/// never a colour itself.
+fn is_weight_pin(pin: &str) -> bool {
+    matches!(pin, "factor" | "t" | "weight" | "mask" | "blend")
+}
+
+/// Whether the channels picked from `source` become a colour again: at least two
+/// of its red, green and blue, through whatever math, reach the pins of their own
+/// names on one node that builds a vector from numbers. A saturation or a colour
+/// curve applied channel by channel does; a mask read for one channel, or spread
+/// over three, does not.
+fn rebuilds_colour(graph: &psgc::GraphDescription, source: &str) -> bool {
+    let mut own_pins: std::collections::HashMap<&str, usize> = Default::default();
+    for (pick, pins) in [
+        ("component_r", ["r", "x"]),
+        ("component_g", ["g", "y"]),
+        ("component_b", ["b", "z"]),
+    ] {
+        let mut pending: Vec<&str> = graph
+            .connections
+            .iter()
+            .filter(|c| c.source_node == source)
+            .filter(|c| {
+                graph
+                    .nodes
+                    .get(&c.target_node)
+                    .is_some_and(|node| node.node_type == pick)
+            })
+            .map(|c| c.target_node.as_str())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut reached = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for c in graph
+                .connections
+                .iter()
+                .filter(|c| c.source_node == id && !is_weight_pin(&c.target_pin))
+            {
+                let builds = graph.nodes.get(&c.target_node).is_some_and(|node| {
+                    matches!(
+                        node.node_type.as_str(),
+                        "rgb" | "rgba" | "make_vec3" | "make_vec4"
+                    )
+                });
+                if !builds {
+                    pending.push(&c.target_node);
+                } else if pins.contains(&c.target_pin.as_str()) {
+                    reached.insert(c.target_node.as_str());
+                }
+            }
+        }
+        for id in reached {
+            *own_pins.entry(id).or_default() += 1;
+        }
+    }
+    own_pins.values().any(|channels| *channels >= 2)
+}
+
 /// How each texture the graph samples is used, by the asset path it names:
 /// what the output pin it ends up feeding expects.
 ///
@@ -760,7 +821,8 @@ pub fn texture_uses(
                 // What feeds a scalar pick (one channel) or a blend's weight is
                 // a number, not a colour, even on the way to a colour output: a
                 // layer mask blending base colours is data. Decoding it as sRGB
-                // squashes every weight (0.5 reads as 0.21).
+                // squashes every weight (0.5 reads as 0.21). Channels picked to be
+                // put together again (`rebuilds_colour`) are the colour itself.
                 let scalar = graph
                     .nodes
                     .get(&id)
@@ -791,11 +853,9 @@ pub fn texture_uses(
                         .iter()
                         .filter(|c| c.target_node == id)
                         .map(|c| {
-                            let weight = matches!(
-                                c.target_pin.as_str(),
-                                "factor" | "t" | "weight" | "mask" | "blend"
-                            );
-                            let upstream = if usage == TextureUse::Color && (scalar || weight) {
+                            let number = is_weight_pin(&c.target_pin)
+                                || (scalar && !rebuilds_colour(graph, &c.source_node));
+                            let upstream = if usage == TextureUse::Color && number {
                                 TextureUse::Data
                             } else {
                                 usage
@@ -1367,6 +1427,42 @@ mod usage_tests {
         assert_eq!(uses["a_b.png"], TextureUse::Color);
         assert_eq!(uses["b_b.png"], TextureUse::Color);
         assert_eq!(uses["mask.png"], TextureUse::Data);
+    }
+
+    /// A saturation applied channel by channel (each channel mixed with the
+    /// grey of all three, then put together again) keeps its texture a colour;
+    /// one channel of a mask spread over the three is still data.
+    #[test]
+    fn a_colour_taken_apart_and_rebuilt_stays_colour() {
+        let mut graph = GraphDescription::new("saturation");
+        node(&mut graph, "out", "fragment_output", None);
+        node(&mut graph, "leaf", "sample_texture", Some("leaf.png"));
+        node(&mut graph, "grey", "add", None);
+        node(&mut graph, "colour", "rgba", None);
+        for (channel, pin) in [("r", "a"), ("g", "b"), ("b", "c")] {
+            let (pick, mix) = (format!("pick_{channel}"), format!("mix_{channel}"));
+            node(&mut graph, &pick, &format!("component_{channel}"), None);
+            node(&mut graph, &mix, "add", None);
+            connect(&mut graph, "leaf", &pick, "vec");
+            connect(&mut graph, &pick, "grey", pin);
+            connect(&mut graph, &pick, &mix, "a");
+            connect(&mut graph, "grey", &mix, "b");
+            connect(&mut graph, &mix, "colour", channel);
+        }
+        connect(&mut graph, "colour", "out", "base_color");
+        assert_eq!(texture_uses(&graph)["leaf.png"], TextureUse::Color);
+
+        let mut graph = GraphDescription::new("spread mask");
+        node(&mut graph, "out", "fragment_output", None);
+        node(&mut graph, "mask", "sample_texture", Some("mask.png"));
+        node(&mut graph, "pick", "component_r", None);
+        node(&mut graph, "colour", "rgba", None);
+        connect(&mut graph, "mask", "pick", "vec");
+        for pin in ["r", "g", "b"] {
+            connect(&mut graph, "pick", "colour", pin);
+        }
+        connect(&mut graph, "colour", "out", "base_color");
+        assert_eq!(texture_uses(&graph)["mask.png"], TextureUse::Data);
     }
 
     #[test]
