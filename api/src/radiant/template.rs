@@ -124,8 +124,15 @@ impl RadiantTemplate {
             } else {
                 String::new()
             };
+            // A graph that gives the light through a leaf its own colour
+            // (`material_light_through`) carries the function that notes it.
+            let light_through = if crate::light_through::called_by(graph_wgsl) {
+                crate::light_through::WGSL
+            } else {
+                ""
+            };
             let graph_declarations =
-                format!("{time_fn}{parallax}{depth_behind}{graph_declarations}");
+                format!("{time_fn}{parallax}{depth_behind}{light_through}{graph_declarations}");
             let src = if let Some(at) = src.find("fn radiant_eval_surface") {
                 format!("{}{}\n{}", &src[..at], graph_declarations, &src[at..])
             } else {
@@ -312,4 +319,22 @@ let graph_transmission = material_transmission(material);
 if graph_transmission > 0.0 {
     surface_flags = surface_flags | SURFACE_FLAG_TWO_SIDED;
     subsurface_color = surface_transmission_bound(albedo.rgb, material_transmitted(material, albedo.rgb));
+}";
+
+/// [`GRAPH_TRANSMISSION_BODY`] for a graph that gives the light through a
+/// colour of its own ([`crate::light_through`]): that colour times the row's
+/// share, in place of the base colour's.
+pub const GRAPH_LIGHT_THROUGH_BODY: &str = "
+let graph_transmission = material_transmission(material);
+if graph_transmission > 0.0 {
+    surface_flags = surface_flags | SURFACE_FLAG_TWO_SIDED;
+    subsurface_color = surface_transmission_bound(albedo.rgb, material_graph_light_through * graph_transmission);
+}";
+
+/// What either is followed by where the graph sets a directional share
+/// (`transmission_directional`): the row's (`material_transmission_directional`),
+/// where the frame holds it for a thin surface.
+pub const GRAPH_DIRECTIONAL_TRANSMISSION_BODY: &str = "
+if graph_transmission > 0.0 {
+    roughness_aniso_x = material_transmission_directional(material);
 }";

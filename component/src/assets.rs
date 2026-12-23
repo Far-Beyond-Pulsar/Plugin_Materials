@@ -83,6 +83,9 @@ pub struct GraphMaterial {
     /// The share of the light a thin surface lets through (`crate::graph::transmission`):
     /// the row's `class_params[0]`, which the tracers and the impostor bake read.
     transmission: f32,
+    /// How much of it is directional (`crate::graph::transmission_directional`): the
+    /// row's `class_params[1]` of a thin surface.
+    directional: f32,
     /// What the surface transmits by refraction (`crate::graph::glass`): the
     /// row's glass, which the transparent drawer and the shadows read.
     glass: Option<helio_mats::MaterialGlass>,
@@ -167,6 +170,13 @@ impl MaterialAsset for LoadedMaterial {
                         graph.emits,
                     ))
                 }
+                .map(|mut definition| {
+                    if graph.directional > 0.0 {
+                        definition.extend_from_slice(b"directional");
+                        definition.extend_from_slice(&graph.directional.to_le_bytes());
+                    }
+                    definition
+                })
                 .unwrap_or_default(),
                 files: graph
                     .textures
@@ -248,6 +258,7 @@ impl MaterialAsset for LoadedMaterial {
                 // row (the transparent drawer, shadow maps, shadow rays).
                 let mut row: helio_mats::GpuMaterial = helio_mats::MaterialRow::from(row)
                     .with_glass(graph.glass.unwrap_or_default())
+                    .with_directional_transmission(graph.directional)
                     .into();
                 // Seen from both sides: drawn without back-face culling. A graph whose
                 // output does not say takes its source material's sidedness (the fallback
@@ -555,6 +566,7 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             alpha_cutoff: crate::graph::alpha_cutoff(&graph),
             nothing_to_cut: false,
             transmission,
+            directional: crate::graph::transmission_directional(&graph),
             glass: crate::graph::glass(&graph),
             double_sided: crate::graph::double_sided_set(&graph),
             reads_time: snippet.contains("radiant_graph_time()"),

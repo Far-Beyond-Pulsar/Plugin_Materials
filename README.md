@@ -132,6 +132,29 @@ a slot on another set is read from set 0, with a warning at import.
 template and both bindings against `TextureTransform::apply`, and checks the
 chained gradients of the lowering.
 
+### Light through a leaf
+
+The output's `transmission` lets a share of the light behind a thin surface
+through, by default in its base colour. Two things refine it:
+
+- **`light_through`** (`base_color`, `light_through`) hands the base colour on
+  and gives the light a colour of its own, per point: a texture, a constant or
+  any maths. Wire it between the base colour and the output. It is an
+  absolute linear colour, times `transmission` (1 where none is set); berries on
+  a leaf's sheet can be dark in it and stay opaque. The colour reaches the
+  G-buffer, virtual geometry, a ray's hit and an impostor's bake alike, because
+  each evaluates the graph (`helio_mats::light_through`).
+- **`transmission_directional`** (0 to 1, default 0) is the share of that light
+  that follows its direction: a lobe about the way the light was going,
+  wrapped past the leaf's edge, in place of an even glow
+  (`frame_bsdf`'s `bsdf_through_light`). It is the row's `class_params.y`
+  (`MaterialRow::with_directional_transmission`).
+
+What a surface reflects and lets through is at most what reaches it: base
+colour and light through are bounded to 1 by colour, and with a directional
+share under every sky (`helio-frame-api/tests/through_furnace.rs`). A reader that
+cannot run the graph takes the base colour times `transmission`.
+
 ### Fading where a surface meets the scene
 
 `depth_behind` (no inputs) is the distance from the surface to the opaque
