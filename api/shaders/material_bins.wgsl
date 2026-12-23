@@ -41,14 +41,23 @@ var<workgroup> group_counts: array<atomic<u32>, 64>;
 var<workgroup> group_bases: array<u32, 64>;
 var<workgroup> scan: array<u32, 64>;
 
+// The point of invocation `lane` of workgroup `group`. The points' dispatch
+// wraps at MATERIAL_ROW_GROUPS workgroups along x, as the kernels' does
+// (`material_dispatch_point`): past the first row, the global invocation's x
+// alone would name the first row's points again.
+fn material_bin_point(group: vec3<u32>, lane: u32) -> u32 {
+    return (group.y * MATERIAL_ROW_GROUPS + group.x) * 64u + lane;
+}
+
 @compute @workgroup_size(64)
-fn material_bin_count(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+fn material_bin_count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     atomicStore(&group_counts[lane], 0u);
     workgroupBarrier();
+    let point = material_bin_point(group, lane);
     var bin = MATERIAL_POINT_NONE;
     var rank = 0u;
-    if id.x < material_point_count() {
-        let program = material_point_program(id.x);
+    if point < material_point_count() {
+        let program = material_point_program(point);
         if program != MATERIAL_POINT_NONE {
             bin = 0u;
             if program < arrayLength(&remap) {
@@ -63,8 +72,8 @@ fn material_bin_count(@builtin(global_invocation_id) id: vec3<u32>, @builtin(loc
         group_bases[lane] = atomicAdd(&counters[lane], count);
     }
     workgroupBarrier();
-    if id.x < arrayLength(&ranks) {
-        ranks[id.x] = select((bin << 24u) | (group_bases[min(bin, MATERIAL_BINS - 1u)] + rank), MATERIAL_POINT_NONE, bin == MATERIAL_POINT_NONE);
+    if point < arrayLength(&ranks) {
+        ranks[point] = select((bin << 24u) | (group_bases[min(bin, MATERIAL_BINS - 1u)] + rank), MATERIAL_POINT_NONE, bin == MATERIAL_POINT_NONE);
     }
 }
 
@@ -91,10 +100,11 @@ fn material_bin_offsets(@builtin(local_invocation_index) k: u32) {
 }
 
 @compute @workgroup_size(64)
-fn material_bin_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= material_point_count() || id.x >= arrayLength(&ranks) { return; }
-    let r = ranks[id.x];
+fn material_bin_scatter(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let point = material_bin_point(group, lane);
+    if point >= material_point_count() || point >= arrayLength(&ranks) { return; }
+    let r = ranks[point];
     if r == MATERIAL_POINT_NONE { return; }
     let bin = r >> 24u;
-    list[bins[bin * MATERIAL_BIN_WORDS + 3u] + (r & 0xffffffu)] = id.x;
+    list[bins[bin * MATERIAL_BIN_WORDS + 3u] + (r & 0xffffffu)] = point;
 }
