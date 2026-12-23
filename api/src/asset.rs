@@ -87,7 +87,6 @@ impl SurfaceValues {
     pub fn glows(&self) -> bool {
         self.emissive_intensity > 0.0 && self.emissive.iter().any(|c| *c > 0.0)
     }
-
 }
 
 /// A scalar surface material document (a `.mat` file): the material asset
@@ -180,4 +179,3 @@ impl MaterialSource {
         }
     }
 }
-

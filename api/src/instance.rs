@@ -32,10 +32,10 @@ use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{AssetId, AssetView, Entity, World};
 use pulsar_scenedb_derive::SceneStore;
 
+pub use crate::asset::MaterialSource;
 use crate::asset::{
     MaterialAsset, MaterialPayload, ResolvedMaterial, SurfaceValues, MATERIAL_ASSET_KIND,
 };
-pub use crate::asset::MaterialSource;
 use crate::host_rows::MaterialComponent;
 
 /// Where the instances' keys live: one [`MaterialKeyComponent`] per
@@ -172,7 +172,11 @@ pub fn register_columns(
     MaterialComponent::register_gpu_columns_growable(store, 256, device);
     MaterialKeyComponent::register_gpu_columns_growable(store, 256, device);
     crate::host_rows::MaterialTexturesComponent::register_gpu_columns_growable(store, 256, device);
-    store.register_interned_var_len_gpu_pool::<u32>(crate::MATERIAL_GRAPH_TEXTURES.key(), 256, device);
+    store.register_interned_var_len_gpu_pool::<u32>(
+        crate::MATERIAL_GRAPH_TEXTURES.key(),
+        256,
+        device,
+    );
 }
 
 /// Point instance row `row` at the list holding `textures` (none: release
