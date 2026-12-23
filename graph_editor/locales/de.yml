@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "Wähle einen Knoten aus, um seine Eigenschafte
 ShaderEditor.Details.Execution: "Ausführung"
 ShaderEditor.Details.Wildcard: "Platzhalter"
 ShaderEditor.Details.Unnamed: "(unbenannt)"
+ShaderEditor.Properties.SearchNodeProperties: "Knoteneigenschaften suchen…"

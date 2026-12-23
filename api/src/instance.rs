@@ -32,6 +32,7 @@ use pulsar_scenedb::handle_ledger::HandleId;
 use pulsar_scenedb::{AssetId, AssetView, Entity, World};
 use pulsar_scenedb_derive::SceneStore;
 
+pub use crate::asset::MaterialSource;
 use crate::asset::{
     MaterialAsset, MaterialPayload, ResolvedMaterial, SurfaceValues, MATERIAL_ASSET_KIND,
 };
@@ -41,39 +42,7 @@ use crate::host_rows::MaterialComponent;
 /// instance entity row.
 pub const MATERIAL_KEYS: &str = "material_keys";
 
-/// What a material instance draws.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MaterialSource {
-    /// The material asset's SceneDB source (normalised, project-relative),
-    /// or empty for none.
-    pub asset: String,
-    /// An explicit surface, drawn instead of any asset.
-    pub surface: Option<SurfaceValues>,
-    /// The surface drawn while the asset is not bound (loading, failed, no
-    /// materials plugin), and the scalar inputs a graph material leaves to
-    /// its user.
-    pub fallback: SurfaceValues,
-}
-
 impl MaterialSource {
-    /// An explicit surface.
-    pub fn surface(surface: SurfaceValues) -> Self {
-        Self {
-            asset: String::new(),
-            surface: Some(surface),
-            fallback: surface,
-        }
-    }
-
-    /// The asset this source draws, if it draws one.
-    pub fn asset_id(&self) -> AssetId {
-        if self.surface.is_some() || self.asset.is_empty() {
-            AssetId::ZERO
-        } else {
-            AssetId::of(MATERIAL_ASSET_KIND, &self.asset)
-        }
-    }
-
     /// The identity two equal sources share: asset, surface and fallback,
     /// bit for bit.
     fn key(&self) -> SourceKey {
@@ -203,7 +172,11 @@ pub fn register_columns(
     MaterialComponent::register_gpu_columns_growable(store, 256, device);
     MaterialKeyComponent::register_gpu_columns_growable(store, 256, device);
     crate::host_rows::MaterialTexturesComponent::register_gpu_columns_growable(store, 256, device);
-    store.register_interned_var_len_gpu_pool::<u32>(crate::MATERIAL_GRAPH_TEXTURES.key(), 256, device);
+    store.register_interned_var_len_gpu_pool::<u32>(
+        crate::MATERIAL_GRAPH_TEXTURES.key(),
+        256,
+        device,
+    );
 }
 
 /// Point instance row `row` at the list holding `textures` (none: release

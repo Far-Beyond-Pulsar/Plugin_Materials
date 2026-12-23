@@ -92,3 +92,4 @@ ShaderEditor.Details.SelectNode: "Виберіть вузол, щоб побач
 ShaderEditor.Details.Execution: "Виконання"
 ShaderEditor.Details.Wildcard: "Будь-який тип"
 ShaderEditor.Details.Unnamed: "(без назви)"
+ShaderEditor.Properties.SearchNodeProperties: "Пошук властивостей вузла…"

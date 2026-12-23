@@ -16,3 +16,6 @@ requires = []
 # registers everything it contributes. A game links it without its `editor`
 # feature; the editor links it with.
 root = "materials_plugin"
+# Nothing here is a component class or decides anything in play: a dedicated
+# server is built without it.
+client_only = true

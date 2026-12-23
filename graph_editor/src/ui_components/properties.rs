@@ -241,7 +241,9 @@ impl PropertiesRenderer {
         let inspector = panel.node_inspector.get_or_insert_with(|| {
             Inspector::new(
                 "shader-node-details",
-                "Search node properties…",
+                ui_common::inspector::SearchPlaceholder::Translated(|| {
+                    rust_i18n::t!("ShaderEditor.Properties.SearchNodeProperties").into_owned()
+                }),
                 0,
                 |this: &mut ShaderEditorPanel| {
                     this.node_inspector
