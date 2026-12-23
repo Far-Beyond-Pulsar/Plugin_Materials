@@ -13,6 +13,7 @@ use gpui::*;
 use graphy::GraphDescription;
 use graphy_blueprint::GraphViewState;
 use graphy_render::Vec2;
+use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use ui::confirm::Confirmation;
 
@@ -68,14 +69,14 @@ impl ShaderEditorPanel {
         let Some(path) = self.get_graph_file_path() else {
             tracing::warn!("plugin_save: no save path set - cannot save shader");
             self.compilation_status.state = CompilationState::Error;
-            self.compilation_status.message = "Save failed: no file path set".to_string();
+            self.compilation_status.message = t!("ShaderEditor.Save.NoPath").to_string();
             cx.notify();
             return;
         };
         if let Some(error) = &self.load_error {
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message =
-                format!("Save blocked because the file failed to load: {error}");
+                t!("ShaderEditor.Save.Blocked", error = error).to_string();
             cx.notify();
             return;
         }
@@ -88,7 +89,8 @@ impl ShaderEditorPanel {
             Err(e) => {
                 tracing::error!("plugin_save: failed to save shader: {}", e);
                 self.compilation_status.state = CompilationState::Error;
-                self.compilation_status.message = format!("Save failed: {}", e);
+                self.compilation_status.message =
+                    t!("ShaderEditor.Save.Failed", error = e).to_string();
                 cx.notify();
             }
         }

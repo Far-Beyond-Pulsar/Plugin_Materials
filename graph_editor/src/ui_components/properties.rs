@@ -10,6 +10,7 @@ use gpui::*;
 use graphy::{DataType, NodeInstance, PinInstance};
 use materials_component::graph::{double_sided_value, DOUBLE_SIDED, EMISSIVE_LIGHTS_SCENE};
 use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
+use rust_i18n::t;
 use serde_json::Value;
 use std::any::Any;
 use std::sync::Arc;
@@ -77,7 +78,7 @@ impl PropertiesRenderer {
                             .text_sm()
                             .font_semibold()
                             .text_color(cx.theme().foreground)
-                            .child("Details"),
+                            .child(t!("ShaderEditor.Details.Title").to_string()),
                     )
                     .child(
                         div().flex_1().text_right().child(
@@ -85,9 +86,9 @@ impl PropertiesRenderer {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(match count {
-                                    0 => "None".to_string(),
-                                    1 => "1 item".to_string(),
-                                    n => format!("{n} items"),
+                                    0 => t!("ShaderEditor.Details.None").to_string(),
+                                    1 => t!("ShaderEditor.Details.OneItem").to_string(),
+                                    n => t!("ShaderEditor.Details.Items", count = n).to_string(),
                                 }),
                         ),
                     ),
@@ -126,7 +127,7 @@ impl PropertiesRenderer {
         panel: &mut ShaderEditorPanel,
         key: String,
         current: &str,
-        placeholder: &'static str,
+        placeholder: String,
         apply: impl Fn(&mut ShaderEditorPanel, String, &mut Context<ShaderEditorPanel>) + 'static,
         window: &mut Window,
         cx: &mut Context<ShaderEditorPanel>,
@@ -341,7 +342,7 @@ impl PropertiesRenderer {
             panel,
             key,
             &comment.text,
-            "Comment text...",
+            t!("ShaderEditor.CommentPlaceholder").to_string(),
             move |this, text, cx| {
                 // By id: others may add or remove comments before this one.
                 let found = this
@@ -382,7 +383,10 @@ impl PropertiesRenderer {
             .child(
                 v_flex()
                     .gap_3()
-                    .child(Self::render_section_header("Comment Properties", cx))
+                    .child(Self::render_section_header(
+                        &t!("ShaderEditor.Details.CommentProperties").to_string(),
+                        cx,
+                    ))
                     .child(
                         v_flex()
                             .gap_2()
@@ -391,7 +395,7 @@ impl PropertiesRenderer {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Name"),
+                                    .child(t!("ShaderEditor.Details.Name").to_string()),
                             )
                             .child(div().w_full().child(TextInput::new(&input))),
                     )
@@ -404,7 +408,7 @@ impl PropertiesRenderer {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Color"),
+                                    .child(t!("ShaderEditor.Details.Color").to_string()),
                             )
                             .child(
                                 div()
@@ -421,20 +425,27 @@ impl PropertiesRenderer {
             .child(
                 v_flex()
                     .gap_3()
-                    .child(Self::render_section_header("Comment Info", cx))
-                    .child(Self::render_info_row("Comment ID", &comment.id, cx))
+                    .child(Self::render_section_header(
+                        &t!("ShaderEditor.Details.CommentInfo").to_string(),
+                        cx,
+                    ))
                     .child(Self::render_info_row(
-                        "Position",
+                        &t!("ShaderEditor.Details.CommentId").to_string(),
+                        &comment.id,
+                        cx,
+                    ))
+                    .child(Self::render_info_row(
+                        &t!("ShaderEditor.Details.Position").to_string(),
                         &format!("({:.0}, {:.0})", comment.position.x, comment.position.y),
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        "Size",
+                        &t!("ShaderEditor.Details.Size").to_string(),
                         &format!("{:.0} × {:.0} px", comment.size.0, comment.size.1),
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        "Contained Nodes",
+                        &t!("ShaderEditor.Details.ContainedNodes").to_string(),
                         &comment.contained_node_ids.len().to_string(),
                         cx,
                     )),
@@ -448,9 +459,9 @@ impl PropertiesRenderer {
         cx: &mut Context<ShaderEditorPanel>,
     ) -> AnyElement {
         let summary = match (node_count, comment_count) {
-            (n, 0) => format!("{} nodes selected", n),
-            (0, c) => format!("{} comments selected", c),
-            (n, c) => format!("{} nodes, {} comments selected", n, c),
+            (n, 0) => t!("ShaderEditor.Details.NodesSelected", count = n).to_string(),
+            (0, c) => t!("ShaderEditor.Details.CommentsSelected", count = c).to_string(),
+            (n, c) => t!("ShaderEditor.Details.BothSelected", nodes = n, comments = c).to_string(),
         };
         v_flex()
             .size_full()
@@ -501,7 +512,7 @@ impl PropertiesRenderer {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Select a node to view its properties"),
+                    .child(t!("ShaderEditor.Details.SelectNode").to_string()),
             )
             .into_any_element()
     }
@@ -554,7 +565,7 @@ impl PropertiesRenderer {
                 panel,
                 format!("{}#{}", node.id, pin.id),
                 &stored,
-                "value",
+                "value".to_string(),
                 move |this, text, cx| {
                     this.set_node_property(&node_id, &pin_id, text_to_value(&text), cx)
                 },
@@ -623,14 +634,14 @@ impl PropertiesRenderer {
             rgba_to_hsla([r, g, b, a]).into()
         };
         let type_label = if ty.is_execution() {
-            "Execution".to_string()
+            t!("ShaderEditor.Details.Execution").to_string()
         } else if matches!(type_name(ty), "?" | "_") {
-            "Wildcard".to_string()
+            t!("ShaderEditor.Details.Wildcard").to_string()
         } else {
             type_name(ty).to_string()
         };
         let name = if pin.pin.name.is_empty() {
-            "(unnamed)".to_string()
+            t!("ShaderEditor.Details.Unnamed").to_string()
         } else {
             pin.pin.name.clone()
         };
@@ -739,7 +750,7 @@ impl PropertiesRenderer {
             panel,
             format!("{}#prop:{}", node.id, key),
             &property_text(value),
-            "value",
+            "value".to_string(),
             move |this, text, cx| {
                 // A blank property is kept blank rather than removed: it is part of the node.
                 let value = text_to_value(&text).unwrap_or(Value::String(String::new()));
