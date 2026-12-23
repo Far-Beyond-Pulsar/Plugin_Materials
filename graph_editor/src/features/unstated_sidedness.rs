@@ -1,8 +1,8 @@
 //! Materials whose name says two-sided although no sidedness was read from their
 //! source.
 //!
-//! FBX and OBJ materials carry no sidedness, and the USD reader does not read a
-//! mesh's `doubleSided`, so such a material is imported one-sided. Some
+//! FBX and OBJ materials carry no sidedness, and a USD mesh that authors no
+//! `doubleSided` is one-sided, so such a material is imported one-sided. Some
 //! libraries put it in the material's name instead (`Leaves.DoubleSided`). A
 //! name is not the source's data, so nothing is set from it: the import lists
 //! each such material in the Problems panel, with a one-click fix.
@@ -16,8 +16,9 @@ use pulsar_findings::{Action, Callback, Category, Finding, Location, Severity};
 use rust_i18n::t;
 
 /// The source formats whose import may not know a material's sidedness: FBX and
-/// OBJ cannot state it, and USD states it on the mesh, which the reader does not
-/// read. glTF states it (`doubleSided`), and the import takes it from there.
+/// OBJ cannot state it, and a USD need not. A USD mesh that does state it gives
+/// its material graph the setting, so it is not listed. glTF states it
+/// (`doubleSided`), and the import takes it from there.
 const SILENT_FORMATS: [&str; 6] = ["fbx", "obj", "usd", "usda", "usdc", "usdz"];
 
 /// How the name of each import's findings starts.
@@ -174,6 +175,7 @@ mod tests {
                 image.into(),
             )],
             factors: None,
+            double_sided: false,
         }
     }
 
@@ -241,7 +243,33 @@ mod tests {
         assert!(published(root, &source).is_empty());
     }
 
-    /// A USD mesh's `doubleSided` is not read, so a two-sided name is listed for it.
+    /// What a USD mesh states is set on the graph and nothing is listed.
+    #[test]
+    fn a_usd_surface_stated_double_sided_is_set_and_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("tree.usda");
+        let native = root.join("tree.mesh");
+        let mut leaves = surface(0, "Leaves.DoubleSided", &root.join("leaf.png"));
+        leaves.double_sided = true;
+        let surfaces = [leaves];
+        let context = ImportCompanionContext {
+            project_root: root,
+            source: &source,
+            native_asset: &native,
+            surfaces: &surfaces,
+        };
+
+        let outputs = MaterialFromImages.run(&context).expect("materials");
+        let graph = outputs[0].path.join("shader_graph_save.json");
+        assert_eq!(
+            crate::features::sidedness::read(&graph),
+            Ok(crate::features::sidedness::ON)
+        );
+        assert!(published(root, &source).is_empty());
+    }
+
+    /// A USD that states no sidedness has a two-sided name listed.
     #[test]
     fn a_usd_import_lists_a_two_sided_name() {
         let dir = tempfile::tempdir().unwrap();
