@@ -49,7 +49,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use helio_core::compile::Compiling;
+use helio_core::compile::Variants;
 use helio_core::shader::ShaderSnippet;
 
 use crate::{
@@ -258,7 +258,7 @@ pub struct MaterialKernels {
     offsets: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     table: Pipelines,
-    compiling: Mutex<HashMap<MaterialProgram, Arc<Compiling<Pipelines>>>>,
+    compiling: Mutex<Variants<MaterialProgram, Pipelines>>,
     /// The bin each dynamic offset names: entry `k` (at `k * BIN_STRIDE`)
     /// holds `k`, the last [`UNBINNED`].
     bin_table: wgpu::Buffer,
@@ -387,7 +387,7 @@ impl MaterialKernels {
             offsets: bins_pipeline("material_bin_offsets"),
             scatter: bins_pipeline("material_bin_scatter"),
             table,
-            compiling: Mutex::new(HashMap::new()),
+            compiling: Mutex::new(Variants::new()),
             bin_table,
             stand_in: MaterialStandIn::new(device, queue),
             kernel,
@@ -428,9 +428,7 @@ impl MaterialKernels {
         }
     }
 
-    fn compiling(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<MaterialProgram, Arc<Compiling<Pipelines>>>> {
+    fn compiling(&self) -> std::sync::MutexGuard<'_, Variants<MaterialProgram, Pipelines>> {
         self.compiling
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -444,8 +442,8 @@ impl MaterialKernels {
             return None;
         }
         let mut compiling = self.compiling();
-        if let Some(job) = compiling.get(&program) {
-            return job.ready().cloned();
+        if compiling.contains(&program) {
+            return compiling.ready(&program).cloned();
         }
         let Source::Ready(template, graph) = self.source(program) else {
             return None;
@@ -455,18 +453,24 @@ impl MaterialKernels {
             "{} (template {}, graph {:016x})",
             kernel.label, program.template, program.graph_hash
         );
-        let job = Compiling::start(device, label.clone(), move |device| {
-            let source = kernel_source(&kernel, &template, &graph, binding);
-            build_program(device, &layout, &kernel, source, &label)
-        });
-        compiling.insert(program, Arc::new(job));
-        None
+        let named = label.clone();
+        compiling
+            .get(
+                device,
+                &program,
+                || named,
+                move |device| {
+                    let source = kernel_source(&kernel, &template, &graph, binding);
+                    build_program(device, &layout, &kernel, source, &label)
+                },
+            )
+            .cloned()
     }
 
     /// Whether `program` waits for its graph's source (not registered yet).
     fn waits_for_graph(&self, program: MaterialProgram) -> bool {
         program.graph_hash != 0
-            && !self.compiling().contains_key(&program)
+            && !self.compiling().contains(&program)
             && matches!(self.source(program), Source::Waiting)
     }
 
@@ -492,11 +496,7 @@ impl MaterialKernels {
             if program == MaterialProgram::TABLE || self.ready(device, program).is_some() {
                 continue;
             }
-            let failed = self
-                .compiling()
-                .get(&program)
-                .is_some_and(|job| job.failed().is_some());
-            if failed {
+            if self.compiling().failed(&program).is_some() {
                 return Err(format!(
                     "the material program (class {}, graph {:016x}) did not compile",
                     program.template, program.graph_hash
@@ -512,9 +512,9 @@ impl MaterialKernels {
     /// Programs compiling and programs whose compile failed.
     pub fn compile_states(&self) -> (usize, usize) {
         let compiling = self.compiling();
-        let pending = compiling.values().filter(|job| job.is_pending()).count();
+        let pending = compiling.compiles().filter(|job| job.is_pending()).count();
         let failed = compiling
-            .values()
+            .compiles()
             .filter(|job| job.failed().is_some())
             .count();
         (pending, failed)
@@ -523,8 +523,7 @@ impl MaterialKernels {
     /// Blocks until every program asked for so far has compiled: for tests
     /// and offline tools, never a frame.
     pub fn wait(&self) {
-        let jobs: Vec<_> = self.compiling().values().cloned().collect();
-        for job in jobs {
+        for job in self.compiling().compiles() {
             let _ = job.wait();
         }
     }
