@@ -14,8 +14,10 @@ use graphy::{GraphCommand, GraphDescription, NodeInstance, Position};
 use graphy_gpui::canvas::{system_fonts, CanvasEvent, GraphCanvas};
 use graphy_gpui::{Action, GraphProfile as _};
 use graphy_render::Vec2;
+use materials_component::graph::DOUBLE_SIDED;
 use plugin_editor_api::{DocumentId, History, SharedHistory, UndoEntry, UndoService};
 use serde_json::Value;
+use ui::confirm::ConfirmHost;
 use ui::input::{InputEvent, InputState};
 use ui::scroll::ScrollbarState;
 use ui::workspace::Workspace;
@@ -114,6 +116,7 @@ impl Default for DocMeta {
 /// Main shader editor struct
 pub struct ShaderEditorPanel {
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) confirm: ConfirmHost,
     pub(crate) canvas: Entity<GraphCanvas>,
     pub(crate) profile: Arc<ShaderProfile>,
     pub(crate) previews: Arc<PinPreviews>,
@@ -229,13 +232,21 @@ impl ShaderEditorPanel {
     }
 
     /// Answer the AI tools' reads and edits of this material on its canvas.
-    fn serve_tool_edits(&mut self, file: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn serve_tool_edits(
+        &mut self,
+        file: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let requests = crate::ai_tools::register_live_editor(file);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 let answered = this.update(cx, |panel, cx| match request {
                     crate::ai_tools::LiveRequest::Read(reply) => {
                         let _ = reply.try_send(panel.graph_snapshot(cx));
+                    }
+                    crate::ai_tools::LiveRequest::SetSidedness(state) => {
+                        panel.set_sidedness(state, cx);
                     }
                     crate::ai_tools::LiveRequest::Apply(after, reply) => {
                         let result = panel.canvas.update(cx, |canvas, cx| {
@@ -358,13 +369,17 @@ impl ShaderEditorPanel {
         let meta = DocMeta::default();
         let share = ui::collab::share_model(super::sharing::SHARED_FIELDS, window, cx);
         // What we select and drag is shown to the others in a session.
-        subscriptions.push(cx.subscribe(&canvas, |this, _, presence: &graphy_gpui::CanvasPresence, cx| {
-            if let Ok(what) = serde_json::to_string(presence) {
-                this.share.set_activity(what, cx);
-            }
-        }));
+        subscriptions.push(cx.subscribe(
+            &canvas,
+            |this, _, presence: &graphy_gpui::CanvasPresence, cx| {
+                if let Ok(what) = serde_json::to_string(presence) {
+                    this.share.set_activity(what, cx);
+                }
+            },
+        ));
         Self {
             focus_handle: cx.focus_handle(),
+            confirm: ConfirmHost::new(cx),
             canvas,
             profile,
             previews,
@@ -626,6 +641,27 @@ impl ShaderEditorPanel {
         let _ = self.canvas.update(cx, |canvas, cx| {
             canvas.apply("Edit property", &[command], cx)
         });
+    }
+
+    /// Sets the material's sidedness (`features::sidedness`) on its output
+    /// node, as one edit.
+    pub(crate) fn set_sidedness(&mut self, state: usize, cx: &mut Context<Self>) {
+        let output = self
+            .canvas
+            .read(cx)
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.node_type == "fragment_output")
+            .map(|node| node.id.clone());
+        if let Some(output) = output {
+            self.set_node_property(
+                &output,
+                DOUBLE_SIDED,
+                crate::features::sidedness::property_of(state),
+                cx,
+            );
+        }
     }
 
     // ── Comments ───────────────────────────────────────────────────────────

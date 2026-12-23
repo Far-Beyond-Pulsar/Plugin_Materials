@@ -387,11 +387,14 @@ pub fn double_sided(graph: &psgc::GraphDescription) -> bool {
 /// What `graph`'s output says of its sidedness ([`DOUBLE_SIDED`]); `None` when it says
 /// nothing, so the row keeps its source material's.
 pub fn double_sided_set(graph: &psgc::GraphDescription) -> Option<bool> {
-    output_property(graph, DOUBLE_SIDED).map(|value| {
-        value
-            .as_bool()
-            .unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
-    })
+    output_property(graph, DOUBLE_SIDED).map(double_sided_value)
+}
+
+/// What a saved [`DOUBLE_SIDED`] value says.
+pub fn double_sided_value(value: &serde_json::Value) -> bool {
+    value
+        .as_bool()
+        .unwrap_or_else(|| value.as_str().is_some_and(|text| text.trim() == "true"))
 }
 
 /// The output property that says whether the graph's emission lights the scene

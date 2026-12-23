@@ -1,0 +1,11 @@
+# Material Graph Editor - en
+
+Sidedness.Title: "Double-sided"
+Sidedness.FromMesh: "From mesh"
+Sidedness.On: "On"
+Sidedness.Off: "Off"
+Sidedness.NoOutput: "The material graph has no output node"
+Sidedness.Finding.Title: "%{asset} is named double sided but is drawn one-sided"
+Sidedness.Finding.Detail: "The source material is '%{surface}', but %{source} states no sidedness, and a name is not enough to set it. If its back faces should be seen, make the material double-sided (also on the material's output node in its graph). A re-import keeps the graph."
+Sidedness.Finding.Fix: "Make double-sided"
+Sidedness.Finding.OpenGraph: "Open graph file"

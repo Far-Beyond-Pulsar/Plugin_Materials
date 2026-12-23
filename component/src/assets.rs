@@ -122,11 +122,15 @@ impl MaterialAsset for LoadedMaterial {
             Self::Surface(surface) => MaterialInputs {
                 definition: serde_json::to_vec(surface).unwrap_or_default(),
                 files: Vec::new(),
+                emits: surface.glows(),
+                translucent: surface.alpha < 1.0,
             },
             Self::Graph(graph) => MaterialInputs {
                 // A graph with no transmission is keyed as it was, so the atlases
                 // baked from it stay valid.
-                definition: if graph.double_sided == Some(true) {
+                // An explicit "off" is its own key: "not set" takes the source material's
+                // sidedness.
+                definition: if let Some(double_sided) = graph.double_sided {
                     serde_json::to_vec(&(
                         &graph.compiled_snippet,
                         graph.translucency,
@@ -136,7 +140,7 @@ impl MaterialAsset for LoadedMaterial {
                         graph
                             .glass
                             .map(|g| (g.weight, g.ior, g.thickness, g.absorption)),
-                        true,
+                        double_sided,
                     ))
                 } else if let Some(glass) = graph.glass {
                     serde_json::to_vec(&(
@@ -169,6 +173,8 @@ impl MaterialAsset for LoadedMaterial {
                     .iter()
                     .map(|texture| texture.image.source().to_path_buf())
                     .collect(),
+                emits: graph.emits,
+                translucent: graph.translucency.is_some() || graph.glass.is_some(),
             },
         }
     }
@@ -504,8 +510,19 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
     // The textures are assets of their own: named here with the use the graph
     // makes of each, loaded and shared by SceneDB.
     let uses = crate::graph::texture_uses(&graph);
+    // Compile against placeholder slots while the SceneDB asset loader is on
+    // a worker. Graph-local ordinals produce the same slot-independent source
+    // later used by the renderer, so mirror attachment never runs PSGC.
+    let placeholders = graph_textures
+        .iter()
+        .enumerate()
+        .map(|(slot, asset)| (asset.clone(), slot as u32))
+        .collect();
     let needs: Vec<(String, AssetId)> = graph_textures
         .into_iter()
+        // A live texture (`live:<name>`) is no file: it needs no asset, only
+        // its slot when the material is resolved in a scene.
+        .filter(|asset| helio_component::live_textures::name_of(asset).is_none())
         .map(|asset| {
             let path = crate::graph::texture_path(&asset, root.as_deref());
             let texture_source = helio_component::texture_assets::texture_source_for_file(&path);
@@ -515,14 +532,6 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
             );
             (asset, id)
         })
-        .collect();
-    // Compile against placeholder slots while the SceneDB asset loader is on
-    // a worker. Graph-local ordinals produce the same slot-independent source
-    // later used by the renderer, so mirror attachment never runs PSGC.
-    let placeholders = needs
-        .iter()
-        .enumerate()
-        .map(|(slot, (asset, _))| (asset.clone(), slot as u32))
         .collect();
     let snippet = crate::graph::compile_material_graph(&graph, &placeholders)?;
     let mask = crate::graph::opacity_mask(&graph);
@@ -631,6 +640,14 @@ fn compiled_graph(
             .find(|(name, _)| name == asset)
             .ok_or_else(|| format!("texture '{asset}' is not sampled by the graph"))?
             .1 = slot;
+    }
+    // What something renders while the game runs.
+    for (asset, slot) in &mut bound {
+        if let Some(name) = helio_component::live_textures::name_of(asset) {
+            *slot = helio_component::live_textures::request(mirror, name)
+                .ok_or_else(|| format!("texture '{asset}' has no slot in the scene"))?
+                .handle;
+        }
     }
     if let Some((asset, _)) = bound
         .iter()
@@ -816,6 +833,35 @@ mod full_texture_table_tests {
             None,
             "an opaque source"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The impostor bake keys on the inputs: an explicit "off" is not "not
+    /// set", which takes the source material's sidedness.
+    #[test]
+    fn off_and_unset_sidedness_are_different_inputs() {
+        let dir = std::env::temp_dir().join(format!("materials-sides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = write_graph(&dir, &dir.join("leaf.png"));
+        let mut material = match read_material(&folder.to_string_lossy()).expect("read") {
+            MaterialSource::Graph { material, .. } => LoadedMaterial::Graph(material),
+            MaterialSource::Surface(_) => panic!("a graph"),
+        };
+        let mut definition = |set: Option<bool>| {
+            let LoadedMaterial::Graph(graph) = &mut material else {
+                panic!("a graph");
+            };
+            graph.double_sided = set;
+            material.inputs().definition
+        };
+        let (unset, on, off) = (
+            definition(None),
+            definition(Some(true)),
+            definition(Some(false)),
+        );
+        assert_ne!(unset, off);
+        assert_ne!(unset, on);
+        assert_ne!(on, off);
         std::fs::remove_dir_all(&dir).ok();
     }
 

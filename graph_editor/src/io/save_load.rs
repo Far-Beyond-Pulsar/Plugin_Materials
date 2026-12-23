@@ -14,6 +14,7 @@ use graphy::GraphDescription;
 use graphy_blueprint::GraphViewState;
 use graphy_render::Vec2;
 use std::path::{Path, PathBuf};
+use ui::confirm::Confirmation;
 
 pub const GRAPH_SAVE_FILE_NAME: &str = "shader_graph_save.json";
 
@@ -91,6 +92,22 @@ impl ShaderEditorPanel {
                 cx.notify();
             }
         }
+    }
+
+    /// [`Self::plugin_reload`], asking first when there are unsaved edits
+    /// to lose.
+    pub fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.current_material_path.clone();
+        let Some(path) = path.filter(|_| self.is_dirty()) else {
+            self.plugin_reload(window, cx);
+            return;
+        };
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let what = Confirmation::discard_unsaved(&[name.to_string_lossy().into_owned().into()]);
+        self.confirm.ask(what, window, cx, |panel, window, cx| {
+            panel.plugin_reload(window, cx)
+        });
+        cx.notify();
     }
 
     /// Reload the material from its file path

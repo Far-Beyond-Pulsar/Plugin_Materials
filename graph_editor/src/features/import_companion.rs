@@ -26,6 +26,7 @@ use psgc::{
 };
 
 use crate::definitions::NodeDefinitions;
+use crate::features::unstated_sidedness;
 use crate::io::formats::{serialize_shader_with_header, ShaderAsset};
 
 /// The id stored with an import, so a re-import runs this companion again.
@@ -86,6 +87,7 @@ impl ImportCompanion for MaterialFromImages {
 
         let mut outputs = Vec::new();
         let mut used_names = Vec::<String>::new();
+        let mut written = Vec::new();
         // A surface the source states completely (factors) is a material even
         // with no image: glass, lamps.
         for surface in context
@@ -106,6 +108,10 @@ impl ImportCompanion for MaterialFromImages {
             if !engine_fs::virtual_fs::exists(&material.join(GRAPH_FILE)).unwrap_or(false) {
                 write_material(&material, folder, surface, context.project_root)?;
             }
+            written.push(unstated_sidedness::ImportedMaterial {
+                surface: surface.name.clone(),
+                graph_file: material.join(GRAPH_FILE),
+            });
             outputs.push(CompanionOutput {
                 path: material,
                 kind: "material".into(),
@@ -113,6 +119,7 @@ impl ImportCompanion for MaterialFromImages {
                 assign_to_slot: Some(surface.slot),
             });
         }
+        unstated_sidedness::report(context.project_root, context.source, &written);
         Ok(outputs)
     }
 }
@@ -202,9 +209,16 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         set_output(graph, "sheen_roughness", factors.sheen_roughness.clamp(0.0, 1.0).into());
     }
     // A thin two-sided surface (a leaf, paper): the graph's `transmission`,
-    // tinted by its base colour.
+    // tinted by its base colour. A leaf's share is a multiple of its colour
+    // (a dark leaf passes several times it), kept to the row's bound
+    // (`helio_mats::TRANSMISSION_MAX`; the frame bounds it by energy, not
+    // the colour). Glass's weight below stays a share, at most one.
     if factors.transmission > 0.0 {
-        set_output(graph, TRANSMISSION, factors.transmission.clamp(0.0, 1.0).into());
+        set_output(
+            graph,
+            TRANSMISSION,
+            factors.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX).into(),
+        );
     }
     // Glass (`KHR_materials_transmission`, `_ior`, `_volume`): the scene
     // behind shows through it refracted, tinted and absorbed
@@ -1224,6 +1238,31 @@ mod tests {
         let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::transmission(&graph), 0.0);
+    }
+
+    /// A leaf's transmission is a multiple of its colour, not a share: the
+    /// reference foliage's 1.1 to 2.8 reach the graph as they are, and only
+    /// the row's bound caps them.
+    #[test]
+    fn a_leaf_transmits_several_times_its_colour() {
+        let mut surface = surface(&[(SourceImageRole::BaseColor, "c.png")]);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            transmission: 2.4,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(materials_component::graph::transmission(&graph), 2.4);
+        surface.factors = Some(plugin_editor_api::SourceFactors {
+            transmission: 70.0,
+            ..factors(SourceAlpha::Opaque)
+        });
+        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        add_coverage(&mut graph, &surface).unwrap();
+        assert_eq!(
+            materials_component::graph::transmission(&graph),
+            helio_mats::TRANSMISSION_MAX
+        );
     }
 
     /// An unlit source sets the graph's unlit property.

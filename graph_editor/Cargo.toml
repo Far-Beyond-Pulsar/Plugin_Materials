@@ -12,6 +12,9 @@ name = "materials_graph_editor_standalone"
 path = "examples/materials_graph_editor_standalone.rs"
 
 [dependencies]
+rust-i18n = { workspace = true }
+# The Problems panel's one-click fix writes a graph as an editor task.
+editor_task_queue = { workspace = true }
 graphy-blueprint = { workspace = true }
 # The shared graph canvas: layout, drawing, hit-testing, input and the profile API.
 graphy-render = { path = "../../../../crates/third-party/graphy/crates/graphy-render" }
@@ -26,6 +29,8 @@ ui_common = { workspace = true }
 pulsar_reflection = { workspace = true }
 engine_state = { workspace = true }
 engine_fs = { workspace = true }
+# The Problems panel: materials whose source cannot state their sidedness.
+pulsar_findings = { workspace = true }
 
 # Shader compiler stack
 psgc = { workspace = true }
@@ -55,6 +60,9 @@ parking_lot = { workspace = true }
 bytemuck = { workspace = true }
 tool_registry = { workspace = true }
 tool_registry_macros = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -8,20 +8,25 @@
 
 use gpui::*;
 use graphy::{DataType, NodeInstance, PinInstance};
-use materials_component::graph::EMISSIVE_LIGHTS_SCENE;
+use materials_component::graph::{double_sided_value, DOUBLE_SIDED, EMISSIVE_LIGHTS_SCENE};
 use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
 use serde_json::Value;
 use std::any::Any;
 use std::sync::Arc;
+use ui::button::{Button, ButtonVariants as _};
 use ui::checkbox::Checkbox;
 use ui::input::{InputEvent, InputState, TextInput};
-use ui::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, StyledExt};
+use ui::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+    StyledExt,
+};
 use ui_common::inspector::{Inspector, InspectorRow};
 use ui_common::inspector_model::{CardDesc, PropDesc};
 use ui_common::reflected_properties_panel::rgba_to_hsla;
 
 use crate::definitions::NodeDefinitions;
 use crate::editor::panel::ShaderEditorPanel;
+use crate::features::sidedness;
 use crate::profile::text_to_value;
 use crate::types::type_name;
 
@@ -194,7 +199,10 @@ impl PropertiesRenderer {
         let mut keys: Vec<_> = node
             .properties
             .keys()
-            .filter(|key| !inputs.contains(key) && key.as_str() != EMISSIVE_LIGHTS_SCENE)
+            .filter(|key| {
+                !inputs.contains(key)
+                    && ![EMISSIVE_LIGHTS_SCENE, DOUBLE_SIDED].contains(&key.as_str())
+            })
             .collect();
         keys.sort_unstable();
         fields.extend(keys.into_iter().map(|key| {
@@ -202,6 +210,13 @@ impl PropertiesRenderer {
         }));
         // A switch of the material, listed whether or not the graph sets it.
         if node.node_type == "fragment_output" {
+            fields.push(PropDesc::graph_field(
+                DOUBLE_SIDED,
+                sidedness_title(),
+                "Surface",
+                2,
+                false,
+            ));
             fields.push(PropDesc::graph_field(
                 EMISSIVE_LIGHTS_SCENE,
                 format_property_name(EMISSIVE_LIGHTS_SCENE),
@@ -284,6 +299,7 @@ impl PropertiesRenderer {
             Some("Properties") => node.properties.get(&field.name).map(|value| {
                 Self::render_property_field(panel, &node, &field.name, value, window, cx)
             }),
+            Some("Surface") => Some(Self::render_sidedness(panel, &node, cx)),
             Some("Emission") => Some(Self::render_lights_scene(panel, &node, cx)),
             Some("Node Info") => {
                 let value = match field.name.as_str() {
@@ -676,6 +692,39 @@ impl PropertiesRenderer {
         .into_any_element()
     }
 
+    /// Whether the material is double-sided: from the mesh, on or off.
+    fn render_sidedness(
+        panel: &mut ShaderEditorPanel,
+        node: &NodeInstance,
+        cx: &mut Context<ShaderEditorPanel>,
+    ) -> AnyElement {
+        let read_only = panel.canvas.read(cx).read_only();
+        let current =
+            sidedness::state_of(node.properties.get(DOUBLE_SIDED).map(double_sided_value));
+        let buttons = sidedness::labels()
+            .into_iter()
+            .enumerate()
+            .map(|(state, label)| {
+                let editor = cx.entity();
+                Button::new(("double-sided", state))
+                    .label(label)
+                    .xsmall()
+                    .ghost()
+                    .selected(state == current)
+                    .disabled(read_only)
+                    .on_click(move |_, _window, cx| {
+                        editor.update(cx, |editor, cx| editor.set_sidedness(state, cx));
+                    })
+            })
+            .collect::<Vec<_>>();
+        pulsar_reflection::prims::style::property_row(
+            &sidedness_title(),
+            h_flex().flex_1().min_w_0().gap_1().children(buttons),
+            cx,
+        )
+        .into_any_element()
+    }
+
     /// A property of the node that is not a pin default (a constant's value).
     fn render_property_field(
         panel: &mut ShaderEditorPanel,
@@ -765,4 +814,8 @@ fn format_property_name(key: &str) -> String {
         })
         .collect::<Vec<String>>()
         .join(" ")
+}
+
+fn sidedness_title() -> String {
+    rust_i18n::t!("Sidedness.Title").to_string()
 }

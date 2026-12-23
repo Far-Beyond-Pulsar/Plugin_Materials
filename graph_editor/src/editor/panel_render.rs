@@ -48,8 +48,10 @@ impl Panel for ShaderEditorPanel {
 }
 
 impl Focusable for ShaderEditorPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.confirm
+            .focus_handle(cx)
+            .unwrap_or_else(|| self.focus_handle.clone())
     }
 }
 
@@ -504,7 +506,7 @@ impl Render for ShaderEditorPanel {
             self.initialize_workspace(window, cx);
         }
 
-        v_flex()
+        let content = v_flex()
             .size_full()
             .relative()
             .bg(cx.theme().background)
@@ -515,7 +517,7 @@ impl Render for ShaderEditorPanel {
                 }
             }))
             .on_action(cx.listener(|panel, _: &ReloadShaderFromDisk, window, cx| {
-                panel.plugin_reload(window, cx);
+                panel.request_reload(window, cx);
             }))
             .on_action(cx.listener(|panel, _: &AddGraphComment, _window, cx| {
                 panel.add_comment(cx);
@@ -563,7 +565,7 @@ impl Render for ShaderEditorPanel {
                                 ),
                         ),
                 )
-            })
-            .into_any_element()
+            });
+        self.confirm.wrap(content).into_any_element()
     }
 }

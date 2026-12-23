@@ -17,6 +17,8 @@
 //! - **ui_components**: the Details panel
 //! - **io**: the `.material` asset and its save/load
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 use gpui::*;
 use plugin_editor_api::*;
 use serde_json::json;
@@ -65,6 +67,8 @@ pub fn register_material_thumbnail_renderer() {
 /// with an imported model. The materials plugin registers it with the import
 /// pipeline at startup (the pipeline itself knows nothing about materials).
 pub use features::import_companion::material_import_companion;
+/// The file manager's double-sided switch over materials.
+pub use features::sidedness::DOUBLE_SIDED_SWITCH;
 
 /// The material graph editor's id.
 pub const EDITOR_ID: &str = "shader-editor";
