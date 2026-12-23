@@ -4,6 +4,7 @@
 //! state), so every panel sees the same document.
 
 use gpui::*;
+use rust_i18n::t;
 use ui::{
     dock::{Panel, PanelEvent},
     ActiveTheme,
@@ -14,7 +15,7 @@ use crate::features::preview::MaterialPreviewPanel;
 use crate::ui_components::properties::PropertiesRenderer;
 
 macro_rules! dock_panel_boilerplate {
-    ($panel:ident, $name:literal, $title:literal) => {
+    ($panel:ident, $name:literal, $title_key:literal) => {
         impl EventEmitter<PanelEvent> for $panel {}
 
         impl Focusable for $panel {
@@ -29,7 +30,7 @@ macro_rules! dock_panel_boilerplate {
             }
 
             fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-                $title.into_any_element()
+                t!($title_key).to_string().into_any_element()
             }
         }
     };
@@ -66,12 +67,12 @@ impl Render for CompilerPanel {
                 .size_full()
                 .child(editor.update(cx, |editor, cx| editor.render_compiler_results(cx)))
         } else {
-            div().child("Editor not available")
+            div().child(t!("ShaderEditor.EditorUnavailable").to_string())
         }
     }
 }
 
-dock_panel_boilerplate!(CompilerPanel, "compiler", "Compiler");
+dock_panel_boilerplate!(CompilerPanel, "compiler", "ShaderEditor.Panel.Compiler");
 
 /// Find Panel: the index of the graph's nodes.
 pub struct FindPanel {
@@ -96,12 +97,12 @@ impl Render for FindPanel {
                 .size_full()
                 .child(editor.update(cx, |editor, cx| editor.render_find_panel(cx)))
         } else {
-            div().child("Editor not available")
+            div().child(t!("ShaderEditor.EditorUnavailable").to_string())
         }
     }
 }
 
-dock_panel_boilerplate!(FindPanel, "find", "Find");
+dock_panel_boilerplate!(FindPanel, "find", "ShaderEditor.Panel.Find");
 
 /// Properties Panel
 pub struct PropertiesPanel {
@@ -129,12 +130,12 @@ impl Render for PropertiesPanel {
                     PropertiesRenderer::render(editor, window, cx)
                 }))
         } else {
-            div().child("Editor not available")
+            div().child(t!("ShaderEditor.EditorUnavailable").to_string())
         }
     }
 }
 
-dock_panel_boilerplate!(PropertiesPanel, "properties", "Shader Details");
+dock_panel_boilerplate!(PropertiesPanel, "properties", "ShaderEditor.Panel.Details");
 
 /// Material Preview Panel: thin dock wrapper around MaterialPreviewPanel.
 pub struct PreviewPanel {
@@ -169,7 +170,11 @@ impl Render for PreviewPanel {
     }
 }
 
-dock_panel_boilerplate!(PreviewPanel, "material-preview", "Material Preview");
+dock_panel_boilerplate!(
+    PreviewPanel,
+    "material-preview",
+    "ShaderEditor.Panel.Preview"
+);
 
 /// The dock panel holding the canvas.
 pub struct CanvasPanel {
@@ -217,7 +222,7 @@ impl Panel for CanvasPanel {
                     name
                 }
             })
-            .unwrap_or_else(|| "Shader Graph".to_string());
+            .unwrap_or_else(|| t!("ShaderEditor.GraphTitle").to_string());
         title.into_any_element()
     }
 }

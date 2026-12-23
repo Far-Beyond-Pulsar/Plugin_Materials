@@ -1,10 +1,11 @@
-//! Materials whose name says two-sided although their source cannot say it.
+//! Materials whose name says two-sided although no sidedness was read from their
+//! source.
 //!
-//! FBX and OBJ materials carry no sidedness, so such a material is imported
-//! one-sided. Some libraries put it in the material's name instead
-//! (`Leaves.DoubleSided`). A name is not the source's data, so nothing is set
-//! from it: the import lists each such material in the Problems panel, with a
-//! one-click fix.
+//! FBX and OBJ materials carry no sidedness, and a USD mesh that authors no
+//! `doubleSided` is one-sided, so such a material is imported one-sided. Some
+//! libraries put it in the material's name instead (`Leaves.DoubleSided`). A
+//! name is not the source's data, so nothing is set from it: the import lists
+//! each such material in the Problems panel, with a one-click fix.
 //! A re-import keeps the graph, and so that choice.
 
 use std::path::{Path, PathBuf};
@@ -14,9 +15,11 @@ use materials_component::graph::double_sided_set;
 use pulsar_findings::{Action, Callback, Category, Finding, Location, Severity};
 use rust_i18n::t;
 
-/// The source formats with no way to state a material's sidedness. glTF states
-/// it (`doubleSided`), and the import takes it from there.
-const SILENT_FORMATS: [&str; 2] = ["fbx", "obj"];
+/// The source formats whose import may not know a material's sidedness: FBX and
+/// OBJ cannot state it, and a USD need not. A USD mesh that does state it gives
+/// its material graph the setting, so it is not listed. glTF states it
+/// (`doubleSided`), and the import takes it from there.
+const SILENT_FORMATS: [&str; 6] = ["fbx", "obj", "usd", "usda", "usdc", "usdz"];
 
 /// How the name of each import's findings starts.
 const SOURCE_PREFIX: &str = "Material sidedness#";
@@ -172,6 +175,7 @@ mod tests {
                 image.into(),
             )],
             factors: None,
+            double_sided: false,
         }
     }
 
@@ -237,6 +241,53 @@ mod tests {
         MaterialFromImages.run(&context).expect("re-import");
         assert_eq!(std::fs::read_to_string(&leaves).unwrap(), edited);
         assert!(published(root, &source).is_empty());
+    }
+
+    /// What a USD mesh states is set on the graph and nothing is listed.
+    #[test]
+    fn a_usd_surface_stated_double_sided_is_set_and_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("tree.usda");
+        let native = root.join("tree.mesh");
+        let mut leaves = surface(0, "Leaves.DoubleSided", &root.join("leaf.png"));
+        leaves.double_sided = true;
+        let surfaces = [leaves];
+        let context = ImportCompanionContext {
+            project_root: root,
+            source: &source,
+            native_asset: &native,
+            surfaces: &surfaces,
+        };
+
+        let outputs = MaterialFromImages.run(&context).expect("materials");
+        let graph = outputs[0].path.join("shader_graph_save.json");
+        assert_eq!(
+            crate::features::sidedness::read(&graph),
+            Ok(crate::features::sidedness::ON)
+        );
+        assert!(published(root, &source).is_empty());
+    }
+
+    /// A USD that states no sidedness has a two-sided name listed.
+    #[test]
+    fn a_usd_import_lists_a_two_sided_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let image = root.join("leaf.png");
+        let surfaces = [surface(0, "Leaves.DoubleSided", &image)];
+        for extension in ["usd", "usda", "usdc", "USDZ"] {
+            let source = root.join(format!("{extension}_tree.{extension}"));
+            let native = root.join(format!("{extension}_tree.mesh"));
+            let context = ImportCompanionContext {
+                project_root: root,
+                source: &source,
+                native_asset: &native,
+                surfaces: &surfaces,
+            };
+            MaterialFromImages.run(&context).expect("materials");
+            assert_eq!(published(root, &source).len(), 1, "{extension}");
+        }
     }
 
     /// The entry's fix saves "on" and takes the entry off the list.

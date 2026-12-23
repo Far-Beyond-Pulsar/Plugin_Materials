@@ -182,6 +182,11 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         .iter()
         .position(|image| image.role == SourceImageRole::BaseColor);
     let Some(factors) = surface.factors else {
+        // Said by the source, so the graph states it, as for a glTF. Unsaid,
+        // the material takes its mesh's.
+        if surface.double_sided {
+            set_output(graph, DOUBLE_SIDED, true.into());
+        }
         for (row, image) in surface.images.iter().enumerate() {
             if image.role == SourceImageRole::BaseColor && has_cut_out(&image.path) {
                 add_cut_out(graph, row)?;
@@ -827,6 +832,7 @@ mod tests {
                 .iter()
                 .map(|(role, file)| SourceImage::new(*role, PathBuf::from(file)))
                 .collect(),
+            double_sided: false,
         }
     }
 
@@ -993,6 +999,7 @@ mod tests {
                 name: "Bare".into(),
                 images: vec![],
                 factors: None,
+                double_sided: false,
             },
         ];
         let context = ImportCompanionContext {
@@ -1036,6 +1043,7 @@ mod tests {
                 SourceImageRole::BaseColor,
                 outside.path().join("a_BaseColor.jpg"),
             )],
+            double_sided: false,
         }];
         let context = ImportCompanionContext {
             project_root: root,
@@ -1088,6 +1096,7 @@ mod tests {
             name: "decal".into(),
             factors: None,
             images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
+            double_sided: false,
         };
         let material = root.join("decal.material");
         write_material(&material, root, &surface, root).unwrap();
@@ -1142,6 +1151,7 @@ mod tests {
             name: "decal".into(),
             images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
             factors: Some(factors(SourceAlpha::Blend)),
+            double_sided: false,
         };
         let material = root.join("decal.material");
         write_material(&material, root, &surface, root).unwrap();
@@ -1424,6 +1434,7 @@ mod tests {
                     SourceUvTransform::IDENTITY,
                 ),
             ],
+            double_sided: false,
         }
     }
 
