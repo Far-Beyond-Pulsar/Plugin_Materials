@@ -167,6 +167,7 @@ fn read_document(
             name: name.to_string(),
             images: Vec::new(),
             factors: Some(factors),
+            double_sided: false,
         },
         roughness_channel: 0,
         metallic_channel: 0,
@@ -507,6 +508,7 @@ fn read_graph(
                 double_sided: graph::double_sided_set(&graph).unwrap_or(fallback.double_sided),
                 ..*fallback
             }),
+            double_sided: false,
         },
         roughness_channel,
         metallic_channel,
