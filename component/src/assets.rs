@@ -530,6 +530,8 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
                 &texture_source,
                 texture_use(&uses, &asset),
             );
+            // Named in the Problems entry should the file not read.
+            helio_component::texture_failures::note_user(&texture_source, source);
             (asset, id)
         })
         .collect();
