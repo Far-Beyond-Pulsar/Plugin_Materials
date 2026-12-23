@@ -3,6 +3,7 @@
 use super::{CompilationState, CompilationStatus};
 use crate::editor::panel::{CompilationHistoryEntry, ShaderEditorPanel};
 use gpui::*;
+use rust_i18n::t;
 
 // ── ShaderEditorPanel helpers ──────────────────────────────────────────────
 
@@ -46,7 +47,7 @@ impl ShaderEditorPanel {
             self.push_compilation_history(
                 CompilationState::Error,
                 "preview",
-                "Material preview failed",
+                t!("ShaderEditor.Compile.PreviewFailed").to_string(),
                 Some(message.clone()),
             );
         }
@@ -93,7 +94,7 @@ impl ShaderEditorPanel {
         let result = panel_entity.update(cx, |panel, cx| {
             panel.compilation_status = CompilationStatus {
                 state: CompilationState::Compiling,
-                message: "Compiling shader...".to_string(),
+                message: t!("ShaderEditor.Compile.Running").to_string(),
                 progress: 0.0,
                 is_compiling: true,
             };
@@ -101,8 +102,8 @@ impl ShaderEditorPanel {
             panel.push_compilation_history(
                 CompilationState::Compiling,
                 "prepare",
-                "Compilation started",
-                Some("Compiling shader graph to WGSL".to_string()),
+                t!("ShaderEditor.Compile.Started").to_string(),
+                Some(t!("ShaderEditor.Compile.StartedDetail").to_string()),
             );
 
             panel.document_snapshot(cx)
@@ -129,7 +130,7 @@ impl ShaderEditorPanel {
 
                     panel.compilation_status = CompilationStatus {
                         state: CompilationState::Success,
-                        message: "✓ Compilation successful".to_string(),
+                        message: t!("ShaderEditor.Compile.SuccessStatus").to_string(),
                         progress: 1.0,
                         is_compiling: false,
                     };
@@ -137,12 +138,15 @@ impl ShaderEditorPanel {
                     panel.push_compilation_history(
                         CompilationState::Success,
                         "complete",
-                        "Compilation successful",
-                        Some(format!(
-                            "Duration: {} ms | WGSL output: {} bytes",
-                            elapsed_ms,
-                            wgsl_code.len()
-                        )),
+                        t!("ShaderEditor.Compile.Success").to_string(),
+                        Some(
+                            t!(
+                                "ShaderEditor.Compile.SuccessDetail",
+                                ms = elapsed_ms,
+                                bytes = wgsl_code.len()
+                            )
+                            .to_string(),
+                        ),
                     );
 
                     cx.notify();
@@ -158,7 +162,11 @@ impl ShaderEditorPanel {
                     // copies in full.
                     panel.compilation_status = CompilationStatus {
                         state: CompilationState::Error,
-                        message: format!("✗ Compilation failed: {}", error_headline(&e)),
+                        message: t!(
+                            "ShaderEditor.Compile.FailedStatus",
+                            error = error_headline(&e)
+                        )
+                        .to_string(),
                         progress: 0.0,
                         is_compiling: false,
                     };
@@ -166,7 +174,7 @@ impl ShaderEditorPanel {
                     panel.push_compilation_history(
                         CompilationState::Error,
                         "error",
-                        "Compilation failed",
+                        t!("ShaderEditor.Compile.Failed").to_string(),
                         Some(format!("Duration: {} ms | Reason: {}", elapsed_ms, e)),
                     );
 
@@ -177,15 +185,15 @@ impl ShaderEditorPanel {
                 let _ = panel_entity.update(cx, |panel, cx| {
                     panel.compilation_status = CompilationStatus {
                         state: CompilationState::Error,
-                        message: "✗ Compilation failed: panel closed".to_string(),
+                        message: t!("ShaderEditor.Compile.PanelClosedStatus").to_string(),
                         progress: 0.0,
                         is_compiling: false,
                     };
                     panel.push_compilation_history(
                         CompilationState::Error,
                         "error",
-                        "Compilation aborted",
-                        Some("Editor panel closed before compile completed".to_string()),
+                        t!("ShaderEditor.Compile.Aborted").to_string(),
+                        Some(t!("ShaderEditor.Compile.AbortedDetail").to_string()),
                     );
                     cx.notify();
                 });
@@ -224,7 +232,9 @@ pub(crate) fn error_headline(error: &str) -> String {
 /// label, so the row's one line says what failed (the full text is what a
 /// click copies).
 pub(crate) fn row_summary(detail: &str) -> String {
-    let body = detail.split_once("Reason: ").map_or(detail, |(_, rest)| rest);
+    let body = detail
+        .split_once("Reason: ")
+        .map_or(detail, |(_, rest)| rest);
     body.trim_start()
         .trim_start_matches("WGSL validation failed:")
         .trim_start()
@@ -284,7 +294,10 @@ mod error_text_tests {
             error_headline(NAGA),
             "error: no definition in scope for identifier: `graph_0u`"
         );
-        assert_eq!(error_headline("WGSL validation failed:\nerror: bad\nmore"), "error: bad");
+        assert_eq!(
+            error_headline("WGSL validation failed:\nerror: bad\nmore"),
+            "error: bad"
+        );
         assert_eq!(error_headline(""), "");
     }
 

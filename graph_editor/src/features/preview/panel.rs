@@ -1,6 +1,7 @@
 //! Dockable material preview panel
 
 use gpui::*;
+use rust_i18n::t;
 use ui::dock::{Panel, PanelEvent};
 use ui::{v_flex, ActiveTheme};
 
@@ -338,7 +339,7 @@ impl MaterialPreviewPanel {
                     .justify_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Press Compile (F7) to preview this material")
+                    .child(t!("ShaderEditor.PreviewHint").to_string())
             });
 
         div()
@@ -405,6 +406,8 @@ impl Panel for MaterialPreviewPanel {
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
-        "Material Preview".into_any_element()
+        t!("ShaderEditor.Panel.Preview")
+            .to_string()
+            .into_any_element()
     }
 }
