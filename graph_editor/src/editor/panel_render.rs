@@ -2,6 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::*;
+use rust_i18n::t;
 use ui::{
     dock::{Panel, PanelEvent, PanelState},
     h_flex,
@@ -34,7 +35,7 @@ impl Panel for ShaderEditorPanel {
             .child(div().text_sm().child(if let Some(title) = &self.tab_title {
                 title.clone()
             } else {
-                "Shader Editor".to_string()
+                t!("ShaderEditor.Title").to_string()
             }))
             .into_any_element()
     }
@@ -71,14 +72,17 @@ impl ShaderEditorPanel {
         // material/pin builds again successfully or the pin goes away.
         let mut preview_errors: Vec<(String, String)> = Vec::new();
         if let Some(message) = &self.material_preview_error {
-            preview_errors.push(("Material preview".to_string(), message.clone()));
+            preview_errors.push((
+                t!("ShaderEditor.Output.MaterialPreview").to_string(),
+                message.clone(),
+            ));
         }
-        preview_errors.extend(
-            self.previews
-                .errors()
-                .into_iter()
-                .map(|error| (format!("Pin preview: {}", error.label), error.message)),
-        );
+        preview_errors.extend(self.previews.errors().into_iter().map(|error| {
+            (
+                t!("ShaderEditor.Output.PinPreview", pin = error.label).to_string(),
+                error.message,
+            )
+        }));
         let compiler_entity = cx.entity().clone();
         let scroll_handle = self.compiler_output_scroll_handle.clone();
         let scrollbar_state = self.compiler_output_scrollbar_state.clone();
@@ -107,17 +111,19 @@ impl ShaderEditorPanel {
                                 _ => cx.theme().foreground,
                             })
                             .child(match self.compilation_status.state {
-                                CompilationState::Idle => "Compiler Output",
-                                CompilationState::Compiling => "⟳ Compiling...",
-                                CompilationState::Success => "✓ Build Succeeded",
-                                CompilationState::Error => "✗ Build Failed",
+                                CompilationState::Idle => t!("ShaderEditor.Output.Title").to_string(),
+                                CompilationState::Compiling => t!("ShaderEditor.Output.Compiling").to_string(),
+                                CompilationState::Success => t!("ShaderEditor.Output.Succeeded").to_string(),
+                                CompilationState::Error => t!("ShaderEditor.Output.Failed").to_string(),
                             }),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} entries", self.compilation_history.len())),
+                            .child(
+                                t!("ShaderEditor.Output.Entries", count = self.compilation_history.len()).to_string(),
+                            ),
                     ),
             )
             .when(!preview_errors.is_empty(), |this| {
@@ -168,7 +174,7 @@ impl ShaderEditorPanel {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("No compilation messages yet."),
+                                .child(t!("ShaderEditor.Output.Empty").to_string()),
                         )
                     })
                     .when(!history_entries.is_empty(), |this| {
@@ -363,20 +369,27 @@ impl ShaderEditorPanel {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
-                            .child("Graph Index"),
+                            .child(t!("ShaderEditor.Find.Index").to_string()),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} nodes, {} comments", node_count, comment_count)),
+                            .child(
+                                t!(
+                                    "ShaderEditor.Find.Counts",
+                                    nodes = node_count,
+                                    comments = comment_count
+                                )
+                                .to_string(),
+                            ),
                     ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Click a node entry to select it in the graph."),
+                    .child(t!("ShaderEditor.Find.Hint").to_string()),
             )
             .child(
                 div()
@@ -393,7 +406,7 @@ impl ShaderEditorPanel {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("No nodes in graph."),
+                                .child(t!("ShaderEditor.Find.Empty").to_string()),
                         )
                     })
                     .when(!nodes.is_empty(), |this| {
@@ -490,7 +503,7 @@ impl Render for ShaderEditorPanel {
                             div()
                                 .text_lg()
                                 .text_color(cx.theme().danger)
-                                .child("Material could not be opened"),
+                                .child(t!("ShaderEditor.OpenFailed").to_string()),
                         )
                         .child(
                             div()
@@ -527,7 +540,7 @@ impl Render for ShaderEditorPanel {
                 if let Some(workspace) = &self.workspace {
                     el.child(workspace.clone())
                 } else {
-                    el.child(div().child("Initializing workspace..."))
+                    el.child(div().child(t!("ShaderEditor.Initializing").to_string()))
                 }
             }))
             .when(self.file_loading, |this| {
@@ -547,7 +560,7 @@ impl Render for ShaderEditorPanel {
                                     div()
                                         .text_sm()
                                         .text_color(cx.theme().foreground)
-                                        .child("Loading Material…"),
+                                        .child(t!("ShaderEditor.Loading").to_string()),
                                 )
                                 .child(
                                     div()
