@@ -8,29 +8,39 @@ license = "MPL-2.0"
 
 [features]
 default = ["gpu"]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
-gpu = []
+# The rows, the texture table and the shaders of what draws with materials.
+# Without it: what a component authors a material with (`asset`).
+gpu = [
+    "dep:helio-core",
+    "dep:helio-frame-api",
+    "dep:engine_state",
+    "dep:pulsar_settings",
+    "dep:wgpu",
+    "dep:bytemuck",
+    "dep:log",
+    "pulsar_scenedb/gpu",
+]
 # The material row as a SceneDB component for standalone hosts
 # (`host_rows`): examples and tests enable it; engines produce the rows from
 # their own material assets.
-host-rows = ["dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
+host-rows = ["gpu", "dep:helio-components", "dep:pulsar_scenedb_derive", "dep:pulsar_reflection", "dep:serde_json"]
 # Material instances as entities (`instance`): the scene's material table,
 # which kinds that draw with materials acquire rows from.
 instances = ["host-rows"]
 
 [dependencies]
-helio-core = { workspace = true }
+helio-core = { workspace = true, optional = true }
 # `SurfaceData`, the frame's surface at a lit point, which a material makes
 # (`helio_frame_api::gbuffer::SURFACE_SNIPPET`).
-helio-frame-api = { workspace = true }
+helio-frame-api = { workspace = true, optional = true }
 pulsar_scenedb = { workspace = true }
 # The engine state store the graph registry lives in (one per process, not one per library).
-engine_state = { workspace = true }
+engine_state = { workspace = true, optional = true }
 # `project::residency`: whether the tiled read is needed.
-pulsar_settings = { workspace = true }
-wgpu = { workspace = true }
-bytemuck = { workspace = true, features = ["derive"] }
-log = { workspace = true }
+pulsar_settings = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
+log = { workspace = true, optional = true }
 # The scalar surface values and document (`asset`).
 serde = { workspace = true, features = ["derive"] }
 helio-components = { workspace = true, optional = true }

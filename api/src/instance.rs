@@ -35,45 +35,14 @@ use pulsar_scenedb_derive::SceneStore;
 use crate::asset::{
     MaterialAsset, MaterialPayload, ResolvedMaterial, SurfaceValues, MATERIAL_ASSET_KIND,
 };
+pub use crate::asset::MaterialSource;
 use crate::host_rows::MaterialComponent;
 
 /// Where the instances' keys live: one [`MaterialKeyComponent`] per
 /// instance entity row.
 pub const MATERIAL_KEYS: &str = "material_keys";
 
-/// What a material instance draws.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MaterialSource {
-    /// The material asset's SceneDB source (normalised, project-relative),
-    /// or empty for none.
-    pub asset: String,
-    /// An explicit surface, drawn instead of any asset.
-    pub surface: Option<SurfaceValues>,
-    /// The surface drawn while the asset is not bound (loading, failed, no
-    /// materials plugin), and the scalar inputs a graph material leaves to
-    /// its user.
-    pub fallback: SurfaceValues,
-}
-
 impl MaterialSource {
-    /// An explicit surface.
-    pub fn surface(surface: SurfaceValues) -> Self {
-        Self {
-            asset: String::new(),
-            surface: Some(surface),
-            fallback: surface,
-        }
-    }
-
-    /// The asset this source draws, if it draws one.
-    pub fn asset_id(&self) -> AssetId {
-        if self.surface.is_some() || self.asset.is_empty() {
-            AssetId::ZERO
-        } else {
-            AssetId::of(MATERIAL_ASSET_KIND, &self.asset)
-        }
-    }
-
     /// The identity two equal sources share: asset, surface and fallback,
     /// bit for bit.
     fn key(&self) -> SourceKey {
