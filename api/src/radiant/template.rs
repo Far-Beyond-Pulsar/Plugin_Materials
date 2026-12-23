@@ -116,7 +116,16 @@ impl RadiantTemplate {
             } else {
                 String::new()
             };
-            let graph_declarations = format!("{time_fn}{parallax}{graph_declarations}");
+            // A graph that reads what is behind the surface (`material_depth_behind`)
+            // gets it from a program with the scene's depth; in any other nothing is
+            // behind. No other program carries it.
+            let depth_behind = if crate::depth_behind::called_by(graph_wgsl) {
+                crate::depth_behind::wgsl(src.contains(crate::depth_behind::SCENE_DEPTH_TAG))
+            } else {
+                String::new()
+            };
+            let graph_declarations =
+                format!("{time_fn}{parallax}{depth_behind}{graph_declarations}");
             let src = if let Some(at) = src.find("fn radiant_eval_surface") {
                 format!("{}{}\n{}", &src[..at], graph_declarations, &src[at..])
             } else {

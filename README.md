@@ -132,6 +132,23 @@ a slot on another set is read from set 0, with a warning at import.
 template and both bindings against `TextureTransform::apply`, and checks the
 chained gradients of the lowering.
 
+### Fading where a surface meets the scene
+
+`depth_behind` (no inputs) is the distance from the surface to the opaque
+scene behind it, in metres along the view's axis
+(`helio_mats::depth_behind`). A blended card divides it by the distance it
+fades over, clamps to 0..1 and multiplies its opacity with it.
+
+- **Where it is known.** The transparent drawer, which has the scene's depth
+  (its program carries `RADIANT_SCENE_DEPTH`). Transparent surfaces behind the
+  card are not in that depth.
+- **Where it is not.** Behind the sky, in shadows, in a ray's hit (reflections,
+  GI), in an impostor's bake, in the preview and on an opaque material the
+  distance is a million metres: the surface keeps its opacity.
+- **Cost.** One depth read where a graph uses it. The template appends the
+  function only to a graph that calls it, so no other material's program
+  changes.
+
 ### Parallax occlusion
 
 `parallax_occlusion_uv` (inputs `texture`, a height map, white high; `uv`;

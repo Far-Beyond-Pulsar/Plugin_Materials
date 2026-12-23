@@ -28,6 +28,8 @@ pub mod instance;
 #[cfg(feature = "gpu")]
 pub mod material;
 #[cfg(feature = "gpu")]
+pub mod depth_behind;
+#[cfg(feature = "gpu")]
 pub mod parallax;
 #[cfg(feature = "gpu")]
 pub mod radiant;

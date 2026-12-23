@@ -1824,6 +1824,31 @@ mod transmission_tests {
         assert!(some.contains("SURFACE_FLAG_CLEARCOAT"), "{some}");
     }
 
+    /// The `depth_behind` node compiles to the materials' call on the graph
+    /// function's own pixel (a node PSGC takes for a built-in input would
+    /// silently be 0), and only a graph that holds it reads the depth.
+    #[test]
+    fn a_depth_behind_node_reaches_the_opacity() {
+        let mut graph = graph_with_transmission(None);
+        let without = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(!without.contains(helio_mats::depth_behind::CALL));
+        graph.add_node(NodeInstance::new(
+            "behind",
+            crate::graph_nodes::DEPTH_BEHIND,
+            Position { x: 0.0, y: 0.0 },
+        ));
+        graph.add_connection(psgc::Connection::new(
+            "behind",
+            "result",
+            "out",
+            "opacity",
+            psgc::ConnectionType::Data,
+        ));
+        let with = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(with.contains("material_depth_behind(frag_coord)"), "{with}");
+        assert!(with.contains("let frag_coord = input.clip_position;"));
+    }
+
     /// An unlit graph draws its base colour as emission and answers no light.
     #[test]
     fn an_unlit_graph_is_emission_only() {
