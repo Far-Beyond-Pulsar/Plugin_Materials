@@ -36,10 +36,8 @@ const GRAPH_FILE: &str = "shader_graph_save.json";
 
 pub struct MaterialFromImages;
 
-/// The companion to register with the editor's import pipeline.
-pub fn material_import_companion() -> std::sync::Arc<dyn ImportCompanion> {
-    std::sync::Arc::new(MaterialFromImages)
-}
+/// The companion the plugin's root registers with the import pipeline.
+pub static MATERIAL_IMPORT_COMPANION: MaterialFromImages = MaterialFromImages;
 
 impl ImportCompanion for MaterialFromImages {
     fn id(&self) -> &'static str {
