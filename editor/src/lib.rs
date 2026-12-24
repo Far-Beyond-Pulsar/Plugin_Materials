@@ -6,13 +6,13 @@
 
 use plugin_editor_api::*;
 
-/// The file manager's double-sided switch over materials (the root registers it).
-pub use materials_graph_editor::DOUBLE_SIDED_SWITCH;
+/// The file manager's double-sided switch over materials and the import
+/// companion that makes materials for a model (the root registers both).
+pub use materials_graph_editor::{DOUBLE_SIDED_SWITCH, MATERIAL_IMPORT_COMPANION};
 
 /// The material graph editor as a linked editor provider: opens `.material`
 /// assets, offers the graph's AI tools, and does the graph editor's startup
-/// work (node definitions, thumbnails, the import companion) when the host
-/// registers it.
+/// work (node definitions, thumbnails) when the host registers it.
 pub struct MaterialGraphEditorProvider;
 
 impl MaterialGraphEditorProvider {
@@ -24,12 +24,7 @@ impl MaterialGraphEditorProvider {
     /// root's `plugin_manager::PluginEditorProvider` creates.
     pub fn create() -> std::sync::Arc<dyn plugin_manager::BuiltinEditorProvider> {
         static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| {
-            materials_graph_editor::initialize();
-            // Plugins tell the import pipeline what extra work they can do
-            // for an import; the pipeline knows nothing about materials.
-            asset_import::register_companion(materials_graph_editor::material_import_companion());
-        });
+        STARTED.call_once(materials_graph_editor::initialize);
         std::sync::Arc::new(MaterialGraphEditorProvider)
     }
 }

@@ -1,5 +1,6 @@
 //! What the materials plugin registers for the editor (the `editor`
-//! feature): the material graph editor and the double-sided switch.
+//! feature): the material graph editor, the import companion and the
+//! double-sided switch.
 
 use materials_editor::MaterialGraphEditorProvider;
 
@@ -8,11 +9,17 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // ── Asset editors ───────────────────────────────────────────────────────
 
     // `.material` assets open in the material graph editor, which also offers the
-    // graph's AI tools and the import companion.
+    // graph's AI tools.
     p.add(plugin_manager::PluginEditorProvider {
         origin: p.origin(),
         id: MaterialGraphEditorProvider::ID,
         create: MaterialGraphEditorProvider::create,
+    });
+
+    // Materials for the surfaces of an imported model.
+    p.add(asset_import::ImportCompanionRegistration {
+        origin: p.origin(),
+        companion: &materials_editor::MATERIAL_IMPORT_COMPANION,
     });
 
     // Double-sided, over a selection of materials in the file manager.

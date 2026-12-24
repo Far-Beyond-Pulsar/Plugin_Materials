@@ -6,6 +6,7 @@
 //! `.material` text is read once at load ([`crate::io::save_load`]) and written from
 //! the canvas's graph at save; compiling and the previews read the same graph.
 
+use rust_i18n::t;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -77,8 +78,10 @@ pub struct Command {
 }
 
 impl UndoEntry for Command {
+    /// `label` is the canvas's fixed English name of the edit; it is
+    /// translated when shown.
     fn label(&self) -> String {
-        self.label.clone()
+        ui_common::canvas_edits::canvas_edit_label(&self.label)
     }
 }
 
@@ -345,7 +348,10 @@ impl ShaderEditorPanel {
         });
         previews.attach(canvas.downgrade(), cx.weak_entity());
 
-        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment text..."));
+        let comment_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("ShaderEditor.CommentPlaceholder").to_string())
+        });
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &comment_input,

@@ -18,6 +18,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use rust_i18n::t;
 use ui::{
     button::{Button, ButtonVariants as _},
     h_flex, ActiveTheme, Disableable, Icon, IconName,
@@ -48,7 +49,7 @@ impl ToolbarRenderer {
         let shader_name = panel
             .tab_title
             .clone()
-            .unwrap_or_else(|| "Shader Editor".to_string());
+            .unwrap_or_else(|| t!("ShaderEditor.Title").to_string());
         let current_shader_model = panel.shader_model.clone();
         let current_preview_mesh = panel.preview_mesh;
         let preview_auto_rotate = panel.preview_auto_rotate;
@@ -73,19 +74,29 @@ impl ToolbarRenderer {
         // ── Edit menu (Pulsar-Native#1012): the active graph's history ───────
         let history = Some(panel.history.clone());
         let mut menus = plugin_editor_api::EditorMenuStrip::new("shader-editor-menus").menu(
-            plugin_editor_api::EditorMenu::new("Edit").undo_redo(
-                "Undo",
-                "Redo",
+            plugin_editor_api::EditorMenu::new(t!("ShaderEditor.Menu.Edit").to_string()).undo_redo(
+                t!("ShaderEditor.Menu.Undo").to_string(),
+                t!("ShaderEditor.Menu.Redo").to_string(),
                 history.map(|history| history as _),
             ),
         );
         // ── Tools menu: the shader's own tools ───────────────────────────────
         menus = menus.menu(
-            plugin_editor_api::EditorMenu::new("Tools")
-                .action_if("Compile Shader", CompileShader, !is_compiling)
-                .action("Reload from Disk", ReloadShaderFromDisk)
+            plugin_editor_api::EditorMenu::new(t!("ShaderEditor.Menu.Tools").to_string())
+                .action_if(
+                    t!("ShaderEditor.Menu.CompileShader").to_string(),
+                    CompileShader,
+                    !is_compiling,
+                )
+                .action(
+                    t!("ShaderEditor.Menu.ReloadFromDisk").to_string(),
+                    ReloadShaderFromDisk,
+                )
                 .separator()
-                .action("Add Comment", AddGraphComment),
+                .action(
+                    t!("ShaderEditor.Menu.AddComment").to_string(),
+                    AddGraphComment,
+                ),
         );
         // Undo/Redo reach the graph the menu is for.
         menus = menus.action_context(panel.canvas.read(cx).focus_handle(cx));
@@ -111,9 +122,9 @@ impl ToolbarRenderer {
                         .icon(IconName::FloppyDisk)
                         // Unsaved-changes dot keeps the user informed without a modal
                         .tooltip(if is_dirty {
-                            "Save Shader (Ctrl+S)  ●"
+                            t!("ShaderEditor.Toolbar.SaveUnsaved").to_string()
                         } else {
-                            "Save Shader (Ctrl+S)"
+                            t!("ShaderEditor.Toolbar.Save").to_string()
                         })
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.plugin_save(window, cx);
@@ -132,13 +143,13 @@ impl ToolbarRenderer {
                         let btn = Button::new("toolbar-compile")
                             .icon(compile_icon)
                             .label(if is_compiling {
-                                "Compiling…"
+                                t!("ShaderEditor.Toolbar.Compiling").to_string()
                             } else {
-                                "Compile"
+                                t!("ShaderEditor.Toolbar.Compile").to_string()
                             })
                             .loading(is_compiling)
                             .disabled(is_compiling)
-                            .tooltip("Compile Shader (F7)")
+                            .tooltip(t!("ShaderEditor.Toolbar.CompileTooltip").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 panel.start_compilation(cx);
                             }));
@@ -161,7 +172,7 @@ impl ToolbarRenderer {
                     .child(
                         Button::new("toolbar-reload")
                             .icon(IconName::Refresh)
-                            .tooltip("Reload Material from Disk")
+                            .tooltip(t!("ShaderEditor.Toolbar.Reload").to_string())
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.request_reload(window, cx);
                             })),
@@ -170,7 +181,7 @@ impl ToolbarRenderer {
                     .child(
                         Button::new("toolbar-add-comment")
                             .icon(IconName::Message)
-                            .tooltip("Add Comment to Graph")
+                            .tooltip(t!("ShaderEditor.Toolbar.AddComment").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 panel.add_comment(cx);
                             })),
@@ -182,7 +193,7 @@ impl ToolbarRenderer {
                 h_flex().gap_1p5().items_center().child(
                     Button::new("toolbar-find")
                         .icon(IconName::Search)
-                        .tooltip("Find in Graph (Ctrl+F)")
+                        .tooltip(t!("ShaderEditor.Toolbar.Find").to_string())
                         .on_click(cx.listener(|_panel, _, _window, _cx| {
                             // TODO: focus the Find Results panel in the
                             // workspace dock when the workspace API supports
@@ -201,7 +212,7 @@ impl ToolbarRenderer {
                 // presses Compile unless this is switched on.
                 let btn = Button::new("toolbar-debug-previews")
                     .icon(IconName::Bug)
-                    .tooltip("Debug: live pin texture previews (compiles on every edit)")
+                    .tooltip(t!("ShaderEditor.Toolbar.Debug").to_string())
                     .on_click(cx.listener(|panel, _, _, cx| {
                         let enabled = !panel.previews.enabled();
                         panel.previews.set_enabled(enabled);
@@ -228,11 +239,11 @@ impl ToolbarRenderer {
                         let current_name = models
                             .iter()
                             .find(|m| m.id == current)
-                            .map(|m| m.name.as_str())
-                            .unwrap_or("Shader Model");
+                            .map(|m| m.name.to_string())
+                            .unwrap_or_else(|| t!("ShaderEditor.Toolbar.ShaderModel").to_string());
                         Button::new("toolbar-shader-model")
                             .label(current_name)
-                            .tooltip("Shader Model (click to cycle)")
+                            .tooltip(t!("ShaderEditor.Toolbar.ShaderModelTooltip").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 let models = shader_model::get_all_models();
                                 if models.is_empty() {
@@ -248,10 +259,17 @@ impl ToolbarRenderer {
                             }))
                     })
                     .child({
-                        let mesh_name = current_preview_mesh.name();
+                        let mesh_name = match current_preview_mesh {
+                            MeshType::Sphere => t!("ShaderEditor.Mesh.Sphere").to_string(),
+                            MeshType::Quad => t!("ShaderEditor.Mesh.Quad").to_string(),
+                            MeshType::Cube => t!("ShaderEditor.Mesh.Cube").to_string(),
+                            MeshType::Cinderblock => {
+                                t!("ShaderEditor.Mesh.Cinderblock").to_string()
+                            }
+                        };
                         Button::new("toolbar-preview-mesh")
                             .label(mesh_name)
-                            .tooltip("Preview Mesh (click to cycle)")
+                            .tooltip(t!("ShaderEditor.Toolbar.MeshTooltip").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
                                 let variants = MeshType::variants();
                                 let current_idx = variants
@@ -265,8 +283,8 @@ impl ToolbarRenderer {
                     })
                     .child({
                         let btn = Button::new("toolbar-auto-rotate")
-                            .label("Auto")
-                            .tooltip("Toggle auto-rotate preview");
+                            .label(t!("ShaderEditor.Toolbar.Auto").to_string())
+                            .tooltip(t!("ShaderEditor.Toolbar.AutoRotate").to_string());
                         if preview_auto_rotate {
                             btn.primary()
                         } else {
