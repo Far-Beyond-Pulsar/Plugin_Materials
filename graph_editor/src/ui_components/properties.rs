@@ -8,7 +8,9 @@
 
 use gpui::*;
 use graphy::{DataType, NodeInstance, PinInstance};
-use materials_component::graph::{double_sided_value, DOUBLE_SIDED, EMISSIVE_LIGHTS_SCENE};
+use materials_component::graph::{
+    double_sided_value, DOUBLE_SIDED, EMISSIVE_LIGHTS_SCENE, TRANSMISSION, TRANSMISSION_DIRECTIONAL,
+};
 use pulsar_reflection::RUNTIME_TYPE_REGISTRY;
 use rust_i18n::t;
 use serde_json::Value;
@@ -202,7 +204,13 @@ impl PropertiesRenderer {
             .keys()
             .filter(|key| {
                 !inputs.contains(key)
-                    && ![EMISSIVE_LIGHTS_SCENE, DOUBLE_SIDED].contains(&key.as_str())
+                    && ![
+                        EMISSIVE_LIGHTS_SCENE,
+                        DOUBLE_SIDED,
+                        TRANSMISSION,
+                        TRANSMISSION_DIRECTIONAL,
+                    ]
+                    .contains(&key.as_str())
             })
             .collect();
         keys.sort_unstable();
@@ -218,6 +226,15 @@ impl PropertiesRenderer {
                 2,
                 false,
             ));
+            for key in [TRANSMISSION, TRANSMISSION_DIRECTIONAL] {
+                fields.push(PropDesc::graph_field(
+                    key,
+                    light_through_label(key),
+                    "Light Through",
+                    2,
+                    false,
+                ));
+            }
             fields.push(PropDesc::graph_field(
                 EMISSIVE_LIGHTS_SCENE,
                 format_property_name(EMISSIVE_LIGHTS_SCENE),
@@ -303,6 +320,13 @@ impl PropertiesRenderer {
                 Self::render_property_field(panel, &node, &field.name, value, window, cx)
             }),
             Some("Surface") => Some(Self::render_sidedness(panel, &node, cx)),
+            Some("Light Through") => Some(Self::render_light_through(
+                panel,
+                &node,
+                &field.name,
+                window,
+                cx,
+            )),
             Some("Emission") => Some(Self::render_lights_scene(panel, &node, cx)),
             Some("Node Info") => {
                 let value = match field.name.as_str() {
@@ -738,6 +762,49 @@ impl PropertiesRenderer {
         .into_any_element()
     }
 
+    /// The light a thin surface lets through: its amount, or its directional
+    /// share. Blank removes it.
+    fn render_light_through(
+        panel: &mut ShaderEditorPanel,
+        node: &NodeInstance,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<ShaderEditorPanel>,
+    ) -> AnyElement {
+        let (node_id, prop) = (node.id.clone(), key.to_string());
+        let value = node.properties.get(key).cloned().unwrap_or(Value::Null);
+        let input = Self::text_input(
+            panel,
+            format!("{}#prop:{}", node.id, key),
+            &property_text(&value),
+            "0".to_string(),
+            move |this, text, cx| this.set_node_property(&node_id, &prop, text_to_value(&text), cx),
+            window,
+            cx,
+        );
+        let hint = if key == TRANSMISSION {
+            rust_i18n::t!("LightThrough.Amount.Hint")
+        } else {
+            rust_i18n::t!("LightThrough.Directional.Hint")
+        };
+        pulsar_reflection::prims::style::property_row(
+            &light_through_label(key),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(TextInput::new(&input).w_full())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint.to_string()),
+                ),
+            cx,
+        )
+        .into_any_element()
+    }
+
     /// A property of the node that is not a pin default (a constant's value).
     fn render_property_field(
         panel: &mut ShaderEditorPanel,
@@ -827,6 +894,14 @@ fn format_property_name(key: &str) -> String {
         })
         .collect::<Vec<String>>()
         .join(" ")
+}
+
+fn light_through_label(key: &str) -> String {
+    if key == TRANSMISSION {
+        rust_i18n::t!("LightThrough.Amount").to_string()
+    } else {
+        rust_i18n::t!("LightThrough.Directional").to_string()
+    }
 }
 
 fn sidedness_title() -> String {

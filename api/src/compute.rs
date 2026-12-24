@@ -684,7 +684,9 @@ impl MaterialDispatch {
         if rows != self.remap_rows {
             if self.remap.size() < (rows.len() * 4) as u64 {
                 self.remap = remap_buffer(device, rows.len());
-                self.counters = counter_buffer(device, rows.len());
+                // Sized for the table's capacity, not the count of now: the table
+                // grows in doubling steps and the marks must hold until it does.
+                self.counters = counter_buffer(device, self.remap.size() as usize / 4);
                 self.groups = None;
             }
             write(&self.remap, 0, bytemuck::cast_slice(&rows));

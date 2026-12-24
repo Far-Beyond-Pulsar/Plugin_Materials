@@ -185,6 +185,46 @@ fn parallax_occlusion_blend_uv() -> NodeMetadata {
         )
 }
 
+/// How far behind the surface the opaque scene is, in metres along the view's
+/// axis: a blended card (mist, smoke, a light shaft) divides it by the
+/// distance it fades over, clamps to 0..1 and multiplies its opacity with it, so
+/// it has no hard line where it meets the ground. Where nothing is behind it
+/// (the sky), or a pass cannot tell (shadows, reflections, an opaque material),
+/// the distance is [`helio_mats::depth_behind::NOTHING_BEHIND`] and the card
+/// keeps its opacity.
+pub const DEPTH_BEHIND: &str = "depth_behind";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn depth_behind() -> NodeMetadata {
+    NodeMetadata::new(DEPTH_BEHIND, NodeTypes::pure, "Material")
+        .with_return_type("f32")
+        // `frag_coord` is the graph function's own (the pixel and its depth).
+        .with_source("material_depth_behind(frag_coord)")
+}
+
+/// The input of [`LIGHT_THROUGH`] that is the surface's colour, the only one that
+/// fills the row's base colour role ([`crate::graph::role_textures`]).
+pub const LIGHT_THROUGH_BASE_PIN: &str = "base_color";
+
+/// The colour of the light a leaf lets through, beside its base colour: wire
+/// the base colour through it into the output, and what colours the light (a
+/// texture, a constant) to `light_through`. The output's `transmission`
+/// multiplies it, 1 where none is set; what the leaf reflects and lets through
+/// is kept within what reaches it. Without the node the light takes the base
+/// colour.
+pub const LIGHT_THROUGH: &str = "light_through";
+
+#[distributed_slice(wgsl_std::SHADER_REGISTRY)]
+fn light_through() -> NodeMetadata {
+    NodeMetadata::new(LIGHT_THROUGH, NodeTypes::pure, "Material")
+        .with_params(vec![
+            ParamInfo::new(LIGHT_THROUGH_BASE_PIN, "vec4<f32>"),
+            ParamInfo::new("light_through", "vec4<f32>"),
+        ])
+        .with_return_type("vec4<f32>")
+        .with_source("material_light_through(base_color, light_through)")
+}
+
 /// The value an unwired input of a node of `kind` takes when the graph
 /// stores none, where the type's zero would be wrong (a texture transform's
 /// scale is 1): the node's identity. The graph editor places nodes with
@@ -324,6 +364,8 @@ mod tests {
             (INSTANCE_COLOR, "material_instance_color(", vec!["color", "amount"]),
             (INSTANCE_ROUGHNESS, "material_instance_roughness(", vec!["roughness", "amount"]),
             (GRAZING_GLOSS, "material_grazing_gloss(", vec!["roughness", "normal", "view", "amount"]),
+            (DEPTH_BEHIND, helio_mats::depth_behind::CALL, vec![]),
+            (LIGHT_THROUGH, helio_mats::light_through::CALL, vec!["base_color", "light_through"]),
             (PARALLAX_OCCLUSION_UV, helio_mats::parallax::CALL, vec!["texture", "uv", "depth"]),
             (
                 PARALLAX_OCCLUSION_BLEND_UV,

@@ -104,6 +104,11 @@ pub fn role_textures(graph: &psgc::GraphDescription) -> [Option<RoleTexture>; 5]
                     node.node_type != crate::graph_nodes::DETAIL_NORMAL
                         || c.target_pin == crate::graph_nodes::DETAIL_NORMAL_BASE_PIN
                 })
+                // Nor is the colour of the light through a leaf its base colour.
+                .filter(|c| {
+                    node.node_type != crate::graph_nodes::LIGHT_THROUGH
+                        || c.target_pin == crate::graph_nodes::LIGHT_THROUGH_BASE_PIN
+                })
                 .collect();
             feeds.sort_by(|a, b| a.target_pin.cmp(&b.target_pin));
             pending.extend(
@@ -379,6 +384,12 @@ pub const ALPHA_CUTOFF: &str = "alpha_cutoff";
 /// surface bounding it by energy; none: an opaque surface).
 pub const TRANSMISSION: &str = "transmission";
 
+/// The output property that says how much (0 to 1) of the light [`TRANSMISSION`]
+/// lets through is directional: a lobe toward where the light was going, so a
+/// leaf glows where one looks toward the sun through it. 0 or unset: an even
+/// glow on the far side, as every graph had it.
+pub const TRANSMISSION_DIRECTIONAL: &str = "transmission_directional";
+
 /// The output properties a cloth's sheen layer is authored in (no shader pins):
 /// the colour (an array of three numbers, or `"r g b"`) and the roughness (0 to
 /// 1, 0.5 where none is given).
@@ -644,17 +655,73 @@ pub fn glass(graph: &psgc::GraphDescription) -> Option<helio_mats::MaterialGlass
 
 /// The share of light `graph` lets through a thin surface ([`TRANSMISSION`]):
 /// 0 for a graph that sets none: an opaque surface, compiled, shaded and
-/// baked as it always was.
+/// baked as it always was. A graph that gives the light a colour of its own
+/// ([`colours_light_through`]) and no share lets that colour through whole.
 pub fn transmission(graph: &psgc::GraphDescription) -> f32 {
-    output_property(graph, TRANSMISSION)
-        .and_then(|value| {
-            value
-                .as_f64()
-                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-        })
-        .map_or(0.0, |share| {
-            (share as f32).clamp(0.0, helio_mats::TRANSMISSION_MAX)
-        })
+    match output_number(graph, TRANSMISSION) {
+        Some(share) => share.clamp(0.0, helio_mats::TRANSMISSION_MAX),
+        None if colours_light_through(graph) => 1.0,
+        None => 0.0,
+    }
+}
+
+/// The share of the light `graph` lets through that is directional
+/// ([`TRANSMISSION_DIRECTIONAL`]); 0 for a graph that lets none through, and for
+/// glass, which the row's field belongs to.
+pub fn transmission_directional(graph: &psgc::GraphDescription) -> f32 {
+    if transmission(graph) <= 0.0 || glass(graph).is_some() {
+        return 0.0;
+    }
+    output_number(graph, TRANSMISSION_DIRECTIONAL).map_or(0.0, |share| share.clamp(0.0, 1.0))
+}
+
+/// Whether a `light_through` node ([`crate::graph_nodes::LIGHT_THROUGH`]) is on
+/// the way to the output's base colour.
+pub fn colours_light_through(graph: &psgc::GraphDescription) -> bool {
+    let Some(output) = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")
+    else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut pending: Vec<&str> = graph
+        .connections
+        .iter()
+        .filter(|c| c.target_node == output.id && c.target_pin == "base_color")
+        .map(|c| c.source_node.as_str())
+        .collect();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if graph
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.node_type == crate::graph_nodes::LIGHT_THROUGH)
+        {
+            return true;
+        }
+        pending.extend(
+            graph
+                .connections
+                .iter()
+                .filter(|c| c.target_node == id)
+                .map(|c| c.source_node.as_str()),
+        );
+    }
+    false
+}
+
+/// A number the output holds as `name`, or as text; not a finite one: none.
+fn output_number(graph: &psgc::GraphDescription, name: &str) -> Option<f32> {
+    let value = output_property(graph, name)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .map(|number| number as f32)
+        .filter(|number| number.is_finite())
 }
 
 /// Whether `graph` can emit light: its emissive output is fed by a node, or
@@ -748,6 +815,67 @@ fn texture_pins(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// A pin that takes a number deciding how much of its node's other inputs show,
+/// never a colour itself.
+fn is_weight_pin(pin: &str) -> bool {
+    matches!(pin, "factor" | "t" | "weight" | "mask" | "blend")
+}
+
+/// Whether the channels picked from `source` become a colour again: at least two
+/// of its red, green and blue, through whatever math, reach the pins of their own
+/// names on one node that builds a vector from numbers. A saturation or a colour
+/// curve applied channel by channel does; a mask read for one channel, or spread
+/// over three, does not.
+fn rebuilds_colour(graph: &psgc::GraphDescription, source: &str) -> bool {
+    let mut own_pins: std::collections::HashMap<&str, usize> = Default::default();
+    for (pick, pins) in [
+        ("component_r", ["r", "x"]),
+        ("component_g", ["g", "y"]),
+        ("component_b", ["b", "z"]),
+    ] {
+        let mut pending: Vec<&str> = graph
+            .connections
+            .iter()
+            .filter(|c| c.source_node == source)
+            .filter(|c| {
+                graph
+                    .nodes
+                    .get(&c.target_node)
+                    .is_some_and(|node| node.node_type == pick)
+            })
+            .map(|c| c.target_node.as_str())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut reached = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for c in graph
+                .connections
+                .iter()
+                .filter(|c| c.source_node == id && !is_weight_pin(&c.target_pin))
+            {
+                let builds = graph.nodes.get(&c.target_node).is_some_and(|node| {
+                    matches!(
+                        node.node_type.as_str(),
+                        "rgb" | "rgba" | "make_vec3" | "make_vec4"
+                    )
+                });
+                if !builds {
+                    pending.push(&c.target_node);
+                } else if pins.contains(&c.target_pin.as_str()) {
+                    reached.insert(c.target_node.as_str());
+                }
+            }
+        }
+        for id in reached {
+            *own_pins.entry(id).or_default() += 1;
+        }
+    }
+    own_pins.values().any(|channels| *channels >= 2)
+}
+
 /// How each texture the graph samples is used, by the asset path it names:
 /// what the output pin it ends up feeding expects.
 ///
@@ -794,7 +922,8 @@ pub fn texture_uses(
                 // What feeds a scalar pick (one channel) or a blend's weight is
                 // a number, not a colour, even on the way to a colour output: a
                 // layer mask blending base colours is data. Decoding it as sRGB
-                // squashes every weight (0.5 reads as 0.21).
+                // squashes every weight (0.5 reads as 0.21). Channels picked to be
+                // put together again (`rebuilds_colour`) are the colour itself.
                 let scalar = graph
                     .nodes
                     .get(&id)
@@ -825,11 +954,9 @@ pub fn texture_uses(
                         .iter()
                         .filter(|c| c.target_node == id)
                         .map(|c| {
-                            let weight = matches!(
-                                c.target_pin.as_str(),
-                                "factor" | "t" | "weight" | "mask" | "blend"
-                            );
-                            let upstream = if usage == TextureUse::Color && (scalar || weight) {
+                            let number = is_weight_pin(&c.target_pin)
+                                || (scalar && !rebuilds_colour(graph, &c.source_node));
+                            let upstream = if usage == TextureUse::Color && number {
                                 TextureUse::Data
                             } else {
                                 usage
@@ -977,7 +1104,10 @@ pub fn compile_material_graph_for(
             ));
         }
     }
-    let transmits = transmission(graph) > 0.0;
+    let through = (transmission(graph) > 0.0).then(|| LightThrough {
+        coloured: colours_light_through(graph),
+        directional: transmission_directional(graph) > 0.0,
+    });
     // Glass's share by texel: one read of its texture in the body.
     let glass_texel = transmission_texture(graph)
         .and_then(|asset| texture_bindings.get(asset))
@@ -1018,7 +1148,7 @@ pub fn compile_material_graph_for(
     let mut adapted = adapt_graph_wgsl(
         &generated,
         source,
-        transmits,
+        through,
         sheen_layer,
         is_unlit,
         tint,
@@ -1066,10 +1196,19 @@ fn use_mesh_normal_frame(source: &str) -> String {
     out.replace("pn_normal_map(", "material_graph_normal_map(")
 }
 
+/// How a graph that lets light through a thin surface compiles it.
+#[derive(Clone, Copy)]
+struct LightThrough {
+    /// By a colour of its own ([`colours_light_through`]).
+    coloured: bool,
+    /// With a directional share ([`transmission_directional`]).
+    directional: bool,
+}
+
 fn adapt_graph_wgsl(
     generated: &str,
     textures: TextureSource,
-    transmits: bool,
+    through: Option<LightThrough>,
     sheen_layer: Option<([f32; 3], f32)>,
     is_unlit: bool,
     tint: Option<([f32; 3], f32)>,
@@ -1176,13 +1315,21 @@ metallic = 0.0;
 roughness = 1.0;
 specular_f0 = vec3<f32>(0.0);",
         );
-    } else if transmits {
+    } else if let Some(through) = through {
         // A thin two-sided surface (a leaf): the share of the light behind it
         // that leaves the front, by its colour (`surface_with_transmission`,
         // the frame's two-sided transmission), the share the row holds for
         // every reader (`material_transmission`). Written only by a graph that
         // sets the `transmission` property, so every other graph compiles as it did.
-        body.push_str(helio_mats::radiant::GRAPH_TRANSMISSION_BODY);
+        // The colour is the base colour's, or the graph's own.
+        body.push_str(if through.coloured {
+            helio_mats::radiant::GRAPH_LIGHT_THROUGH_BODY
+        } else {
+            helio_mats::radiant::GRAPH_TRANSMISSION_BODY
+        });
+        if through.directional {
+            body.push_str(helio_mats::radiant::GRAPH_DIRECTIONAL_TRANSMISSION_BODY);
+        }
     } else if let Some(([r, g, b], roughness)) = sheen_layer {
         // A cloth's sheen layer: the surface carries the sheen colour and
         // roughness in the subsurface fields under `SURFACE_FLAG_SHEEN`, which
@@ -1430,6 +1577,42 @@ mod usage_tests {
         assert_eq!(uses["a_b.png"], TextureUse::Color);
         assert_eq!(uses["b_b.png"], TextureUse::Color);
         assert_eq!(uses["mask.png"], TextureUse::Data);
+    }
+
+    /// A saturation applied channel by channel (each channel mixed with the
+    /// grey of all three, then put together again) keeps its texture a colour;
+    /// one channel of a mask spread over the three is still data.
+    #[test]
+    fn a_colour_taken_apart_and_rebuilt_stays_colour() {
+        let mut graph = GraphDescription::new("saturation");
+        node(&mut graph, "out", "fragment_output", None);
+        node(&mut graph, "leaf", "sample_texture", Some("leaf.png"));
+        node(&mut graph, "grey", "add", None);
+        node(&mut graph, "colour", "rgba", None);
+        for (channel, pin) in [("r", "a"), ("g", "b"), ("b", "c")] {
+            let (pick, mix) = (format!("pick_{channel}"), format!("mix_{channel}"));
+            node(&mut graph, &pick, &format!("component_{channel}"), None);
+            node(&mut graph, &mix, "add", None);
+            connect(&mut graph, "leaf", &pick, "vec");
+            connect(&mut graph, &pick, "grey", pin);
+            connect(&mut graph, &pick, &mix, "a");
+            connect(&mut graph, "grey", &mix, "b");
+            connect(&mut graph, &mix, "colour", channel);
+        }
+        connect(&mut graph, "colour", "out", "base_color");
+        assert_eq!(texture_uses(&graph)["leaf.png"], TextureUse::Color);
+
+        let mut graph = GraphDescription::new("spread mask");
+        node(&mut graph, "out", "fragment_output", None);
+        node(&mut graph, "mask", "sample_texture", Some("mask.png"));
+        node(&mut graph, "pick", "component_r", None);
+        node(&mut graph, "colour", "rgba", None);
+        connect(&mut graph, "mask", "pick", "vec");
+        for pin in ["r", "g", "b"] {
+            connect(&mut graph, "pick", "colour", pin);
+        }
+        connect(&mut graph, "colour", "out", "base_color");
+        assert_eq!(texture_uses(&graph)["mask.png"], TextureUse::Data);
     }
 
     #[test]
@@ -1793,6 +1976,31 @@ mod transmission_tests {
         assert!(some.contains("SURFACE_FLAG_CLEARCOAT"), "{some}");
     }
 
+    /// The `depth_behind` node compiles to the materials' call on the graph
+    /// function's own pixel (a node PSGC takes for a built-in input would
+    /// silently be 0), and only a graph that holds it reads the depth.
+    #[test]
+    fn a_depth_behind_node_reaches_the_opacity() {
+        let mut graph = graph_with_transmission(None);
+        let without = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(!without.contains(helio_mats::depth_behind::CALL));
+        graph.add_node(NodeInstance::new(
+            "behind",
+            crate::graph_nodes::DEPTH_BEHIND,
+            Position { x: 0.0, y: 0.0 },
+        ));
+        graph.add_connection(psgc::Connection::new(
+            "behind",
+            "result",
+            "out",
+            "opacity",
+            psgc::ConnectionType::Data,
+        ));
+        let with = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(with.contains("material_depth_behind(frag_coord)"), "{with}");
+        assert!(with.contains("let frag_coord = input.clip_position;"));
+    }
+
     /// An unlit graph draws its base colour as emission and answers no light.
     #[test]
     fn an_unlit_graph_is_emission_only() {
@@ -1836,5 +2044,103 @@ mod transmission_tests {
             ),
             "the graph's own function is the same"
         );
+        assert!(!some.contains("roughness_aniso_x"), "no directional share");
+        assert!(!some.contains(helio_mats::light_through::CALL));
+    }
+
+    /// A leaf whose base colour is one texture and whose light through is
+    /// another's, by way of a `light_through` node.
+    fn leaf_with_its_own_light() -> GraphDescription {
+        let mut graph = graph_with_transmission(None);
+        let at = || Position { x: 0.0, y: 0.0 };
+        for (id, texture) in [("leaf", "leaf.png"), ("glow", "glow.png")] {
+            let mut sample = NodeInstance::new(id, "sample_texture", at());
+            sample
+                .properties
+                .insert("texture".into(), serde_json::json!(texture));
+            graph.add_node(sample);
+        }
+        graph.add_node(NodeInstance::new(
+            "through",
+            crate::graph_nodes::LIGHT_THROUGH,
+            at(),
+        ));
+        for (from, to, pin) in [
+            ("leaf", "through", "base_color"),
+            ("glow", "through", "light_through"),
+            ("through", "out", "base_color"),
+        ] {
+            graph.add_connection(psgc::Connection::new(
+                from,
+                "result",
+                to,
+                pin,
+                psgc::ConnectionType::Data,
+            ));
+        }
+        graph
+    }
+
+    fn set_output(graph: &mut GraphDescription, name: &str, value: serde_json::Value) {
+        let output = graph.nodes.get_mut("out").expect("the output");
+        output.properties.insert(name.into(), value);
+    }
+
+    /// The colour of the light through is the graph's own: compiled into the
+    /// surface, let through whole where no share is set, a colour among the
+    /// textures and never the base colour's role.
+    #[test]
+    fn a_light_through_node_colours_what_passes() {
+        let mut graph = leaf_with_its_own_light();
+        assert_eq!(transmission(&graph), 1.0);
+        let bindings = std::collections::HashMap::from([
+            ("leaf.png".to_string(), 0u32),
+            ("glow.png".to_string(), 1u32),
+        ]);
+        let source = compile_material_graph(&graph, &bindings).unwrap();
+        assert!(source.contains(helio_mats::light_through::CALL), "{source}");
+        assert!(source.contains("material_graph_light_through * graph_transmission"));
+        assert!(!source.contains("material_transmitted("));
+        assert!(!source.contains("roughness_aniso_x"));
+        let uses = texture_uses(&graph);
+        assert_eq!(
+            uses["glow.png"],
+            helio_component::cooked_texture::TextureUse::Color
+        );
+        assert_eq!(
+            role_textures(&graph)[0]
+                .as_ref()
+                .map(|r| r.texture.as_str()),
+            Some("leaf.png")
+        );
+        set_output(&mut graph, TRANSMISSION, serde_json::json!(0.5));
+        assert_eq!(transmission(&graph), 0.5);
+        set_output(&mut graph, TRANSMISSION, serde_json::json!(0.0));
+        assert_eq!(transmission(&graph), 0.0, "a share of nothing is opaque");
+    }
+
+    /// The directional share: 0 unless set, within 0 to 1, of a surface that
+    /// lets light through, and compiled in only then.
+    #[test]
+    fn a_directional_share_is_asked_for() {
+        let mut graph = graph_with_transmission(None);
+        set_output(&mut graph, TRANSMISSION_DIRECTIONAL, serde_json::json!(1.0));
+        assert_eq!(transmission_directional(&graph), 0.0, "nothing passes");
+        set_output(&mut graph, TRANSMISSION, serde_json::json!(2.0));
+        assert_eq!(transmission_directional(&graph), 1.0);
+        for (value, share) in [
+            (serde_json::json!(" 0.25 "), 0.25),
+            (serde_json::json!(4.0), 1.0),
+            (serde_json::json!(-1.0), 0.0),
+            (serde_json::json!("NaN"), 0.0),
+        ] {
+            set_output(&mut graph, TRANSMISSION_DIRECTIONAL, value);
+            assert_eq!(transmission_directional(&graph), share);
+            let source = compile_material_graph(&graph, &Default::default()).unwrap();
+            assert_eq!(
+                source.contains("roughness_aniso_x = material_transmission_directional(material)"),
+                share > 0.0
+            );
+        }
     }
 }

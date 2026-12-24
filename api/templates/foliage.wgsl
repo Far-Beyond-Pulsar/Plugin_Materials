@@ -12,6 +12,7 @@ fn radiant_eval_surface(material: GpuMaterial,
     var s = default_pbr_surface(material, material_tex, input);
 
     s = surface_with_transmission(s, material_transmitted(material, s.albedo.rgb));
+    s = surface_with_directional_transmission(s, material_transmission_directional(material));
 
     // RADIANT_OVERRIDE_SURFACE
     // RADIANT_OVERRIDE_END

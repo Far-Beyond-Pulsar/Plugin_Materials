@@ -132,6 +132,46 @@ a slot on another set is read from set 0, with a warning at import.
 template and both bindings against `TextureTransform::apply`, and checks the
 chained gradients of the lowering.
 
+### Light through a leaf
+
+The output's `transmission` lets a share of the light behind a thin surface
+through, by default in its base colour. Two things refine it:
+
+- **`light_through`** (`base_color`, `light_through`) hands the base colour on
+  and gives the light a colour of its own, per point: a texture, a constant or
+  any maths. Wire it between the base colour and the output. It is an
+  absolute linear colour, times `transmission` (1 where none is set); berries on
+  a leaf's sheet can be dark in it and stay opaque. The colour reaches the
+  G-buffer, virtual geometry, a ray's hit and an impostor's bake alike, because
+  each evaluates the graph (`helio_mats::light_through`).
+- **`transmission_directional`** (0 to 1, default 0) is the share of that light
+  that follows its direction: a lobe about the way the light was going,
+  wrapped past the leaf's edge, in place of an even glow
+  (`frame_bsdf`'s `bsdf_through_light`). It is the row's `class_params.y`
+  (`MaterialRow::with_directional_transmission`).
+
+What a surface reflects and lets through is at most what reaches it: base
+colour and light through are bounded to 1 by colour, and with a directional
+share under every sky (`helio-frame-api/tests/through_furnace.rs`). A reader that
+cannot run the graph takes the base colour times `transmission`.
+
+### Fading where a surface meets the scene
+
+`depth_behind` (no inputs) is the distance from the surface to the opaque
+scene behind it, in metres along the view's axis
+(`helio_mats::depth_behind`). A blended card divides it by the distance it
+fades over, clamps to 0..1 and multiplies its opacity with it.
+
+- **Where it is known.** The transparent drawer, which has the scene's depth
+  (its program carries `RADIANT_SCENE_DEPTH`). Transparent surfaces behind the
+  card are not in that depth.
+- **Where it is not.** Behind the sky, in shadows, in a ray's hit (reflections,
+  GI), in an impostor's bake, in the preview and on an opaque material the
+  distance is a million metres: the surface keeps its opacity.
+- **Cost.** One depth read where a graph uses it. The template appends the
+  function only to a graph that calls it, so no other material's program
+  changes.
+
 ### Parallax occlusion
 
 `parallax_occlusion_uv` (inputs `texture`, a height map, white high; `uv`;
