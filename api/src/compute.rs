@@ -192,13 +192,7 @@ fn build_program(
     source: String,
     label: &str,
 ) -> Pipelines {
-    // Runtime-composed WGSL (template, graph, lowering): no source file to
-    // watch, as the drawers' programs (`crate::radiant::compose_program`).
-    #[allow(clippy::disallowed_methods)]
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let module = helio_core::shader::module(device, label, &source);
     kernel
         .variants
         .iter()
@@ -327,12 +321,11 @@ impl MaterialKernels {
             bind_group_layouts: &[Some(binning_points), Some(&bins_layout)],
             immediate_size: 0,
         });
-        // The user's points composed with the binning: no single source file.
-        #[allow(clippy::disallowed_methods)]
-        let bins_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&format!("{} bins", kernel.label)),
-            source: wgpu::ShaderSource::Wgsl(binning_source(&kernel).into()),
-        });
+        let bins_module = helio_core::shader::module(
+            device,
+            &format!("{} bins", kernel.label),
+            &binning_source(&kernel),
+        );
         let bins_pipeline = |entry: &str| {
             helio_core::shader::create_compute_pipeline(
                 device,
