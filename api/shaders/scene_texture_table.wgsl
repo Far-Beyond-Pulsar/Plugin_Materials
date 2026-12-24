@@ -115,6 +115,13 @@ fn scene_texture_valid(handle: u32) -> bool {
     return (handle & TEXTURE_HANDLE_ID_MASK) < arrayLength(&scene_texture_entries);
 }
 
+// Whether the texels of the texture `handle` names are here. One on its way or evicted
+// reads white: no colour, but as a normal a lean of 55 degrees and as metalness bare
+// metal, so a reader of those asks first.
+fn scene_texture_here(handle: u32) -> bool {
+    return scene_texture_valid(handle) && scene_texture_entry(handle).physical != 0u;
+}
+
 // ── The statements that name the table (physical slots) ─────────────────────
 
 // Width and height of the texture bound at physical slot `slot` (its first resident
