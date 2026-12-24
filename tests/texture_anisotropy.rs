@@ -200,6 +200,7 @@ impl<'a> Run<'a> {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let views: Vec<wgpu::TextureView> = std::iter::once(&fallback)
             .chain(textures)
@@ -251,6 +252,7 @@ impl<'a> Run<'a> {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
@@ -343,6 +345,7 @@ fn textures(gpu: &Gpu) -> Vec<wgpu::Texture> {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for (level, (side, data)) in levels.iter().enumerate() {
                 gpu.queue.write_texture(

@@ -55,7 +55,7 @@ serde_json = { workspace = true }
 futures = { workspace = true }
 anyhow = { workspace = true }
 wgpu = { workspace = true }
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 parking_lot = { workspace = true }
 bytemuck = { workspace = true }
 tool_registry = { workspace = true }

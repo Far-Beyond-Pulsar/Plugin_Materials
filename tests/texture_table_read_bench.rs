@@ -495,6 +495,7 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     };
@@ -516,6 +517,7 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
             format: rgba,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let mut textures = vec![table_texture(1, 1)];

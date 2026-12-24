@@ -173,6 +173,7 @@ impl Gpu {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         // The fallback, then full chains; slot 5 is a view of one from its
@@ -435,6 +436,7 @@ impl Scene {
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let (views, demand, params, texture_entries) = match inputs {
@@ -912,6 +914,7 @@ fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) ->
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let views = first.slots();
     let demand = helio_mats::create_demand_buffer(&first.device, SLOTS);

@@ -283,6 +283,7 @@ fn upload_rgba(ctx: &GraphContext<'_>, width: u32, height: u32, data: &[u8]) -> 
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     ctx.queue.write_texture(
         texture.as_image_copy(),
