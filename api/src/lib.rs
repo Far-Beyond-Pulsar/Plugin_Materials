@@ -57,7 +57,7 @@ pub mod vg_alpha;
 pub use compute::{MaterialProgram, MaterialPrograms};
 #[cfg(feature = "gpu")]
 pub use cut_out_opacity::{
-    cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutPart,
+    cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutPart, CutOutTest,
 };
 #[cfg(feature = "gpu")]
 pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};

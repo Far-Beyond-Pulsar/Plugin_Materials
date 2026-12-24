@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use helio_core::OpacityMicromaps;
 use wgpu::{BlasTriangleOpacity, OpacityMicromapFormat, OpacityMicromapTriangle};
 
+use crate::{GpuMaterial, MaterialTextureData, FLAG_ALPHA_TEST, FLAG_TEXTURE_DATA};
+
 /// How far a texel's alpha must be from the cutoff to be decided: what block
 /// compression may move it by.
 const ALPHA_MARGIN: f32 = 4.0 / 255.0;
@@ -25,6 +27,56 @@ const ALPHA_MARGIN: f32 = 4.0 / 255.0;
 const ALPHA_NOTHING: f32 = 0.001;
 /// A triangle over more repeats of its texture than this is left undecided.
 const MOST_REPEATS: i64 = 64;
+
+/// A cut-out material's alpha test, as the shaders load it
+/// (`vga_load` in `vg_alpha.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutOutTest {
+    /// The handle of the texture its alpha is read from.
+    pub texture: u32,
+    /// The material's own alpha, times the texture's.
+    pub factor: f32,
+    /// Alpha below this is not there.
+    pub cutoff: f32,
+    /// Where the texture is sampled ([`crate::MaterialTextureSlot`]).
+    pub offset_scale: [f32; 4],
+    /// The sine and cosine of its rotation.
+    pub rotation: [f32; 2],
+}
+
+impl CutOutTest {
+    /// The test of the material `row`, with its texture `data` when it has any
+    /// ([`crate::FLAG_TEXTURE_DATA`]). `None` for a material that is not a
+    /// cut-out or cuts by no texture.
+    pub fn of(row: &GpuMaterial, data: Option<&MaterialTextureData>) -> Option<Self> {
+        if row.flags & FLAG_ALPHA_TEST == 0 {
+            return None;
+        }
+        let derived;
+        let data = if row.flags & FLAG_TEXTURE_DATA != 0 {
+            data?
+        } else {
+            derived = MaterialTextureData::derived(row);
+            &derived
+        };
+        let slot = &data.base_color;
+        (slot.texture_index != GpuMaterial::NO_TEXTURE).then_some(Self {
+            texture: slot.texture_index,
+            factor: row.base_color[3],
+            cutoff: data.params[2],
+            offset_scale: slot.offset_scale,
+            rotation: [slot.rotation[0], slot.rotation[1]],
+        })
+    }
+
+    /// Where the texture is sampled for surface UV `uv` (`vga_uv`).
+    pub fn uv(&self, uv: [f32; 2]) -> [f32; 2] {
+        let [ox, oy, sx, sy] = self.offset_scale;
+        let [sin, cos] = self.rotation;
+        let (u, v) = (uv[0] * sx, uv[1] * sy);
+        [cos * u + sin * v + ox, -sin * u + cos * v + oy]
+    }
+}
 
 /// What the alpha test answers over a part of a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +416,59 @@ pub fn cut_out_opacity(
     })
 }
 
+impl CutOutOpacity {
+    /// Its bytes, for a cache on disk.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let opacity = self.micromaps.as_wgpu();
+        let mut bytes = Vec::with_capacity(self.micromaps.bytes() as usize + 16);
+        bytes.extend(self.decided.to_le_bytes());
+        for count in [
+            opacity.micromaps.len(),
+            opacity.data.len(),
+            opacity.indices.len(),
+        ] {
+            bytes.extend((count as u32).to_le_bytes());
+        }
+        for micromap in opacity.micromaps {
+            bytes.extend(micromap.data_offset.to_le_bytes());
+            bytes.extend(u32::from(micromap.subdivision_level).to_le_bytes());
+        }
+        bytes.extend(opacity.indices.iter().flat_map(|i| i.to_le_bytes()));
+        bytes.extend(opacity.data);
+        bytes
+    }
+
+    /// What [`Self::to_bytes`] wrote; `None` for anything else.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let word = |i: usize| {
+            let word = bytes.get(4 * i..4 * i + 4)?;
+            Some(u32::from_le_bytes(word.try_into().ok()?))
+        };
+        let count = |i| word(i).map(|n| n as usize);
+        let (micromaps, data, indices) = (count(1)?, count(2)?, count(3)?);
+        let (first_index, first_byte) = (4 + 2 * micromaps, 4 * (4 + 2 * micromaps + indices));
+        if bytes.len() != first_byte + data {
+            return None;
+        }
+        let micromaps = (0..micromaps)
+            .map(|i| {
+                Some(OpacityMicromapTriangle {
+                    data_offset: word(4 + 2 * i)?,
+                    subdivision_level: word(5 + 2 * i)?.try_into().ok()?,
+                    format: OpacityMicromapFormat::FourState,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let indices = (first_index..first_index + indices)
+            .map(|i| word(i).map(|index| index as i32))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            decided: f32::from_bits(word(0)?),
+            micromaps: OpacityMicromaps::new(micromaps, bytes[first_byte..].to_vec(), indices),
+        })
+    }
+}
+
 struct Bake<'a> {
     alpha: &'a CutOutAlpha,
     seen_from_behind: bool,
@@ -528,6 +633,11 @@ mod tests {
                 .flat_map(OpacityMicromapTriangle::split)
                 .collect();
         }
+        let bytes = baked.to_bytes();
+        let kept = CutOutOpacity::from_bytes(&bytes).unwrap();
+        assert_eq!(kept.micromaps, baked.micromaps);
+        assert_eq!(kept.decided, baked.decided);
+        assert!(CutOutOpacity::from_bytes(&bytes[1..]).is_none());
         let mut edges = 0;
         for (i, part) in parts.iter().enumerate() {
             let state = (opacity.data[i / 4] >> (2 * (i % 4))) & 3;
@@ -537,6 +647,36 @@ mod tests {
         let decided = 1.0 - edges as f32 / parts.len() as f32;
         assert!((decided - baked.decided).abs() < 1e-6);
         assert!(decided > 0.3, "{decided}");
+    }
+
+    #[test]
+    fn the_test_is_the_one_the_material_draws_with() {
+        let mut row: GpuMaterial = bytemuck::Zeroable::zeroed();
+        row.base_color[3] = 0.8;
+        row.tex_base_color = 7;
+        assert_eq!(CutOutTest::of(&row, None), None, "not a cut-out");
+        row.flags = FLAG_ALPHA_TEST;
+        let plain = CutOutTest::of(&row, None).unwrap();
+        assert_eq!((plain.texture, plain.factor, plain.cutoff), (7, 0.8, 0.5));
+        assert_eq!(plain.uv([0.3, 0.7]), [0.3, 0.7]);
+
+        let transform = crate::TextureTransform {
+            offset: [0.25, -1.5],
+            scale: [2.0, 3.0],
+            rotation_radians: 0.7,
+        };
+        let mut data = MaterialTextureData::derived(&row);
+        data.base_color = crate::MaterialTextureSlot::new(9, 0, &transform);
+        data.params[2] = 0.3;
+        row = data.bind(row);
+        assert_eq!(CutOutTest::of(&row, None), None, "its data is not known");
+        let placed = CutOutTest::of(&row, Some(&data)).unwrap();
+        assert_eq!((placed.texture, placed.cutoff), (9, 0.3));
+        let (a, b) = (placed.uv([0.3, 0.7]), transform.apply([0.3, 0.7]));
+        assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+        row.tex_base_color = GpuMaterial::NO_TEXTURE;
+        row.flags = FLAG_ALPHA_TEST;
+        assert_eq!(CutOutTest::of(&row, None), None, "no texture");
     }
 
     #[test]

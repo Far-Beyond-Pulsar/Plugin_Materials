@@ -317,6 +317,19 @@ pub fn resolved_row(mirror: &GpuMirrorHandle, instance: Entity) -> Option<crate:
         .map(crate::GpuMaterial::from)
 }
 
+/// The texture data `instance` resolved to ([`resolved_row`]'s contract).
+/// Meaningful while its row has [`crate::FLAG_TEXTURE_DATA`].
+pub fn resolved_texture_data(
+    mirror: &GpuMirrorHandle,
+    instance: Entity,
+) -> Option<crate::MaterialTextureData> {
+    let bytes = mirror.store().read_dirty_tracked_row_bytes(
+        crate::host_rows::MaterialTexturesComponent::packed_gpu_component_id(),
+        row_of(instance),
+    )?;
+    bytemuck::try_pod_read_unaligned(&bytes).ok()
+}
+
 /// The shading key (material class, graph hash) `instance` resolved to,
 /// as `mirror` holds it ([`resolved_row`]'s contract): what selects the
 /// program its material is evaluated by. `None` for an instance whose key
