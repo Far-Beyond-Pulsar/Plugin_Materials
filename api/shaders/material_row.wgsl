@@ -144,6 +144,14 @@ fn material_transmitted(material: GpuMaterial, albedo: vec3<f32>) -> vec3<f32> {
     return albedo * material_transmission(material);
 }
 
+// How much of that light keeps on toward where it was going instead of glowing
+// evenly (`surface_with_directional_transmission`; `class_params.y`, which
+// glass uses for itself): 0 unless the material says so.
+fn material_transmission_directional(material: GpuMaterial) -> f32 {
+    if material_transmission(material) <= 0.0 || (material.flags & MATERIAL_FLAG_SPECULAR_TRANSMISSION) != 0u { return 0.0; }
+    return clamp(material.class_params.y, 0.0, 1.0);
+}
+
 // What a glass material transmits (`helio_mats::MaterialGlass`, the row's
 // `FLAG_SPECULAR_TRANSMISSION`): the share of the light that passes by
 // refraction (0: none, an opaque or plainly blended surface), its index of

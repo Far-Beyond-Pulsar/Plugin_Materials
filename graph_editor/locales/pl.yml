@@ -1,5 +1,9 @@
 # Material Graph Editor - pl
 
+LightThrough.Amount: "Light through a leaf"
+LightThrough.Amount.Hint: "How much of the light behind a thin surface comes through, times its colour (0 to 8; blank: none, or 1 with a Light Through node)."
+LightThrough.Directional: "Follows the light"
+LightThrough.Directional.Hint: "0: an even glow on the far side. 1: the leaf glows where you look toward the light through it."
 Sidedness.Title: "Dwustronny"
 Sidedness.FromMesh: "Z siatki"
 Sidedness.On: "Wł."

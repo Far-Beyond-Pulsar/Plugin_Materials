@@ -1,5 +1,9 @@
 # Material Graph Editor - de
 
+LightThrough.Amount: "Licht durch ein Blatt"
+LightThrough.Amount.Hint: "Wie viel vom Licht hinter einer dünnen Fläche durchkommt, mal ihrer Farbe (0 bis 8; leer: nichts, oder 1 mit einem Light-Through-Knoten)."
+LightThrough.Directional: "Folgt dem Licht"
+LightThrough.Directional.Hint: "0: gleichmäßiges Leuchten auf der Rückseite. 1: das Blatt leuchtet, wo man durch es zum Licht blickt."
 Sidedness.Title: "Doppelseitig"
 Sidedness.FromMesh: "Vom Mesh"
 Sidedness.On: "An"

@@ -14,8 +14,9 @@
 // lights (forward). Templates (`radiant_eval_surface`, a material class's
 // shading) and material graphs read only `MaterialInput`'s fields and the
 // frame clock (`radiant_graph_time`, which a drawer whose `Globals` carries
-// `time` supplies), so a material shades the same on a mesh, a terrain or a
-// portal's view.
+// `time` supplies) and what is behind the surface (`material_depth_behind`,
+// which a drawer with the scene's depth supplies), so a material shades the
+// same on a mesh, a terrain or a portal's view.
 //
 // The drawer declares the material table's bindings under these names:
 //   `materials`, an array of GpuMaterial (`helio_mats::MATERIALS`);
