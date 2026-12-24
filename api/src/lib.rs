@@ -20,6 +20,8 @@ pub mod asset;
 #[cfg(feature = "gpu")]
 pub mod compute;
 #[cfg(feature = "gpu")]
+pub mod cut_out_opacity;
+#[cfg(feature = "gpu")]
 pub mod feedback;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
@@ -53,6 +55,10 @@ pub mod vg_alpha;
 
 #[cfg(feature = "gpu")]
 pub use compute::{MaterialProgram, MaterialPrograms};
+#[cfg(feature = "gpu")]
+pub use cut_out_opacity::{
+    cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutPart,
+};
 #[cfg(feature = "gpu")]
 pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};
 #[cfg(feature = "gpu")]
