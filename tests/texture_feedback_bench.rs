@@ -604,6 +604,7 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let render_sampled = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -641,6 +642,7 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             format: rgba,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let mut textures = vec![texture(1, 1)];

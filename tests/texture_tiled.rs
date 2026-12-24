@@ -141,6 +141,7 @@ fn whole_texture(gpu: &Gpu, cooked: &CookedTexture) -> wgpu::Texture {
             format: cooked.wgpu_format(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         &cooked.mips().concat(),
@@ -772,6 +773,7 @@ fn the_implicit_read_of_a_whole_texture_is_the_plain_sample_bit_for_bit() {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let (shared, primitive) = (make_target(), make_target());

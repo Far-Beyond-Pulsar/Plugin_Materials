@@ -94,6 +94,7 @@ impl Gpu {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         // The fallback, then full chains; slot 5 is a view of one from its
@@ -335,6 +336,7 @@ struct Quad {{
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());

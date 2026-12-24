@@ -101,6 +101,7 @@ async fn render_first_frame_async(compiled: &GraphPreview) -> Result<RgbaImage, 
         format: config.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
     renderer.render_at_time(&target_view, 0.0);
