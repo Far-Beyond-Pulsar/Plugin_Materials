@@ -404,6 +404,7 @@ impl Gpu {
                 format: cooked.wgpu_format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &data,
@@ -505,6 +506,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut views = Vec::new();
         // A normal map fixture takes slot 1 (slot 0 is a plain white texel); the
@@ -531,6 +533,7 @@ impl Gpu {
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.queue.write_texture(
                 texture.as_image_copy(),
@@ -554,6 +557,7 @@ impl Gpu {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.queue.write_texture(
                 white.as_image_copy(),
