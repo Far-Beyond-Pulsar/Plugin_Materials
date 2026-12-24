@@ -66,7 +66,7 @@ pub fn register_material_thumbnail_renderer() {
 /// The import companion that offers to build materials from the images found
 /// with an imported model. The materials plugin registers it with the import
 /// pipeline at startup (the pipeline itself knows nothing about materials).
-pub use features::import_companion::material_import_companion;
+pub use features::import_companion::MATERIAL_IMPORT_COMPANION;
 /// The file manager's double-sided switch over materials.
 pub use features::sidedness::DOUBLE_SIDED_SWITCH;
 
