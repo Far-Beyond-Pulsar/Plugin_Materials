@@ -275,12 +275,14 @@ fn resolve_specular_f0(
 // ── Default PBR material evaluation ──────────────────────────────────────────
 
 // The surface a diffuse consumer needs and nothing else (the ray streams'
-// `SurfaceDetail::Diffuse`): base colour and emission at the point, the
-// geometric (vertex) normal, roughness and metalness as the material's
-// constants; no normal, ORM, occlusion or specular textures, no specular
-// anti-aliasing. A pipeline constant: a program compiled once is two
-// pipelines, and the compiler drops what the diffuse one does not read.
-// Drawers leave it false (the whole material).
+// `SurfaceDetail::Diffuse`): base colour, roughness, metalness and emission at
+// the point, the geometric (vertex) normal; no normal, occlusion or specular
+// textures, no specular anti-aliasing. Metalness is read because what is not
+// metal is what scatters: a glTF material with a packed roughness and
+// metalness map leaves both factors at 1, so its constants alone say rough
+// metal. A pipeline constant: a program compiled once is two pipelines, and
+// the compiler drops what the diffuse one does not read. Drawers leave it
+// false (the whole material).
 override MATERIAL_SURFACE_DIFFUSE: bool = false;
 
 fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData, input: MaterialInput) -> SurfaceData {
@@ -293,8 +295,9 @@ fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData,
 
     if MATERIAL_SURFACE_DIFFUSE {
         let emissive_sample = sample_texture(material_tex.emissive, uv, vec4<f32>(1.0));
-        let metallic = select(0.0, clamp(material.roughness_metallic.y, 0.0, 1.0), material.workflow == MATERIAL_WORKFLOW_METALLIC);
-        return SurfaceData(albedo, N_geom, 1.0, clamp(material.roughness_metallic.x, 0.045, 1.0), metallic,
+        let orm_sample = sample_texture(material_tex.roughness_metallic, uv, vec4<f32>(1.0));
+        let metallic = select(0.0, clamp(material.roughness_metallic.y * orm_sample.b, 0.0, 1.0), material.workflow == MATERIAL_WORKFLOW_METALLIC);
+        return SurfaceData(albedo, N_geom, 1.0, clamp(material.roughness_metallic.x * orm_sample.g, 0.045, 1.0), metallic,
                            clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), vec3<f32>(0.999)),
                            material.emissive.rgb * material.emissive.w * emissive_sample.rgb, alpha,
                            0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
