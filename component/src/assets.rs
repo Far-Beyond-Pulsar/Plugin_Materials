@@ -28,8 +28,8 @@ use helio_component::asset_component::asset_source;
 use helio_component::cooked_texture::TextureUse;
 use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
-    MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SurfaceMaterialDocument,
-    StillSurface, SurfaceValues, SHADER_GRAPH_FILE,
+    MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, StillSurface,
+    SurfaceMaterialDocument, SurfaceValues, SHADER_GRAPH_FILE,
 };
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
 
@@ -232,6 +232,24 @@ impl MaterialAsset for LoadedMaterial {
                     data.emissive,
                     data.occlusion,
                 ] = roles;
+                // Those readers multiply a role's texture by the row's factor:
+                // one where the graph takes the texture as it is, not what the
+                // surface it falls back to says.
+                let sampled = crate::graph::roles_as_sampled(&graph.graph);
+                let bound = |slot: &helio_mats::MaterialTextureSlot| {
+                    slot.texture_index != helio_mats::GpuMaterial::NO_TEXTURE
+                };
+                if sampled[0] && bound(&data.base_color) {
+                    row.base_color[..3].fill(1.0);
+                }
+                if bound(&data.roughness_metallic) {
+                    if sampled[1] {
+                        row.roughness_metallic[0] = 1.0;
+                    }
+                    if sampled[2] {
+                        row.roughness_metallic[1] = 1.0;
+                    }
+                }
                 // A texture-masked graph cuts out in every pass at the same
                 // cutoff, from its base colour role.
                 if graph.nothing_to_cut {
@@ -912,6 +930,8 @@ mod full_texture_table_tests {
             assert_ne!(flags & helio_mats::FLAG_DOUBLE_SIDED, 0, "{name}");
             let cutoff = material.texture_data.unwrap().params[2];
             assert_eq!(cutoff, if cuts { 0.4 } else { 0.0 }, "{name}");
+            // The texture is the colour, not a tint of the leaf's fallback.
+            assert_eq!(material.row.base_color[..3], [1.0; 3], "{name}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }

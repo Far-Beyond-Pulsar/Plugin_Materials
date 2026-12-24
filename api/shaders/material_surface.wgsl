@@ -92,12 +92,14 @@ fn material_graph_sample_grad(index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2
 }
 
 // A material texture slot's read, or `fallback` where it names no texture (`MATERIAL_NO_TEXTURE`)
+// or its texels are not here yet (`scene_texture_here`); the read still asks for them
 fn sample_texture(slot: MaterialTextureSlot, base_uv: vec2<f32>, fallback: vec4<f32>) -> vec4<f32> {
     if slot.texture_index == MATERIAL_NO_TEXTURE {
         return fallback;
     }
     let uv = select_uv(slot, base_uv);
-    return scene_texture_sample(slot.texture_index, uv);
+    let texel = scene_texture_sample(slot.texture_index, uv);
+    return select(fallback, texel, scene_texture_here(slot.texture_index));
 }
 
 // A row's `tex_*` slot with identity UVs.

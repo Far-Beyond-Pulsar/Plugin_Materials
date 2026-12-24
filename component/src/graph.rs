@@ -181,6 +181,40 @@ pub fn still_surface(
     })
 }
 
+/// Which of a row's factors (base colour, roughness, metalness) `graph` leaves
+/// at one: its output takes the role's texture ([`role_textures`]) as it is,
+/// with no maths between. A row multiplies its texture by its factor, so any
+/// other factor there (the surface the graph falls back to) would draw another
+/// surface for the readers of the row than the graph draws.
+pub fn roles_as_sampled(graph: &psgc::GraphDescription) -> [bool; 3] {
+    let feeding = |node: &str, pin: &str| {
+        let mut wires = graph
+            .connections
+            .iter()
+            .filter(|c| c.target_node == node && c.target_pin == pin);
+        let source = graph.nodes.get(&wires.next()?.source_node)?;
+        wires.next().is_none().then_some(source)
+    };
+    let Some(output) = graph
+        .nodes
+        .values()
+        .find(|n| n.node_type == "fragment_output")
+    else {
+        return [false; 3];
+    };
+    let channel = |pin: &str, component: &str| {
+        feeding(&output.id, pin)
+            .filter(|node| node.node_type == component)
+            .and_then(|node| feeding(&node.id, "vec"))
+            .is_some_and(|node| is_texture_sample(&node.node_type))
+    };
+    [
+        feeding(&output.id, "base_color").is_some_and(|node| is_texture_sample(&node.node_type)),
+        channel("roughness", "component_g"),
+        channel("metallic", "component_b"),
+    ]
+}
+
 /// The colour of a constant vector node wired straight into `base_color`.
 fn constant_base_color(graph: &psgc::GraphDescription) -> Option<[f32; 3]> {
     let output = graph
@@ -1401,6 +1435,35 @@ mod usage_tests {
         assert_eq!(uses["orm.png"], TextureUse::Data);
         assert_eq!(uses["normal.png"], TextureUse::Normal);
         assert!(!uses.contains_key("unused.png"));
+    }
+
+    /// A factor of the row is one only where the graph's output takes the
+    /// role's texture as it is; maths on the way, another channel or nothing
+    /// wired leaves it the fallback surface's.
+    #[test]
+    fn a_role_is_as_sampled_only_without_maths_on_the_way() {
+        let mut graph = GraphDescription::new("factors");
+        node(&mut graph, "out", "fragment_output", None);
+        assert_eq!(roles_as_sampled(&graph), [false; 3]);
+        node(&mut graph, "albedo", "sample_texture", Some("albedo.png"));
+        connect(&mut graph, "albedo", "out", "base_color");
+        node(&mut graph, "orm", "sample_texture", Some("orm.png"));
+        node(&mut graph, "green", "component_g", None);
+        connect(&mut graph, "orm", "green", "vec");
+        connect(&mut graph, "green", "out", "roughness");
+        assert_eq!(roles_as_sampled(&graph), [true, true, false]);
+
+        let mut tinted = GraphDescription::new("tinted");
+        node(&mut tinted, "out", "fragment_output", None);
+        node(&mut tinted, "albedo", "sample_texture", Some("albedo.png"));
+        node(&mut tinted, "tint", "color_multiply", None);
+        connect(&mut tinted, "albedo", "tint", "a");
+        connect(&mut tinted, "tint", "out", "base_color");
+        node(&mut tinted, "orm", "sample_texture", Some("orm.png"));
+        node(&mut tinted, "blue", "component_b", None);
+        connect(&mut tinted, "orm", "blue", "vec");
+        connect(&mut tinted, "blue", "out", "roughness");
+        assert_eq!(roles_as_sampled(&tinted), [false; 3]);
     }
 
     /// A parallax node's height map is a texture the graph needs, read as data

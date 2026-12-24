@@ -244,8 +244,8 @@ pub fn try_explicit_gradients(src: &str, bindless: bool) -> Result<String, Shade
     // transform, and notes that footprint (the explicit read notes what it is given).
     rewrite(
         &mut out,
-        "return scene_texture_sample(slot.texture_index, uv);",
-        "return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
+        "let texel = scene_texture_sample(slot.texture_index, uv);",
+        "let texel = scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));",
         has_surface,
         &mut missing,
     );
@@ -629,7 +629,7 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
         );
         for (binding, bindless) in [(native(4), true), (expanded(2), false)] {
             let lowered = explicit_gradients(&binding.lower_scene_texture_table(&source), bindless);
-            assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
+            assert!(lowered.contains("let texel = scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
             assert!(lowered.contains("length(material_dn_dx) + length(material_dn_dy)"));
             assert!(lowered.contains("textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
             // The table's implicit functions take their derivatives first; the note and a tiled read use them.
@@ -679,7 +679,7 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
     fn explicit_gradients_note_demand_at_the_stage_gradients() {
         use super::explicit_gradients;
         let lowered = explicit_gradients(&format!("{}\n{}", crate::SCENE_TEXTURE_TABLE_SNIPPET.source, crate::MATERIAL_SURFACE_SNIPPET.source), true);
-        assert!(lowered.contains("return scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
+        assert!(lowered.contains("let texel = scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
         assert!(!lowered.contains("dpdx(uv)"));
     }
 
@@ -867,8 +867,8 @@ mod loud_rewrites {
         assert!(try_explicit_gradients("let g = dpdx(input.tex_coords);", true).is_ok());
         // The evaluator's read moved.
         let moved = source.replace(
-            "return scene_texture_sample(slot.texture_index, uv);",
-            "return scene_texture_sample(slot.texture_index, uv + vec2(0.0));",
+            "let texel = scene_texture_sample(slot.texture_index, uv);",
+            "let texel = scene_texture_sample(slot.texture_index, uv + vec2(0.0));",
         );
         assert!(try_explicit_gradients(&moved, true).is_err());
     }
