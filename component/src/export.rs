@@ -480,6 +480,10 @@ fn read_graph(
             graph::transmission(&graph) > 0.0,
             "Thin-surface transmission",
         ),
+        (
+            graph::colours_light_through(&graph),
+            "The colour of the light through a leaf",
+        ),
         (graph::clearcoat(&graph).is_some(), "The clear coat"),
         (graph::sheen(&graph).is_some(), "The sheen layer"),
         (graph::specular_tint(&graph).is_some(), "The specular tint"),

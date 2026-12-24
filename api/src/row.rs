@@ -108,6 +108,25 @@ impl MaterialRow {
         self
     }
 
+    /// A thin transmissive surface whose light through is, by `share` (0 to 1), directional: a lobe toward
+    /// where the light was going, the leaf aglow where one looks toward the sun through it, in place of an even
+    /// glow. Glass keeps the field for its own weight: on it this does nothing.
+    pub fn with_directional_transmission(mut self, share: f32) -> Self {
+        if self.transmission() > 0.0 && self.flags & crate::FLAG_SPECULAR_TRANSMISSION == 0 {
+            self.class_params[1] = share.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// The directional share of the light a thin surface lets through, else 0.
+    pub fn directional_transmission(&self) -> f32 {
+        if self.transmission() > 0.0 && self.flags & crate::FLAG_SPECULAR_TRANSMISSION == 0 {
+            self.class_params[1].clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// This material as glass ([`crate::FLAG_SPECULAR_TRANSMISSION`]): `glass`
     /// says how much it transmits, its index of refraction and the volume under
     /// it. A glass weight of 0 clears the flag (an opaque dielectric).
@@ -363,6 +382,21 @@ mod tests {
         with_params.flags |= crate::FLAG_TRANSMISSIVE;
         assert_eq!(with_params.transmission(), 0.6);
         assert_eq!(plain.foliage(0.3).transmission(), 0.3);
+    }
+
+    #[test]
+    fn only_a_thin_transmissive_row_has_a_directional_share() {
+        let plain = super::MaterialRow::STAND_IN;
+        assert_eq!(plain.with_directional_transmission(1.0), plain, "an opaque row is unchanged");
+        let leaf = plain.foliage(0.3);
+        assert_eq!(leaf.directional_transmission(), 0.0, "off unless asked for");
+        assert_eq!(leaf.with_directional_transmission(0.7).directional_transmission(), 0.7);
+        assert_eq!(leaf.with_directional_transmission(3.0).directional_transmission(), 1.0);
+        // Glass keeps its weight in the field.
+        let glass = super::MaterialGlass { weight: 0.8, ..Default::default() };
+        let pane = leaf.with_glass(glass);
+        assert_eq!(pane.directional_transmission(), 0.0);
+        assert_eq!(pane.with_directional_transmission(0.2).glass().unwrap().weight, 0.8);
     }
 
     #[test]
