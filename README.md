@@ -99,6 +99,13 @@ test (`vg_alpha.wgsl`, spliced into modules that do not resolve
 `material_row`) keeps its own `vga_uv`; `tests/texture_transform.rs` holds
 both WGSL forms to `TextureTransform::apply` on the GPU.
 
+### Cut-outs off the GPU
+
+`cut_out_opacity` says which parts of a triangle are solid, a hole or neither
+for the alpha test, from the base colour's alpha (`CutOutAlpha`) and the
+material's row (`CutOutTest`, the CPU form of `vg_alpha.wgsl`'s). The meshes
+build the opacity micromaps of their ray-tracing structures from it.
+
 ### In material graphs
 
 A material graph applies the same transform with the `texture_transform`
