@@ -341,11 +341,20 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
-    let early = adapter.features().contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
+    let early = adapter
+        .features()
+        .contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
     let needed = helio_mats::BINDLESS_MATERIAL_FEATURES
         | wgpu::Features::TIMESTAMP_QUERY
-        | if early { wgpu::Features::SHADER_EARLY_DEPTH_TEST } else { wgpu::Features::empty() };
-    assert!(adapter.features().contains(needed), "bindless and timestamps required");
+        | if early {
+            wgpu::Features::SHADER_EARLY_DEPTH_TEST
+        } else {
+            wgpu::Features::empty()
+        };
+    assert!(
+        adapter.features().contains(needed),
+        "bindless and timestamps required"
+    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: needed,
         required_limits: adapter.limits(),
@@ -395,7 +404,11 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[Some(&empty_layout), Some(&textures_layout), Some(&depth_layout)],
+        bind_group_layouts: &[
+            Some(&empty_layout),
+            Some(&textures_layout),
+            Some(&depth_layout),
+        ],
         immediate_size: 0,
     });
 
@@ -421,7 +434,10 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     let common = module(COMMON.to_string());
     let forced = module(
         COMMON
-            .replace("@fragment fn frag_note(", "@early_depth_test(force) @fragment fn frag_note(")
+            .replace(
+                "@fragment fn frag_note(",
+                "@early_depth_test(force) @fragment fn frag_note(",
+            )
             .to_string(),
     );
     let rgba = wgpu::TextureFormat::Rgba8Unorm;
@@ -444,7 +460,11 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &common,
-                entry_point: Some(if full_screen { "full_vertex" } else { vertex_entry }),
+                entry_point: Some(if full_screen {
+                    "full_vertex"
+                } else {
+                    vertex_entry
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: if full_screen { &[] } else { &grid_constants },
                     ..Default::default()
@@ -490,9 +510,32 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         cache: None,
     });
     let equal = depth_state(false, wgpu::CompareFunction::Equal);
-    let base_pipe = pipeline("base", &common, "frag_base", &[color_target(rgba)], equal.clone(), false);
-    let note_pipe = pipeline("note", &common, "frag_note", &[color_target(rgba)], equal.clone(), false);
-    let forced_pipe = early.then(|| pipeline("forced", &forced, "frag_note", &[color_target(rgba)], equal.clone(), false));
+    let base_pipe = pipeline(
+        "base",
+        &common,
+        "frag_base",
+        &[color_target(rgba)],
+        equal.clone(),
+        false,
+    );
+    let note_pipe = pipeline(
+        "note",
+        &common,
+        "frag_note",
+        &[color_target(rgba)],
+        equal.clone(),
+        false,
+    );
+    let forced_pipe = early.then(|| {
+        pipeline(
+            "forced",
+            &forced,
+            "frag_note",
+            &[color_target(rgba)],
+            equal.clone(),
+            false,
+        )
+    });
     let sixteenth_pipe = pipeline(
         "sixteenth",
         &common,
@@ -505,7 +548,13 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         "shade+records",
         &common,
         "frag_shade_records",
-        &[color_target(rgba), color_target(uint), color_target(uint), color_target(uint), color_target(uint)],
+        &[
+            color_target(rgba),
+            color_target(uint),
+            color_target(uint),
+            color_target(uint),
+            color_target(uint),
+        ],
         equal.clone(),
         false,
     );
@@ -529,7 +578,12 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         "low records",
         &common,
         "frag_low_records",
-        &[color_target(uint), color_target(uint), color_target(uint), color_target(uint)],
+        &[
+            color_target(uint),
+            color_target(uint),
+            color_target(uint),
+            color_target(uint),
+        ],
         depth_state(false, wgpu::CompareFunction::LessEqual),
         false,
     );
@@ -607,12 +661,25 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             texture_binding_view_dimension: None,
         })
     };
-    let render_sampled = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    let render_sampled =
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
     let low_width = WIDTH / DECIMATE + 1;
     let low_height = HEIGHT / DECIMATE + 1;
     let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-    let color = view(&make_texture(WIDTH, HEIGHT, rgba, wgpu::TextureUsages::RENDER_ATTACHMENT, "color"));
-    let depth_texture = make_texture(WIDTH, HEIGHT, wgpu::TextureFormat::Depth32Float, render_sampled, "depth");
+    let color = view(&make_texture(
+        WIDTH,
+        HEIGHT,
+        rgba,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        "color",
+    ));
+    let depth_texture = make_texture(
+        WIDTH,
+        HEIGHT,
+        wgpu::TextureFormat::Depth32Float,
+        render_sampled,
+        "depth",
+    );
     let depth_view = view(&depth_texture);
     let depth_low = view(&make_texture(
         low_width,
@@ -622,10 +689,26 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         "depth low",
     ));
     let full_records: Vec<wgpu::TextureView> = (0..4)
-        .map(|_| view(&make_texture(WIDTH, HEIGHT, uint, render_sampled, "records full")))
+        .map(|_| {
+            view(&make_texture(
+                WIDTH,
+                HEIGHT,
+                uint,
+                render_sampled,
+                "records full",
+            ))
+        })
         .collect();
     let low_records: Vec<wgpu::TextureView> = (0..4)
-        .map(|_| view(&make_texture(low_width, low_height, uint, render_sampled, "records low")))
+        .map(|_| {
+            view(&make_texture(
+                low_width,
+                low_height,
+                uint,
+                render_sampled,
+                "records low",
+            ))
+        })
         .collect();
 
     let texture = |size: u32, levels: u32| {
@@ -664,7 +747,9 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     let demand = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("demand"),
         size: (SLOTS * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let unseen = vec![0xFFu8; SLOTS * 4];
@@ -680,7 +765,14 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     ];
     let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
     let graph_textures = helio_mats::create_empty_graph_textures(&device);
-    binding.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries, &graph_textures);
+    binding.append_bind_group_entries(
+        &mut entries,
+        2,
+        &view_refs,
+        &sampler,
+        &identity_entries,
+        &graph_textures,
+    );
     binding.append_demand_bind_group_entry(&mut entries, 2, &demand);
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -702,7 +794,13 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     });
     // Passes whose depth attachment is the frame's depth bind this instead (a
     // texture cannot be sampled and written in one pass).
-    let dummy_depth = view(&make_texture(1, 1, wgpu::TextureFormat::Depth32Float, render_sampled, "dummy depth"));
+    let dummy_depth = view(&make_texture(
+        1,
+        1,
+        wgpu::TextureFormat::Depth32Float,
+        render_sampled,
+        "dummy depth",
+    ));
     let dummy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &depth_layout,
@@ -818,7 +916,10 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         // The shading pass of the candidate.
         let last_in_shading = matches!(
             candidate,
-            Candidate::Baseline | Candidate::InShaderNote | Candidate::InShaderSixteenth | Candidate::ForcedEarly
+            Candidate::Baseline
+                | Candidate::InShaderNote
+                | Candidate::InShaderSixteenth
+                | Candidate::ForcedEarly
         );
         {
             let shading = match candidate {
@@ -852,7 +953,14 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         let low_viewport = |pass: &mut wgpu::RenderPass<'_>| {
             // The sample of low-resolution pixel `i` is the frame's pixel
             // centre `4 i + 1.5`: shift the viewport by an eighth of a pixel.
-            pass.set_viewport(0.125, 0.125, (WIDTH / DECIMATE) as f32, (HEIGHT / DECIMATE) as f32, 0.0, 1.0);
+            pass.set_viewport(
+                0.125,
+                0.125,
+                (WIDTH / DECIMATE) as f32,
+                (HEIGHT / DECIMATE) as f32,
+                0.0,
+                1.0,
+            );
         };
         match candidate {
             Candidate::LowResAtomics | Candidate::LowResAtomicsDiscard => {
@@ -865,7 +973,11 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
                     multiview_mask: None,
                 });
                 low_viewport(&mut pass);
-                pass.set_pipeline(if candidate == Candidate::LowResAtomics { &low_atomics_pipe } else { &low_atomics_discard_pipe });
+                pass.set_pipeline(if candidate == Candidate::LowResAtomics {
+                    &low_atomics_pipe
+                } else {
+                    &low_atomics_discard_pipe
+                });
                 pass.set_bind_group(0, &empty, &[]);
                 pass.set_bind_group(1, &group, &[]);
                 pass.set_bind_group(2, &depth_group, &[]);
@@ -895,7 +1007,10 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
                     pass.draw(0..3, 0..1);
                 }
                 {
-                    let attachments: Vec<_> = low_records.iter().map(|view| color_attachment(view)).collect();
+                    let attachments: Vec<_> = low_records
+                        .iter()
+                        .map(|view| color_attachment(view))
+                        .collect();
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("low records"),
                         color_attachments: &attachments,
@@ -934,7 +1049,11 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
                 });
                 pass.set_pipeline(&reduce_full);
                 pass.set_bind_group(0, &reduce_full_group, &[]);
-                pass.dispatch_workgroups((WIDTH / DECIMATE).div_ceil(8), (HEIGHT / DECIMATE).div_ceil(8), 1);
+                pass.dispatch_workgroups(
+                    (WIDTH / DECIMATE).div_ceil(8),
+                    (HEIGHT / DECIMATE).div_ceil(8),
+                    1,
+                );
             }
             _ => {}
         }
@@ -987,7 +1106,8 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&demand, 0, &copy, 0, (SLOTS * 4) as u64);
         queue.submit([encoder.finish()]);
-        copy.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        copy.slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let words: Vec<u32> = copy
             .slice(..)
@@ -996,7 +1116,11 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             .chunks_exact(4)
             .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
             .collect();
-        eprintln!("  words after one frame, {}: {:?}", candidate.name(), &words[1..5]);
+        eprintln!(
+            "  words after one frame, {}: {:?}",
+            candidate.name(),
+            &words[1..5]
+        );
     }
     // Cadence: the low-resolution pass every frame against every second frame,
     // alternated (so thermal and clock drift hit both alike), as per-frame GPU
@@ -1007,14 +1131,19 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         for _ in 0..ROUNDS {
             for (index, period) in [1usize, 2].into_iter().enumerate() {
                 for i in 0..2 * FRAMES {
-                    let candidate = if i % period == 0 { Candidate::LowResAtomics } else { Candidate::Baseline };
+                    let candidate = if i % period == 0 {
+                        Candidate::LowResAtomics
+                    } else {
+                        Candidate::Baseline
+                    };
                     runs[index].push(frame(candidate));
                 }
             }
         }
         for (period, times) in [1, 2].into_iter().zip(&runs) {
             let mean = times.iter().sum::<f64>() / times.len() as f64;
-            let deviation = (times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / times.len() as f64).sqrt();
+            let deviation =
+                (times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / times.len() as f64).sqrt();
             let max = times.iter().cloned().fold(f64::MIN, f64::max);
             let mut sorted = times.clone();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1057,7 +1186,9 @@ fn demand_feedback_candidates() {
         let results = main_run(scene);
         let layers = scene.name();
         let base = results[0].1;
-        eprintln!("{layers} of {WIDTH}x{HEIGHT}, 4 textures a pixel (GPU ms, mean of {ROUNDS} round medians)");
+        eprintln!(
+            "{layers} of {WIDTH}x{HEIGHT}, 4 textures a pixel (GPU ms, mean of {ROUNDS} round medians)"
+        );
         for (candidate, mean, spread) in results {
             eprintln!(
                 "  {:<40} {:>8.3} ms  (+{:>7.3} over baseline, round spread {:.3})",

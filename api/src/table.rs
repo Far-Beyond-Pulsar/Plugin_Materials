@@ -76,7 +76,8 @@ impl TextureDemandPort {
     }
 
     fn publish(&self, buffer: &wgpu::Buffer, tile_words: u32) {
-        self.tile_words.store(tile_words, std::sync::atomic::Ordering::Release);
+        self.tile_words
+            .store(tile_words, std::sync::atomic::Ordering::Release);
         if let Ok(mut slot) = self.buffer.lock() {
             *slot = Some(buffer.clone());
         }
@@ -114,7 +115,11 @@ pub fn create_demand_buffer(device: &wgpu::Device, ids: usize) -> wgpu::Buffer {
 /// [`create_demand_buffer`] with `tile_words` words of tile request bitmap after the id words: for a host or
 /// test that compiles the tiled read in by its own say (`lower_scene_texture_table_with`) instead of by the
 /// project's settings.
-pub fn create_demand_buffer_with_tiles(device: &wgpu::Device, ids: usize, tile_words: u32) -> wgpu::Buffer {
+pub fn create_demand_buffer_with_tiles(
+    device: &wgpu::Device,
+    ids: usize,
+    tile_words: u32,
+) -> wgpu::Buffer {
     let tile_words = tile_words as usize;
     let demand = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Material texture demand"),
@@ -125,7 +130,9 @@ pub fn create_demand_buffer_with_tiles(device: &wgpu::Device, ids: usize, tile_w
         mapped_at_creation: true,
     });
     {
-        let words: Vec<u8> = (0..ids + tile_words).flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes()).collect();
+        let words: Vec<u8> = (0..ids + tile_words)
+            .flat_map(|_| TEXTURE_DEMAND_UNSEEN.to_le_bytes())
+            .collect();
         demand
             .slice(..)
             .get_mapped_range_mut()
@@ -597,7 +604,9 @@ impl MaterialTextureTable {
         let mut changes = std::mem::take(&mut self.changes);
         changes.clear();
         self.cursor = store.changes_since(self.cursor, &mut changes);
-        let resync = changes.iter().any(|change| matches!(change, TextureChange::Resync));
+        let resync = changes
+            .iter()
+            .any(|change| matches!(change, TextureChange::Resync));
         if resync {
             report.resynced = true;
             rewrite_entries = true;
@@ -616,7 +625,8 @@ impl MaterialTextureTable {
                         ids.push((*id, *words));
                     }
                     TextureChange::Physical { slot, texture } => {
-                        views_changed |= self.set_view(features, *slot as usize, texture.as_ref())?;
+                        views_changed |=
+                            self.set_view(features, *slot as usize, texture.as_ref())?;
                         report.physical += 1;
                     }
                     _ => {}
@@ -632,8 +642,13 @@ impl MaterialTextureTable {
                         end += 1;
                     }
                     self.run.clear();
-                    self.run.extend(ids[start..end].iter().map(|(_, words)| *words));
-                    queue.write_buffer(&self.entries, u64::from(first) * 8, bytemuck::cast_slice(&self.run));
+                    self.run
+                        .extend(ids[start..end].iter().map(|(_, words)| *words));
+                    queue.write_buffer(
+                        &self.entries,
+                        u64::from(first) * 8,
+                        bytemuck::cast_slice(&self.run),
+                    );
                     report.writes += 1;
                     report.entries += end - start;
                     start = end;
@@ -644,7 +659,11 @@ impl MaterialTextureTable {
         self.changes = changes;
         if rewrite_entries {
             let count = (store.id_count() as usize).min(self.entry_ids);
-            queue.write_buffer(&self.entries, 0, bytemuck::cast_slice(&store.entries()[..count]));
+            queue.write_buffer(
+                &self.entries,
+                0,
+                bytemuck::cast_slice(&store.entries()[..count]),
+            );
             report.writes += 1;
             report.entries += count;
         }
@@ -665,7 +684,10 @@ impl MaterialTextureTable {
     /// demand buffer starts unseen and is published to the host's port (a
     /// measurement in flight in the old one is lost, as a growth is rare).
     fn grow_entries(&mut self, device: &wgpu::Device, ids: usize) {
-        let ids = ids.next_power_of_two().min(self.max_entry_ids).max(self.entry_ids);
+        let ids = ids
+            .next_power_of_two()
+            .min(self.max_entry_ids)
+            .max(self.entry_ids);
         self.entries = create_entry_buffer(device, ids);
         self.demand = create_demand_buffer(device, ids);
         if let Some(port) = &self.port {
@@ -701,7 +723,11 @@ impl MaterialTextureTable {
     /// [`crate::feedback::INACTIVE`] in the renders it does not run in. The
     /// counter is the table's own: a host's frame number is not read.
     pub fn begin_feedback(&mut self, queue: &wgpu::Queue) {
-        let config = self.port.as_ref().map(TextureDemandPort::config).unwrap_or_default();
+        let config = self
+            .port
+            .as_ref()
+            .map(TextureDemandPort::config)
+            .unwrap_or_default();
         let origin = self.clock.advance(self.layout, config);
         if crate::feedback::is_active(origin) {
             let params = crate::feedback::TextureFeedbackParams::new(origin, self.layout, config);
@@ -730,7 +756,12 @@ impl MaterialTextureTable {
             self.view_refs.len()
         };
         if self.shared_views.as_ref().is_none_or(|v| v.len() != bound) {
-            self.shared_views = Some(self.view_refs[..bound].iter().map(|v| (*v).clone()).collect());
+            self.shared_views = Some(
+                self.view_refs[..bound]
+                    .iter()
+                    .map(|v| (*v).clone())
+                    .collect(),
+            );
         }
         let frame = self.feedback_frame();
         let texture_views = self.shared_views.clone().expect("set above");

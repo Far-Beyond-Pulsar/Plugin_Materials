@@ -94,14 +94,23 @@ mod tests {
             let source = text(file);
             // The loader starts at the first `{`, so the header must not hold one.
             let header: &str = &source[..source.find('{').unwrap()];
-            assert!(header.lines().all(|l| l.trim().is_empty() || l.starts_with("//")));
-            let document: serde_json::Value = serde_json::from_str(&source[source.find('{').unwrap()..])
-                .unwrap_or_else(|e| panic!("{}: {e}", file.path));
+            assert!(
+                header
+                    .lines()
+                    .all(|l| l.trim().is_empty() || l.starts_with("//"))
+            );
+            let document: serde_json::Value =
+                serde_json::from_str(&source[source.find('{').unwrap()..])
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.path));
             assert_eq!(document["format_version"], 1, "{}", file.path);
             let graph: psgc::GraphDescription =
                 serde_json::from_value(document["main_graph"].clone())
                     .unwrap_or_else(|e| panic!("{}: {e}", file.path));
-            assert!(!graph.metadata.description.is_empty(), "{} is described", file.path);
+            assert!(
+                !graph.metadata.description.is_empty(),
+                "{} is described",
+                file.path
+            );
             assert!(graph.nodes.contains_key("output"), "{}", file.path);
             let bindings: HashMap<String, u32> = materials_component::graph::texture_assets(&graph)
                 .unwrap()
@@ -117,12 +126,20 @@ mod tests {
 
     #[test]
     fn every_surface_material_is_a_valid_document() {
-        let mats: Vec<_> = EXAMPLES.iter().filter(|f| f.path.ends_with(".mat")).collect();
+        let mats: Vec<_> = EXAMPLES
+            .iter()
+            .filter(|f| f.path.ends_with(".mat"))
+            .collect();
         assert!(mats.len() >= 3, "several surface materials");
         for file in mats {
-            let doc: SurfaceMaterialDocument = serde_json::from_slice(file.bytes)
-                .unwrap_or_else(|e| panic!("{}: {e}", file.path));
-            assert_eq!(doc.version, SurfaceMaterialDocument::VERSION, "{}", file.path);
+            let doc: SurfaceMaterialDocument =
+                serde_json::from_slice(file.bytes).unwrap_or_else(|e| panic!("{}: {e}", file.path));
+            assert_eq!(
+                doc.version,
+                SurfaceMaterialDocument::VERSION,
+                "{}",
+                file.path
+            );
             let values = doc.values();
             for channel in [values.roughness, values.metallic, values.alpha] {
                 assert!((0.0..=1.0).contains(&channel), "{}", file.path);

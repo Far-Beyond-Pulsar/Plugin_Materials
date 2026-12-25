@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use asset_export::{ExportRequest, Exported, Exporter, ReadSurface, SurfaceReader};
-use helio_mats::asset::{SurfaceMaterialDocument, SHADER_GRAPH_FILE};
+use helio_mats::asset::{SHADER_GRAPH_FILE, SurfaceMaterialDocument};
 use plugin_editor_api::{
     SourceAlpha, SourceFactors, SourceImage, SourceImageRole, SourceSurface, SourceUvTransform,
 };

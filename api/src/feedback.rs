@@ -47,8 +47,8 @@
 //! which naga cannot express for HLSL or MSL; Sampler Feedback (D3D12 Ultimate)
 //! is the hardware's own and not in WebGPU. This is the first, on every API.
 
-use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 
 /// The default side, in frame pixels, of the block one pixel of the feedback
 /// pass stands for ([`FeedbackLayout::divisor`]).
@@ -366,7 +366,12 @@ impl FeedbackClock {
     ///   so a consumer that takes every second or fourth run does not see one
     ///   eye only;
     /// - with one eye this is exactly [`Self::advance`]'s sweep.
-    pub fn advance_eyes(&mut self, layout: FeedbackLayout, config: FeedbackConfig, eyes: u32) -> ([u32; 2], u32) {
+    pub fn advance_eyes(
+        &mut self,
+        layout: FeedbackLayout,
+        config: FeedbackConfig,
+        eyes: u32,
+    ) -> ([u32; 2], u32) {
         let render = self.renders;
         self.renders += 1;
         if !layout.enabled {
@@ -450,7 +455,11 @@ pub fn viewport_for(
     let block = layout.divisor as f32;
     let (width, height) = (frame_width as f32 / block, frame_height as f32 / block);
     let offset = |texel: u32, frame: f32, size: f32| {
-        let moved = if texel >= (layout.divisor / 2).max(1) { layout.divisor } else { 0 };
+        let moved = if texel >= (layout.divisor / 2).max(1) {
+            layout.divisor
+        } else {
+            0
+        };
         let wanted = 0.5 - ((texel as f32 - moved as f32) + 0.5) / block;
         // Inside the attachment, whatever the frame's size (a frame a few
         // pixels across with a large block).
@@ -595,13 +604,14 @@ pub fn note_drawn_at(table: Option<&crate::table::MaterialTable>, divisor: u32) 
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn layouts() -> impl Iterator<Item = FeedbackLayout> {
-        DIVISORS.iter().map(|divisor| FeedbackLayout::new(true, *divisor))
+        DIVISORS
+            .iter()
+            .map(|divisor| FeedbackLayout::new(true, *divisor))
     }
 
     #[test]
@@ -616,7 +626,11 @@ mod tests {
         assert_eq!(config.pattern, SamplePattern::Bayer);
         assert_eq!(config.depth_epsilon, 1.0e-5);
         assert_eq!(config.depth_slope_scale, 0.5);
-        assert_eq!(config, config.clamped(), "the defaults are inside the ranges");
+        assert_eq!(
+            config,
+            config.clamped(),
+            "the defaults are inside the ranges"
+        );
         // The shader reads the defaults from the params, not constants of its own.
         assert!(!crate::TEXTURE_FEEDBACK_SNIPPET.source.contains("1.0e-5"));
     }
@@ -625,7 +639,11 @@ mod tests {
     fn a_divisor_is_one_the_bayer_order_is_defined_for() {
         for asked in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100] {
             let layout = FeedbackLayout::new(true, asked);
-            assert!(DIVISORS.contains(&layout.divisor), "{asked} -> {}", layout.divisor);
+            assert!(
+                DIVISORS.contains(&layout.divisor),
+                "{asked} -> {}",
+                layout.divisor
+            );
             assert!(layout.divisor <= asked.max(1));
         }
     }
@@ -651,7 +669,11 @@ mod tests {
             [0, 3],
         ];
         for (rank, texel) in BAYER.iter().enumerate() {
-            assert_eq!(origin(SamplePattern::Bayer, 4, rank as u64), *texel, "rank {rank}");
+            assert_eq!(
+                origin(SamplePattern::Bayer, 4, rank as u64),
+                *texel,
+                "rank {rank}"
+            );
         }
     }
 
@@ -664,7 +686,10 @@ mod tests {
                 for sample in 0..u64::from(d * d) {
                     let [x, y] = origin(pattern, d, sample);
                     assert!(x < d && y < d, "{pattern:?} {d}: ({x}, {y})");
-                    assert!(seen.insert((x, y)), "{pattern:?} {d}: texel ({x}, {y}) twice in a cycle");
+                    assert!(
+                        seen.insert((x, y)),
+                        "{pattern:?} {d}: texel ({x}, {y}) twice in a cycle"
+                    );
                 }
                 assert_eq!(origin(pattern, d, 0), origin(pattern, d, u64::from(d * d)));
             }
@@ -694,7 +719,10 @@ mod tests {
     fn one_stream_samples_every_texel_within_a_cycle_of_runs() {
         for pattern in [SamplePattern::Bayer, SamplePattern::Raster] {
             for layout in layouts() {
-                let config = FeedbackConfig { pattern, ..Default::default() };
+                let config = FeedbackConfig {
+                    pattern,
+                    ..Default::default()
+                };
                 let cycle = layout.block_texels() as usize + 1;
                 let runs: Vec<[u32; 2]> = stream_texels(layout, config, 1, 0, 4 * cycle)
                     .into_iter()
@@ -703,7 +731,11 @@ mod tests {
                 // Every window of `cycle` consecutive runs holds every texel.
                 for window in runs.windows(cycle) {
                     let seen: std::collections::HashSet<_> = window.iter().collect();
-                    assert_eq!(seen.len() as u32, layout.block_texels(), "{pattern:?} {layout:?}");
+                    assert_eq!(
+                        seen.len() as u32,
+                        layout.block_texels(),
+                        "{pattern:?} {layout:?}"
+                    );
                 }
             }
         }
@@ -722,7 +754,10 @@ mod tests {
                     if (d * d + 1) % views as u32 == 0 {
                         continue;
                     }
-                    let config = FeedbackConfig { pattern, ..Default::default() };
+                    let config = FeedbackConfig {
+                        pattern,
+                        ..Default::default()
+                    };
                     let cycle = (d * d + 1) as usize;
                     for view in 0..views {
                         let seen: std::collections::HashSet<[u32; 2]> =
@@ -743,7 +778,12 @@ mod tests {
     }
 
     /// The (origin, eye) of every run of a frame of `eyes` views.
-    fn eye_runs(layout: FeedbackLayout, config: FeedbackConfig, eyes: u32, runs: usize) -> Vec<([u32; 2], u32)> {
+    fn eye_runs(
+        layout: FeedbackLayout,
+        config: FeedbackConfig,
+        eyes: u32,
+        runs: usize,
+    ) -> Vec<([u32; 2], u32)> {
         let mut clock = FeedbackClock::default();
         let mut out = Vec::new();
         while out.len() < runs {
@@ -759,7 +799,10 @@ mod tests {
     fn one_eye_is_the_sweep_the_clock_always_had() {
         for pattern in [SamplePattern::Bayer, SamplePattern::Raster] {
             for layout in layouts() {
-                let config = FeedbackConfig { pattern, ..Default::default() };
+                let config = FeedbackConfig {
+                    pattern,
+                    ..Default::default()
+                };
                 let (mut mono, mut eyed) = (FeedbackClock::default(), FeedbackClock::default());
                 for _ in 0..200 {
                     let (origin, eye) = eyed.advance_eyes(layout, config, 1);
@@ -767,7 +810,10 @@ mod tests {
                     assert_eq!(eye, 0);
                 }
                 // A count of zero eyes is one.
-                assert_eq!(FeedbackClock::default().advance_eyes(layout, config, 0).1, 0);
+                assert_eq!(
+                    FeedbackClock::default().advance_eyes(layout, config, 0).1,
+                    0
+                );
             }
         }
     }
@@ -776,14 +822,22 @@ mod tests {
     fn every_eye_is_measured_within_a_bounded_number_of_runs_at_every_divisor_and_eye_count() {
         for pattern in [SamplePattern::Bayer, SamplePattern::Raster] {
             for layout in layouts() {
-                let config = FeedbackConfig { pattern, ..Default::default() };
+                let config = FeedbackConfig {
+                    pattern,
+                    ..Default::default()
+                };
                 for eyes in [2u32, 3, 4, 6, 8] {
                     let cycle = (layout.block_texels() as usize + 1) * eyes as usize;
                     let runs = eye_runs(layout, config, eyes, 3 * cycle);
                     // Each group of `eyes` consecutive runs (from the first) names every eye once.
                     for group in runs.chunks_exact(eyes as usize) {
-                        let named: std::collections::HashSet<u32> = group.iter().map(|(_, eye)| *eye).collect();
-                        assert_eq!(named.len(), eyes as usize, "{pattern:?} {layout:?} {eyes} eyes: {group:?}");
+                        let named: std::collections::HashSet<u32> =
+                            group.iter().map(|(_, eye)| *eye).collect();
+                        assert_eq!(
+                            named.len(),
+                            eyes as usize,
+                            "{pattern:?} {layout:?} {eyes} eyes: {group:?}"
+                        );
                     }
                     // So the wait for an eye never passes `2 * eyes - 1` runs, from any run.
                     for eye in 0..eyes {
@@ -791,7 +845,11 @@ mod tests {
                         for (at, (_, named)) in runs.iter().enumerate() {
                             if *named == eye {
                                 if let Some(last) = last {
-                                    assert!(at - last <= 2 * eyes as usize - 1, "{layout:?} {eyes} eyes: eye {eye} waited {}", at - last);
+                                    assert!(
+                                        at - last <= 2 * eyes as usize - 1,
+                                        "{layout:?} {eyes} eyes: eye {eye} waited {}",
+                                        at - last
+                                    );
                                 }
                                 last = Some(at);
                             }
@@ -803,7 +861,11 @@ mod tests {
                     for (origin, eye) in &runs[..cycle] {
                         *seen.entry((*eye, *origin)).or_insert(0u32) += 1;
                     }
-                    assert_eq!(seen.len() as u32, eyes * layout.block_texels(), "{pattern:?} {layout:?} {eyes} eyes");
+                    assert_eq!(
+                        seen.len() as u32,
+                        eyes * layout.block_texels(),
+                        "{pattern:?} {layout:?} {eyes} eyes"
+                    );
                     assert!(seen.values().all(|count| *count <= 2));
                 }
             }
@@ -865,9 +927,16 @@ mod tests {
                     if stride % ((layout.block_texels() as usize + 1) * eyes as usize) == 0 {
                         continue;
                     }
-                    let named: std::collections::HashSet<u32> =
-                        runs.iter().step_by(stride).take(4 * eyes as usize).map(|(_, eye)| *eye).collect();
-                    assert!(named.len() >= 2, "{layout:?} {eyes} eyes, every {stride}th run: {named:?}");
+                    let named: std::collections::HashSet<u32> = runs
+                        .iter()
+                        .step_by(stride)
+                        .take(4 * eyes as usize)
+                        .map(|(_, eye)| *eye)
+                        .collect();
+                    assert!(
+                        named.len() >= 2,
+                        "{layout:?} {eyes} eyes, every {stride}th run: {named:?}"
+                    );
                 }
             }
         }
@@ -877,7 +946,10 @@ mod tests {
     fn eyes_follow_the_cadence_like_texels_do() {
         // The eye counter is the run counter: a render the cadence skips moves neither.
         let layout = FeedbackLayout::default();
-        let config = FeedbackConfig { period: 3, ..Default::default() };
+        let config = FeedbackConfig {
+            period: 3,
+            ..Default::default()
+        };
         let mut clock = FeedbackClock::default();
         let named: Vec<u32> = (0..400)
             .filter_map(|_| {
@@ -895,11 +967,16 @@ mod tests {
     #[test]
     fn the_pass_runs_every_period_and_a_stream_of_every_kth_render_is_never_starved() {
         for period in [1u32, 2, 3, 4, 5, 8, 16, 64] {
-            let config = FeedbackConfig { period, ..Default::default() };
+            let config = FeedbackConfig {
+                period,
+                ..Default::default()
+            };
             let layout = FeedbackLayout::default();
             let renders = 20_000usize;
             let mut clock = FeedbackClock::default();
-            let active: Vec<bool> = (0..renders).map(|_| is_active(clock.advance(layout, config))).collect();
+            let active: Vec<bool> = (0..renders)
+                .map(|_| is_active(clock.advance(layout, config)))
+                .collect();
             let runs = active.iter().filter(|a| **a).count();
             // One run per `period` renders (the gate's wrap adds one in nine cycles).
             let expected = renders as f64 / f64::from(period);
@@ -912,7 +989,12 @@ mod tests {
             // No stream (an eye of two, three or four) is starved.
             for views in 2..=4usize {
                 for view in 0..views {
-                    let own: usize = active.iter().skip(view).step_by(views).filter(|a| **a).count();
+                    let own: usize = active
+                        .iter()
+                        .skip(view)
+                        .step_by(views)
+                        .filter(|a| **a)
+                        .count();
                     assert!(
                         own as f64 >= runs as f64 / views as f64 * 0.5,
                         "period {period}, {views} views: view {view} ran {own} of {runs}"
@@ -926,10 +1008,16 @@ mod tests {
     fn the_clock_does_not_depend_on_a_hosts_frame_number() {
         // A stepped and a skipped host counter: the table counts its own renders.
         let layout = FeedbackLayout::default();
-        let config = FeedbackConfig { period: 2, ..Default::default() };
+        let config = FeedbackConfig {
+            period: 2,
+            ..Default::default()
+        };
         let (mut stepped, mut skipped) = (FeedbackClock::default(), FeedbackClock::default());
         for _ in 0..100 {
-            assert_eq!(stepped.advance(layout, config), skipped.advance(layout, config));
+            assert_eq!(
+                stepped.advance(layout, config),
+                skipped.advance(layout, config)
+            );
         }
     }
 
@@ -937,7 +1025,10 @@ mod tests {
     fn off_runs_nothing_and_counts_no_run() {
         let mut clock = FeedbackClock::default();
         for _ in 0..40 {
-            assert!(!is_active(clock.advance(FeedbackLayout::new(false, 4), FeedbackConfig::default())));
+            assert!(!is_active(clock.advance(
+                FeedbackLayout::new(false, 4),
+                FeedbackConfig::default()
+            )));
         }
         assert_eq!(clock.runs(), 0);
         assert!(!is_active(INACTIVE));
@@ -948,7 +1039,16 @@ mod tests {
         // Frame sizes: round, odd, tiny and a VR eye's.
         for layout in layouts() {
             let d = layout.divisor;
-            for (width, height) in [(1920u32, 1080u32), (1921, 1079), (7, 5), (3, 3), (2160, 2160), (64, 64), (1, 1), (2, 3)] {
+            for (width, height) in [
+                (1920u32, 1080u32),
+                (1921, 1079),
+                (7, 5),
+                (3, 3),
+                (2160, 2160),
+                (64, 64),
+                (1, 1),
+                (2, 3),
+            ] {
                 // Every origin of the block, in both axes (all 16 of a block of 4).
                 for ox in 0..d {
                     for oy in 0..d {
@@ -956,7 +1056,10 @@ mod tests {
                         let [x, y, w, h] = viewport_for(layout, width, height, origin);
                         assert_eq!((w, h), (width as f32 / d as f32, height as f32 / d as f32));
                         // WebGPU: x, y >= 0 and the viewport inside the (frame-sized) attachment.
-                        assert!(x >= 0.0 && y >= 0.0, "{width}x{height} d={d} {origin:?}: origin ({x}, {y})");
+                        assert!(
+                            x >= 0.0 && y >= 0.0,
+                            "{width}x{height} d={d} {origin:?}: origin ({x}, {y})"
+                        );
                         assert!(
                             x + w <= width as f32 + 1e-3 && y + h <= height as f32 + 1e-3,
                             "{width}x{height} d={d} {origin:?}: ({x}, {y}, {w}, {h})"
@@ -964,9 +1067,11 @@ mod tests {
                         // Where the frame is large enough not to clamp, pixel 7's
                         // centre, taken back to the frame's pixels, is its texel's centre.
                         if width >= 64 && height >= 64 {
-                            let shift = |texel: u32| if texel >= (d / 2).max(1) { 1.0 } else { 0.0 };
+                            let shift =
+                                |texel: u32| if texel >= (d / 2).max(1) { 1.0 } else { 0.0 };
                             let centre = |offset: f32, texel: u32| {
-                                (7.5 - offset) * d as f32 - ((7.0 - shift(texel)) * d as f32 + texel as f32)
+                                (7.5 - offset) * d as f32
+                                    - ((7.0 - shift(texel)) * d as f32 + texel as f32)
                             };
                             assert!((centre(x, ox) - 0.5).abs() < 1e-4, "d={d} x of {origin:?}");
                             assert!((centre(y, oy) - 0.5).abs() < 1e-4, "d={d} y of {origin:?}");
@@ -1021,10 +1126,17 @@ mod tests {
     #[test]
     fn the_params_are_the_wgsl_struct() {
         assert_eq!(std::mem::size_of::<TextureFeedbackParams>(), 32);
-        let params = TextureFeedbackParams::new([2, 2], FeedbackLayout::default(), FeedbackConfig::default());
+        let params = TextureFeedbackParams::new(
+            [2, 2],
+            FeedbackLayout::default(),
+            FeedbackConfig::default(),
+        );
         assert_eq!(params.origin, [2, 2]);
         assert_eq!(params.decimate, 4);
-        assert_eq!((params.depth_epsilon, params.depth_slope_scale), (1.0e-5, 0.5));
+        assert_eq!(
+            (params.depth_epsilon, params.depth_slope_scale),
+            (1.0e-5, 0.5)
+        );
         // The WGSL declares the same fields in the same order.
         let wgsl = include_str!("../shaders/texture_feedback_params.wgsl");
         let fields = [
@@ -1035,9 +1147,13 @@ mod tests {
             "depth_slope_scale: f32",
             "_pad1: vec2<u32>",
         ];
-        let mut at = wgsl.find("struct TextureFeedbackParams").expect("the struct");
+        let mut at = wgsl
+            .find("struct TextureFeedbackParams")
+            .expect("the struct");
         for field in fields {
-            let found = wgsl[at..].find(field).unwrap_or_else(|| panic!("`{field}` after byte {at}"));
+            let found = wgsl[at..]
+                .find(field)
+                .unwrap_or_else(|| panic!("`{field}` after byte {at}"));
             at += found + field.len();
         }
     }

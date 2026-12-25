@@ -34,7 +34,10 @@ static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
 pub(crate) enum LiveRequest {
     Read(smol::channel::Sender<GraphDescription>),
     /// Make the canvas's graph this one, as one undo step.
-    Apply(GraphDescription, smol::channel::Sender<Result<GraphDescription, String>>),
+    Apply(
+        GraphDescription,
+        smol::channel::Sender<Result<GraphDescription, String>>,
+    ),
     /// Take a sidedness saved outside the editor (`features::sidedness`).
     SetSidedness(usize),
 }

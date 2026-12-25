@@ -3,8 +3,8 @@
 //! must pass it: a failure here is the Compile button failing for the user.
 
 use psgc::{
-    get_shader_nodes, Connection, ConnectionType, DataType, GraphDescription, NodeInstance, Pin, PinInstance,
-    PinType, Position, TypeInfo,
+    get_shader_nodes, Connection, ConnectionType, DataType, GraphDescription, NodeInstance, Pin,
+    PinInstance, PinType, Position, TypeInfo,
 };
 use std::path::Path;
 
@@ -17,7 +17,12 @@ fn node(id: &str, kind: &str) -> NodeInstance {
     for param in meta.params {
         node.inputs.push(PinInstance::new(
             &param.name,
-            Pin::new(&param.name, &param.name, DataType::Data(TypeInfo::new(&param.param_type)), PinType::Input),
+            Pin::new(
+                &param.name,
+                &param.name,
+                DataType::Data(TypeInfo::new(&param.param_type)),
+                PinType::Input,
+            ),
         ));
     }
     node
@@ -25,12 +30,19 @@ fn node(id: &str, kind: &str) -> NodeInstance {
 
 fn texture(id: &str, file: &str) -> NodeInstance {
     let mut node = node(id, "sample_texture");
-    node.properties.insert("texture".into(), serde_json::json!(file));
+    node.properties
+        .insert("texture".into(), serde_json::json!(file));
     node
 }
 
 fn connect(graph: &mut GraphDescription, from: &str, to: &str, pin: &str) {
-    graph.add_connection(Connection::new(from, "result", to, pin, ConnectionType::Data));
+    graph.add_connection(Connection::new(
+        from,
+        "result",
+        to,
+        pin,
+        ConnectionType::Data,
+    ));
 }
 
 /// The program the Compile button validates, and naga's verdict on it.
@@ -39,16 +51,22 @@ fn validated(graph: &GraphDescription) -> Result<String, String> {
     let source = materials_component::preview_program::program_source(&preview)?;
     let module = naga::front::wgsl::parse_str(&source)
         .map_err(|error| format!("parse: {}", error.emit_to_string(&source)))?;
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .map_err(|error| format!("validate: {error:?}"))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|error| format!("validate: {error:?}"))?;
     Ok(preview.snippet)
 }
 
 fn assert_validates(name: &str, graph: &GraphDescription) -> String {
     validated(graph).unwrap_or_else(|error| {
         let head: Vec<&str> = error.lines().take(12).collect();
-        panic!("{name}: the preview program does not validate:\n{}", head.join("\n"))
+        panic!(
+            "{name}: the preview program does not validate:\n{}",
+            head.join("\n")
+        )
     })
 }
 
@@ -136,7 +154,11 @@ fn two_textures_use_their_own_ordinals() {
     connect(&mut graph, "b", "mix", "b");
     connect(&mut graph, "mix", "out", "base_color");
     let snippet = assert_validates("lerp(texture, texture) -> base_color", &graph);
-    assert!(snippet.contains("material_graph_sample(0u,") && snippet.contains("material_graph_sample(1u,"), "{snippet}");
+    assert!(
+        snippet.contains("material_graph_sample(0u,")
+            && snippet.contains("material_graph_sample(1u,"),
+        "{snippet}"
+    );
 }
 
 /// Every node that yields a value, with its inputs at their defaults, reaches the fragment output and
@@ -147,8 +169,17 @@ fn two_textures_use_their_own_ordinals() {
 #[test]
 fn every_value_node_validates_alone_on_a_pin_of_its_type() {
     let nodes = get_shader_nodes();
-    let output = nodes.iter().find(|meta| meta.name == "fragment_output").unwrap();
-    let pin_of = |ty: &str| output.params.iter().find(|param| param.param_type == ty).map(|p| p.name.clone());
+    let output = nodes
+        .iter()
+        .find(|meta| meta.name == "fragment_output")
+        .unwrap();
+    let pin_of = |ty: &str| {
+        output
+            .params
+            .iter()
+            .find(|param| param.param_type == ty)
+            .map(|p| p.name.clone())
+    };
     let mut failures = Vec::new();
     let mut uncovered = Vec::new();
     let mut tried = 0;
@@ -163,8 +194,14 @@ fn every_value_node_validates_alone_on_a_pin_of_its_type() {
         };
         let mut graph = with_output();
         let mut subject = node("n", &name);
-        for param in meta.params.iter().filter(|param| param.param_type == "TextureSrc") {
-            subject.properties.insert(param.name.to_string(), serde_json::json!("test.png"));
+        for param in meta
+            .params
+            .iter()
+            .filter(|param| param.param_type == "TextureSrc")
+        {
+            subject
+                .properties
+                .insert(param.name.to_string(), serde_json::json!("test.png"));
         }
         graph.add_node(subject);
         if let Some(pin) = pin_of(&return_type) {
@@ -173,7 +210,10 @@ fn every_value_node_validates_alone_on_a_pin_of_its_type() {
             // The first node that takes this type and returns what an output pin takes.
             let consumer = nodes.iter().find_map(|consumer| {
                 let pin = pin_of(&consumer.return_type.as_ref()?.type_string)?;
-                let param = consumer.params.iter().find(|param| param.param_type == return_type)?;
+                let param = consumer
+                    .params
+                    .iter()
+                    .find(|param| param.param_type == return_type)?;
                 (consumer.name != name && !consumer.name.contains("output"))
                     .then(|| (consumer.name.to_string(), param.name.clone(), pin))
             });
@@ -198,10 +238,22 @@ fn every_value_node_validates_alone_on_a_pin_of_its_type() {
         println!("  NOT COVERED {node}");
     }
     assert!(tried > 20, "the node list was not found ({tried})");
-    assert!(failures.is_empty(), "nodes whose preview program does not validate:\n{}", failures.join("\n"));
-    let mut uncovered_names: Vec<&str> = uncovered.iter().map(|n| n.split(' ').next().unwrap()).collect();
+    assert!(
+        failures.is_empty(),
+        "nodes whose preview program does not validate:\n{}",
+        failures.join("\n")
+    );
+    let mut uncovered_names: Vec<&str> = uncovered
+        .iter()
+        .map(|n| n.split(' ').next().unwrap())
+        .collect();
     uncovered_names.sort();
-    assert_eq!(uncovered_names, UNCOVERED, "the nodes the sweep cannot reach changed:\n{}", uncovered.join("\n"));
+    assert_eq!(
+        uncovered_names,
+        UNCOVERED,
+        "the nodes the sweep cannot reach changed:\n{}",
+        uncovered.join("\n")
+    );
 }
 
 /// Nodes the sweep cannot place on the output (no value, or no node takes their type). This list only shrinks.
@@ -239,16 +291,34 @@ fn neutral_defaults_apply_only_to_unset_inputs() {
     assert!(assert_validates("divide", &alone("divide", "roughness")).contains("(f32(1"));
     assert!(assert_validates("modulo", &alone("modulo", "roughness")).contains("(f32(1"));
     assert!(assert_validates("pow", &alone("pow", "roughness")).contains("pow((f32(0.0)), (f32(1"));
-    assert!(assert_validates("normalize", &alone("normalize", "normal")).contains("vec3<f32>(0.0, 0.0, 1.0)"));
+    assert!(assert_validates("normalize", &alone("normalize", "normal"))
+        .contains("vec3<f32>(0.0, 0.0, 1.0)"));
 
     // Set by the user, zero included: the value is the user's, never the neutral one.
     let mut graph = alone("divide", "roughness");
-    graph.nodes.get_mut("n").unwrap().properties.insert("b".into(), serde_json::json!(0.0));
-    let snippet = materials_component::graph_preview::compile_graph(&graph, Path::new(".")).unwrap().snippet;
-    assert!(snippet.contains("/ (f32(0"), "an explicit zero divisor was replaced: {snippet}");
+    graph
+        .nodes
+        .get_mut("n")
+        .unwrap()
+        .properties
+        .insert("b".into(), serde_json::json!(0.0));
+    let snippet = materials_component::graph_preview::compile_graph(&graph, Path::new("."))
+        .unwrap()
+        .snippet;
+    assert!(
+        snippet.contains("/ (f32(0"),
+        "an explicit zero divisor was replaced: {snippet}"
+    );
     // A text field's blank value is unset, not zero.
-    graph.nodes.get_mut("n").unwrap().properties.insert("b".into(), serde_json::json!(""));
-    let snippet = materials_component::graph_preview::compile_graph(&graph, Path::new(".")).unwrap().snippet;
+    graph
+        .nodes
+        .get_mut("n")
+        .unwrap()
+        .properties
+        .insert("b".into(), serde_json::json!(""));
+    let snippet = materials_component::graph_preview::compile_graph(&graph, Path::new("."))
+        .unwrap()
+        .snippet;
     assert!(snippet.contains("/ (f32(1"), "{snippet}");
 }
 

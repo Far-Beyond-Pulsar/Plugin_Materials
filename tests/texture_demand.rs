@@ -36,10 +36,14 @@ struct Gpu {
 /// (a failure under `PULSAR_REQUIRE_GPU=1`).
 fn gpu(bindless: bool) -> Option<Gpu> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-    let usable = adapter
-        .as_ref()
-        .filter(|adapter| !bindless || adapter.features().contains(helio_mats::BINDLESS_MATERIAL_FEATURES));
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let usable = adapter.as_ref().filter(|adapter| {
+        !bindless
+            || adapter
+                .features()
+                .contains(helio_mats::BINDLESS_MATERIAL_FEATURES)
+    });
     let Some(adapter) = usable else {
         assert!(
             !require_gpu(),
@@ -184,7 +188,14 @@ impl Gpu {
         }
         let identity_entries = helio_mats::create_identity_entries(device, view_refs.len().max(1));
         let graph_textures = helio_mats::create_empty_graph_textures(device);
-        binding.append_bind_group_entries(&mut entries, first, &view_refs, &sampler, &identity_entries, &graph_textures);
+        binding.append_bind_group_entries(
+            &mut entries,
+            first,
+            &view_refs,
+            &sampler,
+            &identity_entries,
+            &graph_textures,
+        );
         binding.append_demand_bind_group_entry(&mut entries, first, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -559,9 +570,20 @@ fn a_compute_stage_notes_levels_and_bounds_the_slot() {
         );
         eprintln!("  bindless={bindless}: {:?}", &words[..SLOTS]);
         // The table, and where the tiled read is compiled in (an expanded device) its tile request bitmap after it.
-        let tile_words = if bindless { 0 } else { pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS as usize };
-        assert_eq!(words.len(), SLOTS + tile_words, "the buffer is the table and the bitmap, no larger");
-        assert!(words[SLOTS..].iter().all(|word| *word == UNSEEN), "whole textures ask for no tiles");
+        let tile_words = if bindless {
+            0
+        } else {
+            pulsar_scenedb::gpu::tile_pool::TILE_REQUEST_WORDS as usize
+        };
+        assert_eq!(
+            words.len(),
+            SLOTS + tile_words,
+            "the buffer is the table and the bitmap, no larger"
+        );
+        assert!(
+            words[SLOTS..].iter().all(|word| *word == UNSEEN),
+            "whole textures ask for no tiles"
+        );
         assert_eq!(level(words[1]), 2);
         assert_eq!(level(words[2]), 2);
         assert_eq!(level(words[3]), -4);
@@ -610,7 +632,12 @@ fn a_compute_stages_points_take_turns() {
 "#,
         );
         for slot in 1..=3 {
-            assert_eq!(level(words[slot]), 1, "every point has a turn (a view of every {}th frame)", 1 << (slot - 1));
+            assert_eq!(
+                level(words[slot]),
+                1,
+                "every point has a turn (a view of every {}th frame)",
+                1 << (slot - 1)
+            );
         }
         assert_eq!(level(words[4]), 4);
         assert_eq!(words[5], UNSEEN);

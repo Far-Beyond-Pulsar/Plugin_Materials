@@ -311,9 +311,11 @@ impl Candidate {
             Self::SharedPlain => "frag_shared_plain",
             Self::GradOnly => "frag_grad_only",
             Self::GradientSquare => "frag_square",
-            Self::SharedNormal | Self::Gradient | Self::GradientInherit | Self::ClassesProject | Self::ClassesAlternative => {
-                "frag_shared"
-            }
+            Self::SharedNormal
+            | Self::Gradient
+            | Self::GradientInherit
+            | Self::ClassesProject
+            | Self::ClassesAlternative => "frag_shared",
         }
     }
 }
@@ -325,7 +327,10 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("a GPU");
     let needed = helio_mats::BINDLESS_MATERIAL_FEATURES | wgpu::Features::TIMESTAMP_QUERY;
-    assert!(adapter.features().contains(needed), "bindless and timestamps required");
+    assert!(
+        adapter.features().contains(needed),
+        "bindless and timestamps required"
+    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: needed,
         required_limits: adapter.limits(),
@@ -338,9 +343,20 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
         mode: helio_mats::MaterialBindingMode::BindingArray,
         max_textures: SLOTS,
     };
-    let global = SceneSampling { method: AnisotropyMethod::Global, project: 8, alternative: 2, anisotropic_demand: false };
-    let gradient = SceneSampling { method: AnisotropyMethod::Gradient, ..global };
-    let classes = SceneSampling { method: AnisotropyMethod::Classes, ..global };
+    let global = SceneSampling {
+        method: AnisotropyMethod::Global,
+        project: 8,
+        alternative: 2,
+        anisotropic_demand: false,
+    };
+    let gradient = SceneSampling {
+        method: AnisotropyMethod::Gradient,
+        ..global
+    };
+    let classes = SceneSampling {
+        method: AnisotropyMethod::Classes,
+        ..global
+    };
     let frag = wgpu::ShaderStages::FRAGMENT;
     let mut layout_entries = Vec::new();
     binding.append_layout_entries(&mut layout_entries, 0, frag);
@@ -384,9 +400,15 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     let stripped = helio_mats::without_texture_demand(&program);
     let program = binding.lower_scene_texture_table(&stripped);
     // What candidate 2 measures is the default project's read: no tiled code in it.
-    assert!(!program.contains("fn scene_tiled_footprint"), "the default program holds the tiled path");
+    assert!(
+        !program.contains("fn scene_tiled_footprint"),
+        "the default program holds the tiled path"
+    );
     let program_tiled = binding.lower_scene_texture_table_with(&global, true, &stripped);
-    assert!(program_tiled.contains("fn scene_tiled_footprint"), "the tiled path is not compiled in");
+    assert!(
+        program_tiled.contains("fn scene_tiled_footprint"),
+        "the tiled path is not compiled in"
+    );
     let program_of = |sampling: &SceneSampling, text: &str| {
         let text = text.to_string();
         let mut text = text;
@@ -394,7 +416,8 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
             text = text.replace(&format!("VID_{index}"), &format!("{vid}u"));
         }
         let text = text.replace("GENERATION_BITS", &format!("{GENERATION}u"));
-        binding.lower_scene_texture_table_sampled(sampling, &helio_mats::without_texture_demand(&text))
+        binding
+            .lower_scene_texture_table_sampled(sampling, &helio_mats::without_texture_demand(&text))
     };
     let make_module = |source: String| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -408,7 +431,10 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     // the hand-written samplers, whose bindings its second sampler takes).
     let module_gradient = make_module(program_of(&gradient, COMMON));
     let shared_only = COMMON.replace(SAMPLER_DECLARATIONS, "");
-    let shared_only = shared_only.split("// 3. The entry fetch, then the table read").next().unwrap();
+    let shared_only = shared_only
+        .split("// 3. The entry fetch, then the table read")
+        .next()
+        .unwrap();
     let module_classes = make_module(program_of(&classes, shared_only));
     let rgba = wgpu::TextureFormat::Rgba8Unorm;
     let depth_state = |write: bool, compare| {
@@ -447,7 +473,9 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
             let (module, layout) = match candidate {
                 Candidate::SharedTiled => (&module_tiled, &layout),
                 Candidate::Gradient | Candidate::GradientInherit => (&module_gradient, &layout),
-                Candidate::ClassesProject | Candidate::ClassesAlternative => (&module_classes, &layout_classes),
+                Candidate::ClassesProject | Candidate::ClassesAlternative => {
+                    (&module_classes, &layout_classes)
+                }
                 _ => (&module, &layout),
             };
             let vertex = || wgpu::VertexState {
@@ -475,7 +503,11 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
                 // shades every layer (the overdraw of a scene with no prepass to reuse).
                 depth_stencil: depth_state(
                     false,
-                    if shade_all { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Equal },
+                    if shade_all {
+                        wgpu::CompareFunction::Always
+                    } else {
+                        wgpu::CompareFunction::Equal
+                    },
                 ),
                 multisample: Default::default(),
                 multiview_mask: None,
@@ -488,7 +520,11 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
         device
             .create_texture(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -510,7 +546,11 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     let table_texture = |size: u32, levels: u32| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("table texture"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -546,11 +586,18 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
                     bytes_per_row: Some(side * 4),
                     rows_per_image: Some(side),
                 },
-                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
             );
         }
     }
-    let views: Vec<wgpu::TextureView> = textures.iter().map(|t| t.create_view(&Default::default())).collect();
+    let views: Vec<wgpu::TextureView> = textures
+        .iter()
+        .map(|t| t.create_view(&Default::default()))
+        .collect();
     let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
     let sampler_of = |anisotropy: u16| {
         device.create_sampler(&wgpu::SamplerDescriptor {
@@ -598,7 +645,14 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     let graph_textures = helio_mats::create_empty_graph_textures(&device);
     let make_group = |entries: &wgpu::Buffer| {
         let mut bind_entries = Vec::new();
-        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sampler, entries, &graph_textures);
+        binding.append_bind_group_entries(
+            &mut bind_entries,
+            0,
+            &view_refs,
+            &sampler,
+            entries,
+            &graph_textures,
+        );
         for (index, extra) in extra.iter().enumerate() {
             bind_entries.push(wgpu::BindGroupEntry {
                 binding: FIRST_EXTRA_SAMPLER + index as u32,
@@ -635,14 +689,25 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
     let alternative = sampler_of(2);
     let gradient_group = |entries: &wgpu::Buffer| {
         let mut bind_entries = Vec::new();
-        binding.append_bind_group_entries(&mut bind_entries, 0, &view_refs, &sixteen, entries, &graph_textures);
+        binding.append_bind_group_entries(
+            &mut bind_entries,
+            0,
+            &view_refs,
+            &sixteen,
+            entries,
+            &graph_textures,
+        );
         for (index, extra) in extra.iter().enumerate() {
             bind_entries.push(wgpu::BindGroupEntry {
                 binding: FIRST_EXTRA_SAMPLER + index as u32,
                 resource: wgpu::BindingResource::Sampler(extra),
             });
         }
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &table_layout, entries: &bind_entries })
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &table_layout,
+            entries: &bind_entries,
+        })
     };
     let classes_group = |entries: &wgpu::Buffer| {
         let mut bind_entries = Vec::new();
@@ -751,7 +816,9 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
         encoder.resolve_query_set(&queries, 0..2, &resolve, 0);
         encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, 16);
         queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let ticks: Vec<u64> = {
             let data = readback.slice(..).get_mapped_range().unwrap();
@@ -797,7 +864,11 @@ fn table_read_candidates() {
         let shared = results[1].1;
         eprintln!(
             "{layers} layer(s){} of {WIDTH}x{HEIGHT}, 4 table textures a pixel (GPU ms of the shading pass, mean of {ROUNDS} round medians of {FRAMES} frames)",
-            if shade_all { ", every layer shaded" } else { ", the visible one shaded (prepass, EQUAL)" }
+            if shade_all {
+                ", every layer shaded"
+            } else {
+                ", the visible one shaded (prepass, EQUAL)"
+            }
         );
         for (candidate, mean, spread) in &results {
             eprintln!(
@@ -810,12 +881,23 @@ fn table_read_candidates() {
             );
         }
         let (shared_plain, shared_normal) = (results[5].1, results[6].1);
-        for (index, label) in [(7, "gradient, class 3"), (8, "gradient, class 0"), (9, "classes, project sampler"), (10, "classes, alternative sampler"), (11, "explicit gradients only"), (12, "gradient arithmetic without the texture query")] {
+        for (index, label) in [
+            (7, "gradient, class 3"),
+            (8, "gradient, class 0"),
+            (9, "classes, project sampler"),
+            (10, "classes, alternative sampler"),
+            (11, "explicit gradients only"),
+            (12, "gradient arithmetic without the texture query"),
+        ] {
             eprintln!(
                 "  D2 {label}: over the shared read (the default, `global`): {:+.4} ms = {:+.2} % (GATE 5 %{})",
                 results[index].1 - shared,
                 (results[index].1 - shared) / shared * 100.0,
-                if (results[index].1 - shared) / shared * 100.0 > 5.0 { "; OVER THE GATE" } else { "" }
+                if (results[index].1 - shared) / shared * 100.0 > 5.0 {
+                    "; OVER THE GATE"
+                } else {
+                    ""
+                }
             );
         }
         eprintln!(
@@ -849,7 +931,11 @@ fn default_path() {
         let (today, shared) = (results[0].1, results[2].1);
         eprintln!(
             "{layers} layer(s){} of {WIDTH}x{HEIGHT}, 4 whole table textures a pixel (GPU ms of the shading pass, mean of {ROUNDS} round medians of {FRAMES} frames)",
-            if shade_all { ", every layer shaded" } else { ", the visible one shaded (prepass, EQUAL)" }
+            if shade_all {
+                ", every layer shaded"
+            } else {
+                ", the visible one shaded (prepass, EQUAL)"
+            }
         );
         for (candidate, mean, spread) in &results {
             eprintln!(

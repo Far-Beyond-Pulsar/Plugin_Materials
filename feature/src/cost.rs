@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture};
 use helio_core::graph::host;
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture};
 use helio_core::{
     CachedBindGroup, CommandRecorder, DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop,
     PassContext, PortReads, PrepareContext, RenderPass, RenderSize, Result as HelioResult,

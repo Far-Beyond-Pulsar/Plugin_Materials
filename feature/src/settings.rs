@@ -61,7 +61,10 @@ mod tests {
 
     #[test]
     fn host_defaults_are_the_shaders_defaults() {
-        assert_eq!(specular_aa(&SPECULAR_AA_SETTINGS.defaults()), SpecularAa::default());
+        assert_eq!(
+            specular_aa(&SPECULAR_AA_SETTINGS.defaults()),
+            SpecularAa::default()
+        );
         for (name, value) in SpecularAa::default().constants() {
             let declared = format!("override {name}: f32 = {:?};", value as f32);
             assert!(helio_mats::SPECULAR_AA.contains(&declared), "{declared}");
@@ -76,8 +79,8 @@ mod tests {
                 Kind::Number { max, .. } => Value::Number(max),
                 _ => panic!("`{}`: a kind this test does not vary", setting.key),
             };
-            let changed = SPECULAR_AA_SETTINGS
-                .resolve(|key| (key == setting.key).then(|| other.clone()));
+            let changed =
+                SPECULAR_AA_SETTINGS.resolve(|key| (key == setting.key).then(|| other.clone()));
             assert_ne!(
                 specular_aa(&changed),
                 SpecularAa::default(),
@@ -103,7 +106,8 @@ mod tests {
 pub static TEXTURE_FEEDBACK_SETTINGS: Group = Group {
     key: "texture_feedback",
     title: "Texture Feedback",
-    description: "How the renderer measures which mip of each texture the frame reads, for texture streaming",
+    description:
+        "How the renderer measures which mip of each texture the frame reads, for texture streaming",
     settings: &[
         toggle(
             "enabled",
@@ -198,7 +202,10 @@ pub fn texture_feedback_layout(settings: &Resolved) -> helio_mats::FeedbackLayou
     debug_assert!(std::ptr::eq(settings.group(), &TEXTURE_FEEDBACK_SETTINGS));
     helio_mats::FeedbackLayout::new(
         settings.bool("enabled"),
-        settings.text("resolution_divisor").parse().unwrap_or(helio_mats::feedback::DECIMATE),
+        settings
+            .text("resolution_divisor")
+            .parse()
+            .unwrap_or(helio_mats::feedback::DECIMATE),
     )
 }
 
@@ -235,12 +242,23 @@ mod feedback_tests {
     #[test]
     fn the_defaults_are_the_typed_defaults_and_the_constants() {
         let defaults = TEXTURE_FEEDBACK_SETTINGS.defaults();
-        assert_eq!(texture_feedback_layout(&defaults), helio_mats::FeedbackLayout::default());
-        assert_eq!(texture_feedback_config(&defaults), helio_mats::FeedbackConfig::default());
+        assert_eq!(
+            texture_feedback_layout(&defaults),
+            helio_mats::FeedbackLayout::default()
+        );
+        assert_eq!(
+            texture_feedback_config(&defaults),
+            helio_mats::FeedbackConfig::default()
+        );
         assert_eq!(texture_feedback_layout(&defaults).divisor, DECIMATE);
         let config = texture_feedback_config(&defaults);
         assert_eq!(
-            (config.period, config.share, config.depth_epsilon, config.depth_slope_scale),
+            (
+                config.period,
+                config.share,
+                config.depth_epsilon,
+                config.depth_slope_scale
+            ),
             (PERIOD, SHARE, DEPTH_EPSILON, DEPTH_SLOPE_SCALE)
         );
         // The host's ring (`engine_backend::...::DEMAND_RING`) is asserted equal to this
@@ -250,22 +268,45 @@ mod feedback_tests {
 
     #[test]
     fn every_dropdown_value_is_one_the_readers_take() {
-        let Kind::Choice(options) = TEXTURE_FEEDBACK_SETTINGS.setting("resolution_divisor").unwrap().kind else {
+        let Kind::Choice(options) = TEXTURE_FEEDBACK_SETTINGS
+            .setting("resolution_divisor")
+            .unwrap()
+            .kind
+        else {
             panic!("a dropdown");
         };
         let divisors: Vec<u32> = options
             .iter()
-            .map(|choice| texture_feedback_layout(&with("resolution_divisor", Value::Text(choice.value.into()))).divisor)
+            .map(|choice| {
+                texture_feedback_layout(&with(
+                    "resolution_divisor",
+                    Value::Text(choice.value.into()),
+                ))
+                .divisor
+            })
             .collect();
         assert_eq!(divisors, helio_mats::feedback::DIVISORS);
-        let Kind::Choice(options) = TEXTURE_FEEDBACK_SETTINGS.setting("sample_pattern").unwrap().kind else {
+        let Kind::Choice(options) = TEXTURE_FEEDBACK_SETTINGS
+            .setting("sample_pattern")
+            .unwrap()
+            .kind
+        else {
             panic!("a dropdown");
         };
         let patterns: Vec<_> = options
             .iter()
-            .map(|choice| texture_feedback_config(&with("sample_pattern", Value::Text(choice.value.into()))).pattern)
+            .map(|choice| {
+                texture_feedback_config(&with("sample_pattern", Value::Text(choice.value.into())))
+                    .pattern
+            })
             .collect();
-        assert_eq!(patterns, [helio_mats::SamplePattern::Bayer, helio_mats::SamplePattern::Raster]);
+        assert_eq!(
+            patterns,
+            [
+                helio_mats::SamplePattern::Bayer,
+                helio_mats::SamplePattern::Raster
+            ]
+        );
     }
 
     /// Every key reaches a reader, and changes what that reader returns and
@@ -299,7 +340,11 @@ mod feedback_tests {
             );
             // A key the graph is baked from rebuilds it; the others do not.
             let rebuilds = !base.same_graph(&changed);
-            assert_eq!(rebuilds, layout_moved, "`{}`: rebuild {rebuilds}", setting.key);
+            assert_eq!(
+                rebuilds, layout_moved,
+                "`{}`: rebuild {rebuilds}",
+                setting.key
+            );
             assert_eq!(
                 setting.applies == Applies::Rebuild,
                 layout_moved,

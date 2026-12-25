@@ -258,10 +258,16 @@ impl SceneSampling {
         match self.method {
             AnisotropyMethod::Global => String::new(),
             AnisotropyMethod::Gradient => {
-                format!("const SCENE_ANISOTROPY_PROJECT: f32 = {}.0;\n", self.project)
+                format!(
+                    "const SCENE_ANISOTROPY_PROJECT: f32 = {}.0;\n",
+                    self.project
+                )
             }
             AnisotropyMethod::Classes => {
-                format!("const SCENE_ANISOTROPY_ALTERNATIVE_MASK: u32 = {}u;\n", self.alternative_mask())
+                format!(
+                    "const SCENE_ANISOTROPY_ALTERNATIVE_MASK: u32 = {}u;\n",
+                    self.alternative_mask()
+                )
             }
         }
     }
@@ -303,7 +309,8 @@ mod tests {
     #[test]
     fn only_trilinear_filtering_can_limit_anisotropy() {
         for filter in ["bilinear", "nearest", "point", "linear"] {
-            let sampling = SceneSampling::from_values(Some(filter), Some(16), Some("gradient"), None);
+            let sampling =
+                SceneSampling::from_values(Some(filter), Some(16), Some("gradient"), None);
             assert_eq!(sampling.method, AnisotropyMethod::Global, "{filter}");
         }
         let sampling = SceneSampling::from_values(Some("TRILINEAR"), None, Some("Gradient"), None);
@@ -322,7 +329,11 @@ mod tests {
         let from = SceneSampling::from_values(None, Some(8), None, None);
         assert!(!from.anisotropic_demand);
         assert!(from.with_anisotropic_demand(true, None).anisotropic_demand);
-        assert!(!from.with_anisotropic_demand(true, Some("bilinear")).anisotropic_demand);
+        assert!(
+            !from
+                .with_anisotropic_demand(true, Some("bilinear"))
+                .anisotropic_demand
+        );
         assert!(!from.with_anisotropic_demand(false, None).anisotropic_demand);
     }
 
@@ -392,7 +403,15 @@ mod tests {
             alternative: 1,
             ..Default::default()
         };
-        assert_eq!(sampling.alternative_mask(), 0b000110, "1x and 2x are nearer 1x than 16x; 4x is level and keeps the project's");
-        assert_eq!(sampling.alternative_mask() & 1, 0, "class 0 is never the alternative");
+        assert_eq!(
+            sampling.alternative_mask(),
+            0b000110,
+            "1x and 2x are nearer 1x than 16x; 4x is level and keeps the project's"
+        );
+        assert_eq!(
+            sampling.alternative_mask() & 1,
+            0,
+            "class 0 is never the alternative"
+        );
     }
 }

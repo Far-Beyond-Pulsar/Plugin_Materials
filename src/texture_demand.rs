@@ -21,12 +21,10 @@ use std::any::Any;
 use std::sync::Arc;
 
 use engine_backend::scene::texture_demand_feedback::{
-    live_ids, DemandEncoding, TextureDemandFeedback, TileRegion,
+    DemandEncoding, TextureDemandFeedback, TileRegion, live_ids,
 };
 use engine_backend::subsystems::render::helio_renderer::RenderHostPart;
-use helio_core::{
-    SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
-};
+use helio_core::{SceneDerivation, SceneDerivationContext, SceneDerivationOutput};
 use helio_mats::TextureDemandPort;
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 
@@ -100,12 +98,19 @@ fn resolved() -> helio_settings_resolved::Resolved {
 /// compiled in) and the prefix of it the device's tile pool can have set (`table_words_in_use` page-table
 /// words, a bit each). `None` where there is no bitmap; a bitmap with no tiled texture yet is a region of 0 words (the id words still end
 /// at its offset, and nothing of it is copied or reset).
-fn tile_region(demand: &wgpu::Buffer, tile_words: u32, table_words_in_use: u32) -> Option<TileRegion> {
+fn tile_region(
+    demand: &wgpu::Buffer,
+    tile_words: u32,
+    table_words_in_use: u32,
+) -> Option<TileRegion> {
     if tile_words == 0 {
         return None;
     }
     let offset = demand.size().checked_sub(u64::from(tile_words) * 4)?;
-    Some(TileRegion { offset, words: table_words_in_use.div_ceil(32).min(tile_words) })
+    Some(TileRegion {
+        offset,
+        words: table_words_in_use.div_ceil(32).min(tile_words),
+    })
 }
 
 /// One renderer's part: its demand port.
@@ -239,7 +244,10 @@ impl SceneDerivation for TextureDemand {
         let _ = self.live.feedback.poll_and_submit(&self.mirror);
         // What the shading frames wanted of the tiled textures (the bitmap copy of a frame some frames ago):
         // the tile residency reads those tiles next.
-        let _ = self.live.feedback.poll_tile_requests_and_submit(&self.mirror);
+        let _ = self
+            .live
+            .feedback
+            .poll_tile_requests_and_submit(&self.mirror);
         let Some(demand) = self.live.port.buffer() else {
             return SceneDerivationOutput::default();
         };
@@ -248,8 +256,15 @@ impl SceneDerivation for TextureDemand {
             return SceneDerivationOutput::default();
         }
         let ids = live_ids(&self.mirror);
-        let tiles = tile_region(&demand, self.live.port.tile_words(), helio_component::texture_tiles::table_words_in_use(&self.mirror));
-        let recorded = self.live.feedback.record_with_tiles(ctx.device, encoder, &demand, ids, tiles);
+        let tiles = tile_region(
+            &demand,
+            self.live.port.tile_words(),
+            helio_component::texture_tiles::table_words_in_use(&self.mirror),
+        );
+        let recorded = self
+            .live
+            .feedback
+            .record_with_tiles(ctx.device, encoder, &demand, ids, tiles);
         if recorded {
             self.copied = measured;
         }
@@ -276,10 +291,17 @@ mod tests {
         let mut schema = engine_state::settings::NamespaceSchema::new("Texture Feedback", "test");
         for setting in materials_component::TEXTURE_FEEDBACK_SETTINGS.settings {
             let default = pulsar_settings::project::rendering::config_value(&setting.default);
-            schema = schema.setting(setting.key, engine_state::settings::SchemaEntry::new("", default));
+            schema = schema.setting(
+                setting.key,
+                engine_state::settings::SchemaEntry::new("", default),
+            );
         }
         config
-            .register(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key, schema)
+            .register(
+                NS_PROJECT,
+                materials_component::TEXTURE_FEEDBACK_SETTINGS.key,
+                schema,
+            )
             .expect("registers");
         config
     }
@@ -287,7 +309,11 @@ mod tests {
     fn resolved_from(config: &ConfigManager) -> helio_settings_resolved::Resolved {
         materials_component::TEXTURE_FEEDBACK_SETTINGS.resolve(|key| {
             config
-                .get(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key, key)
+                .get(
+                    NS_PROJECT,
+                    materials_component::TEXTURE_FEEDBACK_SETTINGS.key,
+                    key,
+                )
                 .ok()
                 .and_then(pulsar_settings::project::rendering::helio_value)
         })
@@ -314,15 +340,24 @@ mod tests {
             "the first frame reads the saved values"
         );
         for _ in 0..20_000 {
-            assert!(settings.poll(|| panic!("read the database on an idle frame")).is_none());
+            assert!(
+                settings
+                    .poll(|| panic!("read the database on an idle frame"))
+                    .is_none()
+            );
         }
         assert_eq!(settings.reads(), 1);
         config
-            .owner_handle(NS_PROJECT, materials_component::TEXTURE_FEEDBACK_SETTINGS.key)
+            .owner_handle(
+                NS_PROJECT,
+                materials_component::TEXTURE_FEEDBACK_SETTINGS.key,
+            )
             .expect("registered")
             .set("period_frames", 4.0_f64)
             .expect("set");
-        let changed = settings.poll(|| resolved_from(&config)).expect("a change is read");
+        let changed = settings
+            .poll(|| resolved_from(&config))
+            .expect("a change is read");
         assert_eq!(changed.config.period, 4);
         assert!(settings.poll(|| panic!("read twice")).is_none());
         assert_eq!(settings.reads(), 2);
@@ -346,7 +381,10 @@ mod tests {
         assert_eq!(port.config(), values.config);
         assert_eq!(live.ring_depth, Some(7));
         assert_eq!(live.feedback.ring_depth(), 7);
-        live.apply(FeedbackValues { ring_depth: 2, ..values });
+        live.apply(FeedbackValues {
+            ring_depth: 2,
+            ..values
+        });
         assert_eq!((live.ring_depth, live.feedback.ring_depth()), (Some(2), 2));
     }
 }

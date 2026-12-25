@@ -188,7 +188,10 @@ fn texture_asset_names_cannot_rewrite_shader_identifiers() {
         material_graph::compile_material_graph(&graph, &HashMap::from([("normal".into(), 1)]))
             .unwrap();
     assert!(source.contains("let normal = input.world_normal;"));
-    assert!(source.contains("material_graph_sample") && source.contains("material_graph_texture(material_graph_list, "));
+    assert!(
+        source.contains("material_graph_sample")
+            && source.contains("material_graph_texture(material_graph_list, ")
+    );
 }
 
 #[test]
@@ -208,7 +211,10 @@ fn overlapping_asset_names_are_not_replaced_inside_each_other() {
             !source.contains("folder/"),
             "corrupted texture expression: {source}"
         );
-        assert!(source.contains("material_graph_sample") && source.contains("material_graph_texture(material_graph_list, "));
+        assert!(
+            source.contains("material_graph_sample")
+                && source.contains("material_graph_texture(material_graph_list, ")
+        );
     }
 }
 
@@ -310,7 +316,10 @@ fn fixture_rgba() -> Vec<u8> {
     (0..16)
         .flat_map(|texel| {
             let [x, y, z] = normals[texel % 4];
-            [x, y, z].map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8).into_iter().chain([255])
+            [x, y, z]
+                .map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8)
+                .into_iter()
+                .chain([255])
         })
         .collect()
 }
@@ -353,7 +362,11 @@ impl Gpu {
             ..Default::default()
         }))
         .unwrap();
-        Self { device, queue, has_bc }
+        Self {
+            device,
+            queue,
+            has_bc,
+        }
     }
 
     fn render(&self, graph: &GraphDescription, slot: u32, bindless: bool) -> Vec<[f32; 4]> {
@@ -371,20 +384,31 @@ impl Gpu {
     }
 
     /// `graph` seen from `eye` (the probe's plane is y = 0, its UV its x and z).
-    fn render_from(&self, graph: &GraphDescription, slot: u32, bindless: bool, eye: [f32; 3]) -> Vec<[f32; 4]> {
+    fn render_from(
+        &self,
+        graph: &GraphDescription,
+        slot: u32,
+        bindless: bool,
+        eye: [f32; 3],
+    ) -> Vec<[f32; 4]> {
         self.render_inner(graph, slot, bindless, false, None, eye)
     }
 
     /// `graph` drawn with `test.png` bound to the 4 x 4 unit-normal fixture
     /// ([`fixture_normals`]) in `form`: as BC5 the texture's entry says
     /// "normal from two channels", as every other form it is plain.
-    fn render_normals(&self, graph: &GraphDescription, bindless: bool, form: NormalForm) -> Vec<[f32; 4]> {
+    fn render_normals(
+        &self,
+        graph: &GraphDescription,
+        bindless: bool,
+        form: NormalForm,
+    ) -> Vec<[f32; 4]> {
         self.render_inner(graph, 1, bindless, false, Some(form), [0.0; 3])
     }
 
     /// The fixture's texture in `form`, every level.
     fn normal_fixture(&self, form: NormalForm) -> wgpu::Texture {
-        use helio_component::cooked_texture::{cook_as, CookFormat, TextureUse};
+        use helio_component::cooked_texture::{CookFormat, TextureUse, cook_as};
         use wgpu::util::DeviceExt;
         let format = match form {
             NormalForm::Rgba8 => CookFormat::Rgba8,
@@ -397,7 +421,11 @@ impl Gpu {
             &self.queue,
             &wgpu::TextureDescriptor {
                 label: Some("normal map fixture"),
-                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: cooked.mip_count(),
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -449,7 +477,11 @@ impl Gpu {
         let device = &self.device;
         let mut layout_entries = Vec::new();
         binding_config.append_layout_entries(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
-        binding_config.append_demand_layout_entry(&mut layout_entries, 2, wgpu::ShaderStages::FRAGMENT);
+        binding_config.append_demand_layout_entry(
+            &mut layout_entries,
+            2,
+            wgpu::ShaderStages::FRAGMENT,
+        );
         let textures_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &layout_entries,
@@ -550,7 +582,11 @@ impl Gpu {
         if let Some(form) = normals {
             let white = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("white"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -562,7 +598,11 @@ impl Gpu {
             self.queue.write_texture(
                 white.as_image_copy(),
                 &[255; 4],
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
                 white.size(),
             );
             views.push(white.create_view(&Default::default()));
@@ -575,9 +615,15 @@ impl Gpu {
         if normals == Some(NormalForm::Bc5) {
             // What the owner writes when it binds a BC5 normal map: mode 1 in the entry of
             // id 1 (physical slot 1, generation 0: the handle is 1).
-            use pulsar_scenedb::gpu::texture_entry::{TextureEntry, MODE_NORMAL_RG};
-            let entry = TextureEntry { physical: 1, mode: MODE_NORMAL_RG, ..Default::default() }.pack();
-            self.queue.write_buffer(&identity_entries, 8, bytemuck::cast_slice(&entry));
+            use pulsar_scenedb::gpu::texture_entry::{MODE_NORMAL_RG, TextureEntry};
+            let entry = TextureEntry {
+                physical: 1,
+                mode: MODE_NORMAL_RG,
+                ..Default::default()
+            }
+            .pack();
+            self.queue
+                .write_buffer(&identity_entries, 8, bytemuck::cast_slice(&entry));
         }
         let mut list = graph_texture_list(graph, slot);
         list.resize(list.len().max(1), 0);
@@ -589,7 +635,14 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
-        binding_config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &identity_entries, &graph_textures);
+        binding_config.append_bind_group_entries(
+            &mut entries,
+            2,
+            &view_refs,
+            &sampler,
+            &identity_entries,
+            &graph_textures,
+        );
         let demand = helio_mats::create_demand_buffer(&device, 2);
         binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -774,11 +827,17 @@ fn parallax_graph(depth: f64) -> GraphDescription {
     graph.add_node(node("output", "fragment_output"));
     graph.add_node(node("uv", "frag_uv"));
     let mut height = node("height", "parallax_occlusion_uv");
-    height.properties.insert("texture".into(), serde_json::json!("test.png"));
-    height.properties.insert("depth".into(), serde_json::json!(depth));
+    height
+        .properties
+        .insert("texture".into(), serde_json::json!("test.png"));
+    height
+        .properties
+        .insert("depth".into(), serde_json::json!(depth));
     graph.add_node(height);
     let mut albedo = node("albedo", "sample_texture");
-    albedo.properties.insert("texture".into(), serde_json::json!("second.png"));
+    albedo
+        .properties
+        .insert("texture".into(), serde_json::json!("second.png"));
     graph.add_node(albedo);
     connect(&mut graph, "uv", "height", "uv");
     connect(&mut graph, "height", "albedo", "uv");
@@ -794,35 +853,74 @@ fn parallax_graph(depth: f64) -> GraphDescription {
 fn a_parallax_program_validates_in_every_stage_form() {
     let registry = helio_mats::RadiantTemplateRegistry::new();
     let template = registry.get(helio_mats::MATERIAL_CLASS_DEFAULT).unwrap();
-    let expanded = helio_mats::MaterialBindingConfig { mode: helio_mats::MaterialBindingMode::Expanded, max_textures: 2 };
-    let plain = template.compose(PROBE, &adapted(&texture_graph(1.0, None, false), 0), expanded, &[]);
-    assert!(!plain.contains("fn material_parallax_uv("), "only a graph that reads a relief carries the march");
+    let expanded = helio_mats::MaterialBindingConfig {
+        mode: helio_mats::MaterialBindingMode::Expanded,
+        max_textures: 2,
+    };
+    let plain = template.compose(
+        PROBE,
+        &adapted(&texture_graph(1.0, None, false), 0),
+        expanded,
+        &[],
+    );
+    assert!(
+        !plain.contains("fn material_parallax_uv("),
+        "only a graph that reads a relief carries the march"
+    );
     // The blended node: two height maps (`test.png` to `second.png`), half way.
     let mut blended = parallax_graph(0.1);
     let mut height = node("height", "parallax_occlusion_blend_uv");
     height.properties = blended.nodes["height"].properties.clone();
-    height.properties.insert("texture_b".into(), serde_json::json!("second.png"));
-    height.properties.insert("blend".into(), serde_json::json!(0.5));
+    height
+        .properties
+        .insert("texture_b".into(), serde_json::json!("second.png"));
+    height
+        .properties
+        .insert("blend".into(), serde_json::json!(0.5));
     blended.nodes.insert("height".into(), height);
     // The probe with the gradients a compute stage sets (`//!use material_gradients`).
-    let probe = PROBE.replace("//!use frame_surface", "//!use frame_surface\n//!use material_gradients");
+    let probe = PROBE.replace(
+        "//!use frame_surface",
+        "//!use frame_surface\n//!use material_gradients",
+    );
     let validate = |label: &str, text: &str| {
         let text = helio_core::shader::resolve(text);
         let module = wgpu::naga::front::wgsl::parse_str(&text)
             .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(&text)));
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
     };
     for (mode, bindless) in [
         (helio_mats::MaterialBindingMode::Expanded, false),
         (helio_mats::MaterialBindingMode::BindingArray, true),
     ] {
-        let binding = helio_mats::MaterialBindingConfig { mode, max_textures: 2 };
-        for (graph, call) in [(parallax_graph(0.1), "material_parallax_uv(material_graph_texture("), (blended.clone(), "material_parallax_blend_uv(material_graph_texture(")] {
+        let binding = helio_mats::MaterialBindingConfig {
+            mode,
+            max_textures: 2,
+        };
+        for (graph, call) in [
+            (
+                parallax_graph(0.1),
+                "material_parallax_uv(material_graph_texture(",
+            ),
+            (
+                blended.clone(),
+                "material_parallax_blend_uv(material_graph_texture(",
+            ),
+        ] {
             let source = template.compose(&probe, &adapted(&graph, 0), binding, &[]);
-            assert!(source.contains("const MATERIAL_PARALLAX_STEPS: f32 = "), "{source}");
-            assert!(source.contains(call), "the height maps are routed: {source}");
+            assert!(
+                source.contains("const MATERIAL_PARALLAX_STEPS: f32 = "),
+                "{source}"
+            );
+            assert!(
+                source.contains(call),
+                "the height maps are routed: {source}"
+            );
             let lowered = helio_mats::shader::explicit_gradients(&source, bindless);
             assert!(lowered.contains("let dx = material_duv_dx;"));
             validate(&format!("raster {mode:?} {call}"), &source);
@@ -849,9 +947,16 @@ fn parallax_suite(bindless: bool) {
         close(*a, *b);
     }
     let relief = gpu.render_from(&parallax_graph(1.0), 1, bindless, eye);
-    assert!(relief.iter().all(|p| p.iter().all(|c| c.is_finite())), "{relief:?}");
     assert!(
-        plain.iter().zip(&relief).take(4).any(|(a, b)| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 0.02)),
+        relief.iter().all(|p| p.iter().all(|c| c.is_finite())),
+        "{relief:?}"
+    );
+    assert!(
+        plain
+            .iter()
+            .zip(&relief)
+            .take(4)
+            .any(|(a, b)| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 0.02)),
         "the relief moves what the surface shows: plain {plain:?}, relief {relief:?}"
     );
 }
@@ -924,7 +1029,10 @@ fn a_normal_map_graph_compiles_with_its_helper_and_feeds_the_normal_pin() {
     assert!(source.contains("material_graph_normal_map("), "{source}");
     assert!(!source.contains("fn material_graph_normal_map"), "{source}");
     // The mesh's frame and the specular anti-aliasing reach the graph body.
-    assert!(source.contains("material_graph_tangent = input.world_tangent;"), "{source}");
+    assert!(
+        source.contains("material_graph_tangent = input.world_tangent;"),
+        "{source}"
+    );
     assert!(source.contains("specular_aa_roughness("), "{source}");
     // No derivative is left in it: it reads the same in every stage.
     assert!(!source.contains("dpdx("), "{source}");
@@ -977,7 +1085,10 @@ fn a_normal_map_tilts_toward_the_axes_its_texels_name_on_the_gpu() {
 fn angle_degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
     let length = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    (dot / (length(a) * length(b))).clamp(-1.0, 1.0).acos().to_degrees()
+    (dot / (length(a) * length(b)))
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees()
 }
 
 /// The most a BC7 or BC5 cook of the 4 x 4 fixture may bend a normal away from its uncompressed
@@ -1019,7 +1130,10 @@ fn normal_forms_suite(bindless: bool) {
         measured[0] = measured[0].max(error_bc7);
         measured[1] = measured[1].max(error_bc5);
         // The same tilt: the angle from the geometric normal agrees with the reference's.
-        for (name, got, tolerance) in [("bc7", a, BC7_NORMAL_TOLERANCE_DEGREES), ("bc5", b, BC5_NORMAL_TOLERANCE_DEGREES)] {
+        for (name, got, tolerance) in [
+            ("bc7", a, BC7_NORMAL_TOLERANCE_DEGREES),
+            ("bc5", b, BC5_NORMAL_TOLERANCE_DEGREES),
+        ] {
             let (tilt, wanted) = (angle_degrees(got, geometric), angle_degrees(r, geometric));
             assert!(
                 (tilt - wanted).abs() < tolerance,
@@ -1213,7 +1327,14 @@ fn gpu_a_graph_samples_more_textures_than_the_row_has_roles() {
         graph.add_node(texture);
         connect(graph, "uv", id, "uv");
     };
-    for (id, asset) in [("t0", "a0"), ("t1", "a1"), ("t2", "a2"), ("t3", "a3"), ("t4", "a4"), ("t5", "a5")] {
+    for (id, asset) in [
+        ("t0", "a0"),
+        ("t1", "a1"),
+        ("t2", "a2"),
+        ("t3", "a3"),
+        ("t4", "a4"),
+        ("t5", "a5"),
+    ] {
         sample(&mut graph, id, asset);
     }
     // Last in the graph's order: past every role the row has.
@@ -1237,7 +1358,9 @@ fn gpu_a_graph_samples_more_textures_than_the_row_has_roles() {
     let source = adapted(&graph, 0);
     for ordinal in 0..7 {
         assert!(
-            source.contains(&format!("material_graph_texture(material_graph_list, {ordinal}u)")),
+            source.contains(&format!(
+                "material_graph_texture(material_graph_list, {ordinal}u)"
+            )),
             "texture {ordinal}: {source}"
         );
     }
@@ -1247,7 +1370,10 @@ fn gpu_a_graph_samples_more_textures_than_the_row_has_roles() {
     let red = gpu.render(&graph, 1, false)[12];
     assert!(red[0] > 0.99 && red[1] < 0.01, "{red:?}");
     let grey = gpu.render(&graph, 0, false)[12];
-    assert!((grey[0] - grey[1]).abs() < 0.01 && grey[0] > 0.1 && grey[0] < 0.3, "{grey:?}");
+    assert!(
+        (grey[0] - grey[1]).abs() < 0.01 && grey[0] > 0.1 && grey[0] < 0.3,
+        "{grey:?}"
+    );
 }
 
 /// A node's inputs given as constants, its result on the output's `roughness` (row 1 of the probe,
@@ -1257,7 +1383,9 @@ fn roughness_of(gpu: &Gpu, kind: &str, inputs: &[(&str, f64)]) -> f32 {
     graph.add_node(node("output", "fragment_output"));
     let mut subject = node("subject", kind);
     for (pin, value) in inputs {
-        subject.properties.insert((*pin).into(), serde_json::json!(value));
+        subject
+            .properties
+            .insert((*pin).into(), serde_json::json!(value));
     }
     graph.add_node(subject);
     connect(&mut graph, "subject", "output", "roughness");
@@ -1275,23 +1403,41 @@ fn gpu_surface_nodes_detail_gloss_and_instance_variation() {
         let mut graph = GraphDescription::new("gloss");
         graph.add_node(node("output", "fragment_output"));
         let mut subject = node("subject", "grazing_gloss");
-        subject.properties.insert("roughness".into(), serde_json::json!(0.8));
-        subject.properties.insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
+        subject
+            .properties
+            .insert("roughness".into(), serde_json::json!(0.8));
+        subject
+            .properties
+            .insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
         subject.properties.insert("view".into(), view);
-        subject.properties.insert("amount".into(), serde_json::json!(0.5));
+        subject
+            .properties
+            .insert("amount".into(), serde_json::json!(0.5));
         graph.add_node(subject);
         connect(&mut graph, "subject", "output", "roughness");
         gpu.render(&graph, 0, false)[4][1]
     };
-    assert!((gloss(serde_json::json!([1.0, 0.0, 0.0])) - 0.4).abs() < 0.01, "edge-on view");
-    assert!((gloss(serde_json::json!([0.0, 1.0, 0.0])) - 0.8).abs() < 0.01, "face-on view");
+    assert!(
+        (gloss(serde_json::json!([1.0, 0.0, 0.0])) - 0.4).abs() < 0.01,
+        "edge-on view"
+    );
+    assert!(
+        (gloss(serde_json::json!([0.0, 1.0, 0.0])) - 0.8).abs() < 0.01,
+        "face-on view"
+    );
 
     let mut graph = GraphDescription::new("detail");
     graph.add_node(node("output", "fragment_output"));
     let mut subject = node("subject", "detail_normal");
-    subject.properties.insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
-    subject.properties.insert("overlay".into(), serde_json::json!([1.0, 0.5, 0.5, 1.0]));
-    subject.properties.insert("strength".into(), serde_json::json!(1.0));
+    subject
+        .properties
+        .insert("normal".into(), serde_json::json!([0.0, 1.0, 0.0]));
+    subject
+        .properties
+        .insert("overlay".into(), serde_json::json!([1.0, 0.5, 0.5, 1.0]));
+    subject
+        .properties
+        .insert("strength".into(), serde_json::json!(1.0));
     graph.add_node(subject);
     connect(&mut graph, "subject", "output", "normal");
     let half = std::f32::consts::FRAC_1_SQRT_2;
@@ -1300,8 +1446,12 @@ fn gpu_surface_nodes_detail_gloss_and_instance_variation() {
     let mut graph = GraphDescription::new("instance");
     graph.add_node(node("output", "fragment_output"));
     let mut subject = node("subject", "instance_color");
-    subject.properties.insert("color".into(), serde_json::json!([0.2, 0.4, 0.6, 1.0]));
-    subject.properties.insert("amount".into(), serde_json::json!(0.5));
+    subject
+        .properties
+        .insert("color".into(), serde_json::json!([0.2, 0.4, 0.6, 1.0]));
+    subject
+        .properties
+        .insert("amount".into(), serde_json::json!(0.5));
     graph.add_node(subject);
     connect(&mut graph, "subject", "output", "base_color");
     close(gpu.render(&graph, 0, false)[0], [0.2, 0.4, 0.6, 1.0]);
@@ -1337,7 +1487,13 @@ fn gpu_lerp_and_smoothstep_evaluate_constant_arguments() {
     assert!((roughness_of(&gpu, "lerp", &[("a", 0.2), ("b", 0.8)]) - 0.2).abs() < 0.006);
     // An unconnected bare node is valid (it clamps to the minimum roughness).
     assert!((roughness_of(&gpu, "lerp", &[]) - 0.045).abs() < 0.006);
-    let smooth = |x: f64| roughness_of(&gpu, "smoothstep", &[("edge0", 0.0), ("edge1", 1.0), ("x", x)]);
+    let smooth = |x: f64| {
+        roughness_of(
+            &gpu,
+            "smoothstep",
+            &[("edge0", 0.0), ("edge1", 1.0), ("x", x)],
+        )
+    };
     assert!((smooth(0.5) - 0.5).abs() < 0.006);
     assert!((smooth(0.25) - 0.15625).abs() < 0.006);
     assert!((roughness_of(&gpu, "smoothstep", &[]) - 0.045).abs() < 0.006);
@@ -1377,7 +1533,10 @@ fn the_camera_and_object_inputs_come_from_the_material_input() {
     connect(&mut graph, "add", "widen", "input");
     connect(&mut graph, "widen", "output", "emissive_color");
     let source = adapted(&graph, 0);
-    assert!(source.contains("let camera_pos = input.view_position;"), "{source}");
+    assert!(
+        source.contains("let camera_pos = input.view_position;"),
+        "{source}"
+    );
     assert!(!source.contains("uniforms"), "{source}");
 }
 
@@ -1390,8 +1549,13 @@ fn gpu_rotator_turns_the_uv_about_its_centre() {
     graph.add_node(node("output", "fragment_output"));
     graph.add_node(node("uv", "frag_uv"));
     let mut rotator = node("rotator", "rotator");
-    rotator.properties.insert("center".into(), serde_json::json!([0.0, 0.0]));
-    rotator.properties.insert("angle".into(), serde_json::json!(std::f64::consts::FRAC_PI_2));
+    rotator
+        .properties
+        .insert("center".into(), serde_json::json!([0.0, 0.0]));
+    rotator.properties.insert(
+        "angle".into(),
+        serde_json::json!(std::f64::consts::FRAC_PI_2),
+    );
     graph.add_node(rotator);
     graph.add_node(node("widen", "vec2_to_vec4"));
     connect(&mut graph, "uv", "rotator", "uv");

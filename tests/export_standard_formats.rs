@@ -8,12 +8,12 @@ use meshes_plugin as _;
 
 use std::path::Path;
 
-use asset_export::{export_to, exporter_by_id, exporters_for, Overwrite};
-use asset_import::{importer_for, OptionValues, Previous};
+use asset_export::{Overwrite, export_to, exporter_by_id, exporters_for};
+use asset_import::{OptionValues, Previous, importer_for};
 use helio_mats::asset::SHADER_GRAPH_FILE;
 use meshes_component::mesh_cache::{
-    content_id_for_bytes, encode_asset, MeshAssetSettings, MeshAssetUpload, MeshLocalBounds,
-    MeshMaterialSlot, MeshSection,
+    MeshAssetSettings, MeshAssetUpload, MeshLocalBounds, MeshMaterialSlot, MeshSection,
+    content_id_for_bytes, encode_asset,
 };
 use meshes_plugin::helio_mesh_api::{MeshUpload, PackedVertex};
 use plugin_editor_api::SourceImageRole;

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use gpui::*;
 use graphy::GraphDescription;
-use serde_json::{json, Map, Value};
 use graphy_gpui::RemotePresence;
+use serde_json::{json, Map, Value};
 use ui::collab::{Peer, SharedModel};
 
 use super::panel::ShaderEditorPanel;
@@ -18,7 +18,12 @@ use crate::io::save_load::GRAPH_SAVE_FILE_NAME;
 pub(crate) const SHARED_FIELDS: &[&str] = &["main_graph/**", "shader_metadata/**"];
 
 impl SharedModel for ShaderEditorPanel {
-    fn shared_activity(&mut self, peers: Vec<(Peer, String)>, _window: &mut Window, cx: &mut Context<Self>) {
+    fn shared_activity(
+        &mut self,
+        peers: Vec<(Peer, String)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let peers = peers
             .into_iter()
             .filter_map(|(peer, what)| {
@@ -29,7 +34,8 @@ impl SharedModel for ShaderEditorPanel {
                 })
             })
             .collect();
-        self.canvas.update(cx, |canvas, cx| canvas.set_peers(peers, cx));
+        self.canvas
+            .update(cx, |canvas, cx| canvas.set_peers(peers, cx));
     }
 
     fn shared_file(&self, _cx: &App) -> Option<PathBuf> {
@@ -181,10 +187,7 @@ fn graph_to_model(graph: &GraphDescription) -> Option<Value> {
     for c in &graph.connections {
         // One string: a connection is never half one and half another.
         let text = serde_json::to_string(c).ok()?;
-        connections.insert(
-            c.slot_key(),
-            Value::String(text),
-        );
+        connections.insert(c.slot_key(), Value::String(text));
     }
     model
         .as_object_mut()?
@@ -203,7 +206,12 @@ fn graph_from_model(model: &Value, current: &GraphDescription) -> GraphDescripti
     }
 
     graph.nodes.clear();
-    for (id, node) in model.get("nodes").and_then(Value::as_object).into_iter().flatten() {
+    for (id, node) in model
+        .get("nodes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
         // A node without its id was removed while a field of it was written.
         if node.get("id").is_none() {
             continue;
@@ -225,9 +233,7 @@ fn graph_from_model(model: &Value, current: &GraphDescription) -> GraphDescripti
     let mut texts: Vec<Value> = current
         .connections
         .iter()
-        .filter_map(|c| {
-            wires.remove(&c.slot_key())
-        })
+        .filter_map(|c| wires.remove(&c.slot_key()))
         .collect();
     texts.extend(wires.into_iter().map(|(_, text)| text));
     graph.connections = texts

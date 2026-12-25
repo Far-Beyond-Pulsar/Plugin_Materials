@@ -124,7 +124,9 @@ impl Primitive {
     fn lowered(&self, max_textures: usize) -> String {
         let mut switch = format!("{}switch slot {{\n", self.prelude);
         for index in 0..max_textures {
-            let read = self.case.replace("{texture}", &format!("scene_texture_{index}"));
+            let read = self
+                .case
+                .replace("{texture}", &format!("scene_texture_{index}"));
             switch.push_str(&format!("        case {index}u: {{ {read} }}\n"));
         }
         switch.push_str(&format!("        default: {{ {} }}\n    }}", self.fallback));
@@ -140,27 +142,34 @@ impl Primitive {
 fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<String>) {
     let source = match sampling.method {
         AnisotropyMethod::Global => return,
-        AnisotropyMethod::Gradient => include_str!("../shaders/scene_texture_anisotropy_gradient.wgsl"),
-        AnisotropyMethod::Classes => include_str!("../shaders/scene_texture_anisotropy_classes.wgsl"),
+        AnisotropyMethod::Gradient => {
+            include_str!("../shaders/scene_texture_anisotropy_gradient.wgsl")
+        }
+        AnisotropyMethod::Classes => {
+            include_str!("../shaders/scene_texture_anisotropy_classes.wgsl")
+        }
     };
     if !text.contains("fn scene_texture_entry(") {
         return;
     }
-    const CALLS: [(&str, &str); 1] = [
-        (
-            "scene_texture_slot_read_grad(entry.physical, uv, dx, dy)",
-            "scene_texture_aniso_read_grad(entry, uv, dx, dy)",
-        ),
-    ];
+    const CALLS: [(&str, &str); 1] = [(
+        "scene_texture_slot_read_grad(entry.physical, uv, dx, dy)",
+        "scene_texture_aniso_read_grad(entry, uv, dx, dy)",
+    )];
     for (call, replacement) in CALLS {
         if text.contains(call) {
             *text = text.replace(call, replacement);
         } else {
-            missing.push(format!("`{call}` (a read of the table the {} method routes)", sampling.method.word()));
+            missing.push(format!(
+                "`{call}` (a read of the table the {} method routes)",
+                sampling.method.word()
+            ));
         }
     }
-    text.push_str("
-");
+    text.push_str(
+        "
+",
+    );
     text.push_str(&sampling.constants());
     text.push_str(source);
 }
@@ -187,13 +196,17 @@ fn tiled_reads(text: &mut String, missing: &mut Vec<String>) {
     if !text.contains("fn scene_texture_entry(") {
         return;
     }
-    let (Some(begin), Some(end)) = (text.find(TILED_HOOKS_BEGIN), text.find(TILED_HOOKS_END)) else {
+    let (Some(begin), Some(end)) = (text.find(TILED_HOOKS_BEGIN), text.find(TILED_HOOKS_END))
+    else {
         missing.push(format!("`{TILED_HOOKS_BEGIN}` and `{TILED_HOOKS_END}` (the tiled path's hooks in the table's snippet)"));
         return;
     };
     // The layout's numbers are SceneDB's, generated; the read is this crate's.
-    let tiled = format!("{}
-{SCENE_TEXTURE_TILED}", pulsar_scenedb::gpu::tile_pool::wgsl_constants());
+    let tiled = format!(
+        "{}
+{SCENE_TEXTURE_TILED}",
+        pulsar_scenedb::gpu::tile_pool::wgsl_constants()
+    );
     text.replace_range(begin..end + TILED_HOOKS_END.len(), &tiled);
 }
 
@@ -231,7 +244,12 @@ impl MaterialBindingConfig {
     }
 
     /// [`Self::lower_scene_texture_table_sampled`] with the tiled path in (`tiled`) or out.
-    pub fn lower_scene_texture_table_with(self, sampling: &SceneSampling, tiled: bool, src: &str) -> String {
+    pub fn lower_scene_texture_table_with(
+        self,
+        sampling: &SceneSampling,
+        tiled: bool,
+        src: &str,
+    ) -> String {
         self.try_lower_scene_texture_table_with(sampling, tiled, src)
             .unwrap_or_else(|error| panic!("{error}"))
     }
@@ -241,7 +259,9 @@ impl MaterialBindingConfig {
     pub fn try_lower_scene_texture_table(self, src: &str) -> Result<String, ShaderPatternError> {
         // Only a source that holds the table's read has a method to follow: the settings are
         // not read for the many programs that never name it.
-        let sampling = if src.contains(SCENE_TEXTURE_TABLE_SNIPPET.marker) || src.contains("fn scene_texture_entry(") {
+        let sampling = if src.contains(SCENE_TEXTURE_TABLE_SNIPPET.marker)
+            || src.contains("fn scene_texture_entry(")
+        {
             SceneSampling::current()
         } else {
             SceneSampling::default()
@@ -314,12 +334,23 @@ impl MaterialBindingConfig {
                 if out.contains(primitive.statement) {
                     out = out.replace(primitive.statement, &primitive.lowered(self.max_textures));
                 } else {
-                    missing.push(format!("`{}` (in `{}`)", primitive.statement, primitive.function));
+                    missing.push(format!(
+                        "`{}` (in `{}`)",
+                        primitive.statement, primitive.function
+                    ));
                 }
             }
             for line in out.lines() {
-                if line.split("//").next().unwrap_or("").contains("scene_textures[") {
-                    missing.push(format!("a read of the table by other text: `{}`", line.trim()));
+                if line
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .contains("scene_textures[")
+                {
+                    missing.push(format!(
+                        "a read of the table by other text: `{}`",
+                        line.trim()
+                    ));
                 }
             }
         }
@@ -360,9 +391,14 @@ impl MaterialBindingConfig {
         let mut s = String::new();
         match name.trim() {
             "scene_texture_table" => {
-                s.push_str(&format!("@group({group}) @binding({first}) var scene_sampler: sampler;\n"));
+                s.push_str(&format!(
+                    "@group({group}) @binding({first}) var scene_sampler: sampler;\n"
+                ));
                 if sampling.extra_samplers() == 1 {
-                    s.push_str(&format!("@group({group}) @binding({}) var scene_sampler_alt: sampler;\n", first + 1));
+                    s.push_str(&format!(
+                        "@group({group}) @binding({}) var scene_sampler_alt: sampler;\n",
+                        first + 1
+                    ));
                 }
                 let textures = self.textures_binding_sampled(sampling, first);
                 match self.mode {
@@ -380,7 +416,10 @@ impl MaterialBindingConfig {
                         }
                     }
                 }
-                s.push_str(&format!("const SCENE_TEXTURE_CAPACITY: u32 = {}u;\n", self.max_textures));
+                s.push_str(&format!(
+                    "const SCENE_TEXTURE_CAPACITY: u32 = {}u;\n",
+                    self.max_textures
+                ));
                 s.push_str(&format!(
                     "@group({group}) @binding({}) var<storage, read> scene_texture_entries: array<vec2<u32>>;\n",
                     self.entries_binding_sampled(sampling, first)
@@ -393,10 +432,15 @@ impl MaterialBindingConfig {
                 // The handle and entry layout is SceneDB's: generated, never retyped.
                 s.push_str(&pulsar_scenedb::gpu::texture_entry::wgsl_constants());
             }
-            "texture_demand" => s.push_str(&demand(group, first + self.binding_count_sampled(sampling))),
+            "texture_demand" => {
+                s.push_str(&demand(group, first + self.binding_count_sampled(sampling)))
+            }
             "texture_demand_at" => s.push_str(&demand(group, first)),
             "texture_feedback" => {
-                s.push_str(&params(group, first + self.binding_count_sampled(sampling) + 2));
+                s.push_str(&params(
+                    group,
+                    first + self.binding_count_sampled(sampling) + 2,
+                ));
                 s.push_str(&format!(
                     "@group({group}) @binding({}) var texture_feedback_depth: texture_depth_2d;\n",
                     first + self.binding_count_sampled(sampling) + 1,
@@ -427,10 +471,17 @@ mod tests {
     #[test]
     fn declarations_are_where_the_layout_puts_them() {
         let array = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(READER);
-        assert!(array.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{array}");
-        assert!(array.contains("@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 8>;"));
+        assert!(
+            array.contains("@group(1) @binding(2) var scene_sampler: sampler;"),
+            "{array}"
+        );
+        assert!(array.contains(
+            "@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 8>;"
+        ));
         assert!(array.contains("const SCENE_TEXTURE_CAPACITY: u32 = 8u;"));
-        assert!(array.contains("@group(1) @binding(4) var<storage, read> scene_texture_entries: array<vec2<u32>>;"));
+        assert!(array.contains(
+            "@group(1) @binding(4) var<storage, read> scene_texture_entries: array<vec2<u32>>;"
+        ));
         assert!(array.contains("const TEXTURE_HANDLE_ID_MASK: u32 = 16777215u;"));
         assert!(array.contains("@group(1) @binding(5) var<storage, read> material_graph_textures:"));
         assert!(array.contains("@group(1) @binding(6) var<storage, read_write> texture_demand:"));
@@ -438,16 +489,28 @@ mod tests {
         assert_eq!(crate::declared_demand_binding(&array), Some((1, 6)));
 
         let expanded = config(MaterialBindingMode::Expanded, 3).lower_scene_texture_table(READER);
-        assert!(expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"), "{expanded}");
+        assert!(
+            expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"),
+            "{expanded}"
+        );
         assert!(expanded.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
         assert!(expanded.contains("@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;"));
         // Sampler at 2, textures at 3 to 5, the entries at 6, the graph texture lists at 7:
         // the demand buffer at 8.
-        assert!(expanded.contains("@group(1) @binding(6) var<storage, read> scene_texture_entries:"));
-        assert!(expanded.contains("@group(1) @binding(7) var<storage, read> material_graph_textures:"));
+        assert!(
+            expanded.contains("@group(1) @binding(6) var<storage, read> scene_texture_entries:")
+        );
+        assert!(
+            expanded.contains("@group(1) @binding(7) var<storage, read> material_graph_textures:")
+        );
         assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 8)));
-        assert_eq!(config(MaterialBindingMode::Expanded, 3).demand_binding(2), 8);
-        assert!(!expanded.contains("binding_array") && !expanded.contains("enable wgpu_binding_array"));
+        assert_eq!(
+            config(MaterialBindingMode::Expanded, 3).demand_binding(2),
+            8
+        );
+        assert!(
+            !expanded.contains("binding_array") && !expanded.contains("enable wgpu_binding_array")
+        );
     }
 
     /// Where the table is expanded the snippet's four statements are switches
@@ -457,8 +520,12 @@ mod tests {
         let lowered = config(MaterialBindingMode::Expanded, 2).lower_scene_texture_table(READER);
         assert!(!lowered.contains("scene_textures["), "{lowered}");
         assert!(lowered.contains("case 1u: { return textureDimensions(scene_texture_1); }"));
-        assert!(lowered.contains("case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"));
-        assert!(lowered.contains("case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"));
+        assert!(lowered.contains(
+            "case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"
+        ));
+        assert!(lowered.contains(
+            "case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"
+        ));
         // The implicit read takes its derivatives before the switch.
         assert!(lowered.contains("let dx = dpdx(uv);"));
         assert!(lowered.contains("default: { return vec4<f32>(1.0); }"));
@@ -507,30 +574,61 @@ mod tests {
         let program = crate::without_texture_demand(&program);
         let global = crate::sampling::SceneSampling::default();
         let validate = |source: &str, what: &str| {
-            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(source)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                .validate(&module)
+            let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(source)));
         };
         let array = config(MaterialBindingMode::BindingArray, 4);
         let without = array.lower_scene_texture_table_sampled(&global, &program);
-        assert!(!without.contains("fn scene_tiled_word(") && !without.contains("SCENE_TILE_PAGE"), "a default program has no tiled code");
-        assert!(without.contains("fn scene_tiled_is(entry: SceneTextureEntry) -> bool {\n    return false;"), "its hooks say nothing is tiled");
+        assert!(
+            !without.contains("fn scene_tiled_word(") && !without.contains("SCENE_TILE_PAGE"),
+            "a default program has no tiled code"
+        );
+        assert!(
+            without.contains(
+                "fn scene_tiled_is(entry: SceneTextureEntry) -> bool {\n    return false;"
+            ),
+            "its hooks say nothing is tiled"
+        );
         validate(&without, "bindless, no tiled path");
         let with = array.lower_scene_texture_table_with(&global, true, &program);
-        assert!(with.contains("fn scene_tiled_word(") && with.contains("return entry.mode == TEXTURE_MODE_TILED;"));
-        assert!(!with.contains("// <scene_tiled_hooks>"), "the hooks are replaced, not kept beside");
+        assert!(
+            with.contains("fn scene_tiled_word(")
+                && with.contains("return entry.mode == TEXTURE_MODE_TILED;")
+        );
+        assert!(
+            !with.contains("// <scene_tiled_hooks>"),
+            "the hooks are replaced, not kept beside"
+        );
         validate(&with, "bindless, tiled path");
         let expanded = config(MaterialBindingMode::Expanded, 4);
         let forced = expanded.lower_scene_texture_table_sampled(&global, &program);
-        assert!(forced.contains("fn scene_tiled_word("), "a device without binding arrays always has the path");
-        assert!(forced.contains("case 3u: { return textureLoad(scene_texture_3, coord, 0); }"), "the page table read is lowered to the bindings");
+        assert!(
+            forced.contains("fn scene_tiled_word("),
+            "a device without binding arrays always has the path"
+        );
+        assert!(
+            forced.contains("case 3u: { return textureLoad(scene_texture_3, coord, 0); }"),
+            "the page table read is lowered to the bindings"
+        );
         validate(&forced, "expanded");
         // A tiled entry read by a program without the path is white, never another texture's texels.
-        assert!(without.contains("const SCENE_TILED_COMPILED: bool = false;") && with.contains("const SCENE_TILED_COMPILED: bool = true;"));
+        assert!(
+            without.contains("const SCENE_TILED_COMPILED: bool = false;")
+                && with.contains("const SCENE_TILED_COMPILED: bool = true;")
+        );
         // One hook block, once: a text that lost its markers is an error, not a program with no path.
-        let broken = SCENE_TEXTURE_TABLE_SNIPPET.source.replace("// </scene_tiled_hooks>", "");
-        assert!(array.try_lower_scene_texture_table_with(&global, true, &broken).is_err());
+        let broken = SCENE_TEXTURE_TABLE_SNIPPET
+            .source
+            .replace("// </scene_tiled_hooks>", "");
+        assert!(array
+            .try_lower_scene_texture_table_with(&global, true, &broken)
+            .is_err());
     }
 
     /// Every method's composed text validates in both modes, through the implicit and the explicit
@@ -552,26 +650,58 @@ mod tests {
         );
         let global = SceneSampling::default();
         let program = crate::without_texture_demand(&program);
-        for binding in [config(MaterialBindingMode::BindingArray, 4), config(MaterialBindingMode::Expanded, 4)] {
+        for binding in [
+            config(MaterialBindingMode::BindingArray, 4),
+            config(MaterialBindingMode::Expanded, 4),
+        ] {
             let plain = binding.lower_scene_texture_table_sampled(&global, &program);
-            assert!(!plain.contains("fn scene_texture_aniso") && !plain.contains("SCENE_ANISOTROPY"), "global adds nothing");
+            assert!(
+                !plain.contains("fn scene_texture_aniso") && !plain.contains("SCENE_ANISOTROPY"),
+                "global adds nothing"
+            );
             for method in AnisotropyMethod::ALL {
                 let sampling = SceneSampling { method, ..global };
                 let source = binding.lower_scene_texture_table_sampled(&sampling, &program);
-                let module = naga::front::wgsl::parse_str(&source)
-                    .unwrap_or_else(|e| panic!("{:?} {method:?}: {}", binding.mode, e.emit_to_string(&source)));
-                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                    .validate(&module)
-                    .unwrap_or_else(|e| panic!("{:?} {method:?}: {}", binding.mode, e.emit_to_string(&source)));
+                let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+                    panic!(
+                        "{:?} {method:?}: {}",
+                        binding.mode,
+                        e.emit_to_string(&source)
+                    )
+                });
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{:?} {method:?}: {}",
+                        binding.mode,
+                        e.emit_to_string(&source)
+                    )
+                });
                 if method == AnisotropyMethod::Global {
                     assert_eq!(source, plain);
                 } else {
-                    assert!(source.contains("scene_texture_aniso_read_grad(entry, uv, dx, dy)"), "{method:?}");
+                    assert!(
+                        source.contains("scene_texture_aniso_read_grad(entry, uv, dx, dy)"),
+                        "{method:?}"
+                    );
                 }
                 if method == AnisotropyMethod::Classes {
                     assert!(source.contains("var scene_sampler_alt: sampler;"));
-                    let entries = if binding.mode == MaterialBindingMode::Expanded { 6 } else { 3 };
-                    assert!(source.contains(&format!("@binding({entries}) var<storage, read> scene_texture_entries")), "alt sampler at 1, textures at 2, entries last");
+                    let entries = if binding.mode == MaterialBindingMode::Expanded {
+                        6
+                    } else {
+                        3
+                    };
+                    assert!(
+                        source.contains(&format!(
+                            "@binding({entries}) var<storage, read> scene_texture_entries"
+                        )),
+                        "alt sampler at 1, textures at 2, entries last"
+                    );
                 }
             }
         }
@@ -581,16 +711,27 @@ mod tests {
     /// declare at the binding they are given, and the parameters come with their struct.
     #[test]
     fn a_readers_own_group_is_declared_where_it_says() {
-        let source = "//!declare texture_demand_at(3, 1)\n//!declare texture_feedback_params(3, 2)\n\
+        let source =
+            "//!declare texture_demand_at(3, 1)\n//!declare texture_feedback_params(3, 2)\n\
             //!declare texture_feedback(1, 0)\n";
-        let lowered = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(source);
-        assert!(lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"), "{lowered}");
-        assert!(lowered.contains("@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"));
+        let lowered =
+            config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(source);
+        assert!(
+            lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"),
+            "{lowered}"
+        );
+        assert!(lowered.contains(
+            "@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"
+        ));
         assert!(lowered.contains("struct TextureFeedbackParams {"));
         // The table's bindings: sampler 0, textures 1, entries 2, graph texture lists 3,
         // demand 4, then the guard's depth 5 and params 6.
-        assert!(lowered.contains("@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;"));
-        assert!(lowered.contains("@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;"));
+        assert!(lowered.contains(
+            "@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;"
+        ));
+        assert!(
+            lowered.contains("@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;")
+        );
         // A shading pass drops every one of them.
         let program = format!("//!use texture_demand\n{source}");
         let shading = crate::without_texture_demand(&program);
@@ -617,9 +758,17 @@ mod tests {
         let error = config(MaterialBindingMode::Expanded, 2)
             .try_lower_scene_texture_table(&moved)
             .expect_err("a statement that moved");
-        assert!(error.missing.iter().any(|text| text.contains("scene_texture_slot_read_level")), "{error}");
+        assert!(
+            error
+                .missing
+                .iter()
+                .any(|text| text.contains("scene_texture_slot_read_level")),
+            "{error}"
+        );
         let error = config(MaterialBindingMode::Expanded, 2)
-            .try_lower_scene_texture_table("fn f() { _ = textureSampleBias(scene_textures[0], s, uv, 1.0); }")
+            .try_lower_scene_texture_table(
+                "fn f() { _ = textureSampleBias(scene_textures[0], s, uv, 1.0); }",
+            )
             .expect_err("a read of the table by other text");
         assert!(error.to_string().contains("other text"), "{error}");
     }

@@ -35,7 +35,9 @@ mod tests {
 
     fn compose(graph: &str) -> String {
         let registry = crate::RadiantTemplateRegistry::new();
-        let template = registry.get(crate::material::MATERIAL_CLASS_DEFAULT).unwrap();
+        let template = registry
+            .get(crate::material::MATERIAL_CLASS_DEFAULT)
+            .unwrap();
         crate::compute::kernel_source(
             &crate::compute::MaterialKernel {
                 label: "test",
