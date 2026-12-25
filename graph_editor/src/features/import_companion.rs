@@ -56,13 +56,8 @@ impl ImportCompanion for MaterialFromImages {
         }
         let count = probe.nearby_images.len();
         Some(ImportOffer {
-            label: "Generate materials".into(),
-            description: format!(
-                "{count} image file{} found next to the model. A material is created for each \
-                 surface the model describes or that has textures, and assigned to the mesh \
-                 where it has none.",
-                if count == 1 { "" } else { "s" }
-            ),
+            label: rust_i18n::t!("MaterialImport.Offer").to_string(),
+            description: rust_i18n::t!("MaterialImport.OfferDetail", count = count).to_string(),
             default_enabled: true,
         })
     }
@@ -1054,6 +1049,42 @@ mod tests {
         assert!(sub.join("a_BaseColor.jpg").exists());
         let written = std::fs::read_to_string(sub.join("crate.material").join(GRAPH_FILE)).unwrap();
         assert!(written.contains("props/a_BaseColor.jpg"));
+    }
+
+    /// A source that says a surface is two-sided gets the property in the written
+    /// graph, which saving keeps (Plugin_Materials#14).
+    #[test]
+    fn a_double_sided_source_surface_is_written_as_a_two_sided_material() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        std::fs::write(root.join("leaf.png"), b"png").unwrap();
+        let mut leaves = surface(&[(
+            SourceImageRole::BaseColor,
+            root.join("leaf.png").to_str().unwrap(),
+        )]);
+        leaves.double_sided = true;
+        let surfaces = vec![leaves];
+        let context = ImportCompanionContext {
+            project_root: root,
+            source: &root.join("tree.fbx"),
+            native_asset: &root.join("tree.mesh"),
+            surfaces: &surfaces,
+        };
+        let outputs = MaterialFromImages.run(&context).unwrap();
+        let written = std::fs::read_to_string(outputs[0].path.join(GRAPH_FILE)).unwrap();
+        let asset = deserialize_shader(&written).unwrap();
+        assert_eq!(
+            materials_component::graph::double_sided_set(&asset.main_graph),
+            Some(true)
+        );
+        // Saved again as the editor writes it, the property stays.
+        let saved = serialize_shader_with_header(&asset).unwrap();
+        assert_eq!(
+            materials_component::graph::double_sided_set(
+                &deserialize_shader(&saved).unwrap().main_graph
+            ),
+            Some(true)
+        );
     }
 
     #[test]
