@@ -1,0 +1,61 @@
+# The materials plugin's render regression cases: Pulsar-Native's
+# `tools/render_regress` (`just render-regress`; Pulsar
+# `.agents/RENDER_REGRESSION.md`) runs each as its own GPU run and measures its
+# frames. `refs/<case>/` holds the stored values; `render_regress bless <case>`
+# makes them. The executable is the lights' examples' `surface_terms`, the one
+# scene for surface terms a material turns on.
+
+[[case]]
+name = "material_parallax"
+guards = """
+A parallax material: a tiled floor seen at a slant whose graph reads its
+albedo where the eye's ray meets the height map (`material_parallax_uv`).
+Catches the march not composed into the program, height maps read at the wrong
+table handle, a UV shifted the wrong way and a changed step count. Not part of the gate until it has stored values."""
+exe = "surface_terms"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_SURFACE_TERM = "parallax", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gbuffer_ms"
+prefix = "[timings] GBuffer "
+report_only = true
+
+[[case]]
+name = "material_parallax_flat"
+guards = """
+The floor of `material_parallax` with no depth: the march returns the UV as it
+is. The control: it must read as a plain tiled floor, and `material_parallax`
+must differ from it. Not part of the gate until it has stored values."""
+exe = "surface_terms"
+package = "lights-examples"
+gate = false
+timeout_s = 300
+env = { HELIO_SURFACE_TERM = "parallax_flat", HELIO_DEBUG_MODE = "250", HELIO_CAPTURE = "{out}/f.png", HELIO_CAPTURE_FRAME = "64", HELIO_CAPTURE_FRAMES = "8", HELIO_CAPTURE_TIMINGS = "1" }
+
+[[case.metric]]
+type = "image"
+id = "lit"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "temporal"
+frames = "f_*.png"
+
+[[case.metric]]
+type = "log"
+id = "gbuffer_ms"
+prefix = "[timings] GBuffer "
+report_only = true

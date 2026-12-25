@@ -92,4 +92,18 @@ mod tests {
         assert!(called_by("let p = material_parallax_blend_uv(a, b, 0.5, uv, n, v, 0.02);"));
         assert!(!called_by("let p = uv;"));
     }
+
+    /// The march's trip count is a pixel count from the data, so it is capped by
+    /// the constant above, which no setting puts past the largest choice
+    /// (`.agents/SHADER_LOOP_AUDIT.md`).
+    #[test]
+    fn the_march_is_bounded_by_the_cap() {
+        assert!(WGSL.contains(
+            "let count = u32(min(max(ceil(pixels * 0.5), 4.0), MATERIAL_PARALLAX_STEPS));"
+        ));
+        assert!(WGSL.contains("for (var i = 1u; i <= count; i = i + 1u) {"));
+        let largest = STEP_CHOICES.into_iter().max().unwrap();
+        let asked = ConfigValue::Int(i32::MAX.into());
+        assert_eq!(Parallax::from_value(Some(&asked)).steps, largest);
+    }
 }
