@@ -7,9 +7,16 @@
 //! name is not the source's data, so nothing is set from it: the import lists
 //! each such material in the Problems panel, with a one-click fix.
 //! A re-import keeps the graph, and so that choice.
+//!
+//! Materials imported before that listing existed (or before mesh slots kept
+//! sidedness) are migrated by [`list_older_materials`]: once a session, the
+//! project's two-sided-named materials that state nothing are listed with the
+//! same fix. Re-importing a glTF also restores its mesh's sidedness.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use crate::io::save_load::GRAPH_SAVE_FILE_NAME;
 use editor_task_queue::{TaskDescription, TaskDuration};
 use materials_component::graph::double_sided_set;
 use pulsar_findings::{Action, Callback, Category, Finding, Location, Severity};
@@ -23,6 +30,9 @@ const SILENT_FORMATS: [&str; 6] = ["fbx", "obj", "usd", "usda", "usdc", "usdz"];
 
 /// How the name of each import's findings starts.
 const SOURCE_PREFIX: &str = "Material sidedness#";
+
+/// What the findings about older materials are published under.
+const OLDER_SOURCE: &str = "Material sidedness#older materials";
 
 /// The graph file of each material an import wrote or kept, with the name its
 /// surface has in the source.
@@ -49,6 +59,104 @@ pub(super) fn report(project_root: &Path, source: &Path, materials: &[ImportedMa
         .map(|material| finding(project_root, source, material))
         .collect();
     pulsar_findings::publish(&findings_source(project_root, source), findings);
+}
+
+/// List, off the UI thread and once a session for each project, the materials
+/// an earlier import left one-sided although their name says two-sided.
+pub(crate) fn list_older_materials() {
+    static LISTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let Some(root) = engine_state::get_project_path().map(PathBuf::from) else {
+        return;
+    };
+    let Ok(mut listed) = LISTED.lock() else {
+        return;
+    };
+    if listed.contains(&root) {
+        return;
+    }
+    listed.push(root.clone());
+    let description = TaskDescription::new(
+        t!("Sidedness.Title").to_string(),
+        "Materials",
+        TaskDuration::Short,
+    );
+    editor_task_queue::global().submit(description, move |_| {
+        publish_older(&root);
+        Ok(())
+    });
+}
+
+/// Publish the complete set of older materials of the project at `root`. One
+/// that an import already listed is left to that listing.
+fn publish_older(root: &Path) {
+    let already: Vec<PathBuf> = pulsar_findings::snapshot()
+        .iter()
+        .filter(|(name, _)| name.starts_with(SOURCE_PREFIX) && name.as_str() != OLDER_SOURCE)
+        .flat_map(|(_, findings)| findings.iter())
+        .filter_map(|finding| match &finding.location {
+            Location::Asset(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut folders = Vec::new();
+    material_folders(root, &mut folders);
+    let findings = folders
+        .into_iter()
+        .filter(|folder| !already.contains(folder))
+        .filter(|folder| {
+            folder
+                .file_stem()
+                .is_some_and(|name| name_says_two_sided(&name.to_string_lossy()))
+        })
+        .filter(|folder| !states_sidedness(&folder.join(GRAPH_SAVE_FILE_NAME)))
+        .map(|folder| older_finding(root, &folder))
+        .collect();
+    pulsar_findings::publish(OLDER_SOURCE, findings);
+}
+
+/// Every `.material` folder under `folder` that holds a graph. Hidden folders
+/// and build output are not looked into.
+fn material_folders(folder: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = engine_fs::virtual_fs::list_dir(folder) else {
+        return;
+    };
+    for entry in entries {
+        if !entry.is_dir || entry.name.starts_with('.') || entry.name == "target" {
+            continue;
+        }
+        let path = folder.join(&entry.name);
+        if path.extension().is_some_and(|ext| ext == "material") {
+            if engine_fs::virtual_fs::is_file(&path.join(GRAPH_SAVE_FILE_NAME)) {
+                out.push(path);
+            }
+        } else {
+            material_folders(&path, out);
+        }
+    }
+}
+
+fn older_finding(project_root: &Path, folder: &Path) -> Finding {
+    let key = relative(project_root, folder);
+    let graph_file = folder.join(GRAPH_SAVE_FILE_NAME);
+    Finding::new(
+        key.clone(),
+        Category::Project,
+        Severity::Warning,
+        t!("Sidedness.Finding.Title", asset = &key).to_string(),
+    )
+    .location(Location::Asset(folder.to_path_buf()))
+    .action(
+        t!("Sidedness.Finding.Fix").to_string(),
+        fix(graph_file.clone()),
+    )
+    .action(
+        t!("Sidedness.Finding.OpenGraph").to_string(),
+        Action::OpenFile {
+            path: graph_file,
+            line: 0,
+            column: 0,
+        },
+    )
 }
 
 /// The name the findings of an import of `source` are published under.
@@ -185,6 +293,26 @@ mod tests {
             .get(&name)
             .map(|findings| findings.iter().map(|finding| finding.key.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// The migration lists older two-sided-named materials that state nothing,
+    /// and only those.
+    #[test]
+    fn older_two_sided_named_materials_are_listed() {
+        let project = tempfile::tempdir().unwrap();
+        let graph = |name: &str| {
+            let folder = project.path().join("content").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(GRAPH_SAVE_FILE_NAME), "{}").unwrap();
+        };
+        graph("leaf.DoubleSided.material");
+        graph("trunk.material");
+        publish_older(project.path());
+        let listed: Vec<String> = pulsar_findings::snapshot()
+            .get(OLDER_SOURCE)
+            .map(|findings| findings.iter().map(|finding| finding.key.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(listed, ["content/leaf.DoubleSided.material"]);
     }
 
     #[test]
