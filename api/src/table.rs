@@ -300,12 +300,14 @@ pub struct MaterialTextureTable {
     /// Feedback passes that drew, counted for the host (see [`TextureDemandPort`]).
     drawn: Arc<std::sync::atomic::AtomicU64>,
     /// Whether a feedback pass drawing at another resolution has been logged.
-    mismatch_logged: std::sync::atomic::AtomicBool,
+    mismatch_logged: Arc<std::sync::atomic::AtomicBool>,
     /// One entry per slot; never resized, so the views' addresses are
     /// stable until an entry is replaced (then `view_refs` is rebuilt).
     slots: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
     /// The table's views (a slot's or the fallback), pointing into `self`.
     view_refs: Vec<&'static wgpu::TextureView>,
+    /// The views [`Self::snapshot`] hands out, until an entry changes.
+    shared_views: Option<Arc<[wgpu::TextureView]>>,
     /// Whether [`Self::bindings`] hands out only the live prefix of the views
     /// (the device binds arrays partially: `helio_core::texture_table_binds_partially`).
     partial: bool,
@@ -416,6 +418,7 @@ impl MaterialTextureTable {
             mismatch_logged: Default::default(),
             slots: vec![None; binding.max_textures],
             view_refs: Vec::with_capacity(binding.max_textures),
+            shared_views: None,
             partial: helio_core::texture_table_binds_partially(device.features()),
             live: 1,
             version: 0,
@@ -709,8 +712,37 @@ impl MaterialTextureTable {
 
     /// What the feedback passes of this frame count their draws in
     /// ([`crate::feedback::FeedbackFrame`]), published beside the table.
-    pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame<'_> {
+    pub fn feedback_frame(&self) -> crate::feedback::FeedbackFrame {
         crate::feedback::FeedbackFrame::new(&self.drawn, &self.mismatch_logged, self.layout)
+    }
+
+    /// This frame's table as the graph carries it ([`crate::MATERIAL_TABLE`]):
+    /// handles to what [`Self::bindings`] borrows. A frame in which no view
+    /// changed shares the last frame's views.
+    pub fn snapshot(&mut self) -> MaterialTable {
+        let bound = if self.partial {
+            self.live
+        } else {
+            self.view_refs.len()
+        };
+        if self.shared_views.as_ref().is_none_or(|v| v.len() != bound) {
+            self.shared_views = Some(self.view_refs[..bound].iter().map(|v| (*v).clone()).collect());
+        }
+        let frame = self.feedback_frame();
+        let texture_views = self.shared_views.clone().expect("set above");
+        let bindings = self.bindings();
+        MaterialTable {
+            material_textures: bindings.material_textures.clone(),
+            texture_views,
+            sampler: bindings.sampler.clone(),
+            entries: bindings.entries.clone(),
+            graph_textures: bindings.graph_textures.clone(),
+            demand: bindings.demand.clone(),
+            feedback: bindings.feedback.clone(),
+            feedback_origin: bindings.feedback_origin,
+            version: bindings.version,
+            frame,
+        }
     }
 
     /// The table as drawers bind it: every slot, or where the device binds
@@ -751,11 +783,56 @@ impl MaterialTextureTable {
         let fallback: &'static wgpu::TextureView =
             unsafe { &*(&*self.fallback_view as *const wgpu::TextureView) };
         self.view_refs.clear();
+        self.shared_views = None;
         for entry in &self.slots {
             self.view_refs.push(match entry {
                 Some((_, view)) => unsafe { &*(view as *const wgpu::TextureView) },
                 None => fallback,
             });
+        }
+    }
+}
+
+/// The material texture table of one frame, as the graph carries it
+/// ([`crate::MATERIAL_TABLE`]). A pass binds [`Self::bindings`] of
+/// [`Self::view_refs`].
+#[derive(Clone)]
+pub struct MaterialTable {
+    pub material_textures: wgpu::Buffer,
+    pub texture_views: Arc<[wgpu::TextureView]>,
+    pub sampler: wgpu::Sampler,
+    pub entries: wgpu::Buffer,
+    pub graph_textures: wgpu::Buffer,
+    pub demand: wgpu::Buffer,
+    pub feedback: wgpu::Buffer,
+    pub feedback_origin: [u32; 2],
+    pub version: u64,
+    /// Where this frame's feedback passes count their draws
+    /// ([`crate::feedback::note_drawn_at`]).
+    pub frame: crate::feedback::FeedbackFrame,
+}
+
+impl MaterialTable {
+    /// The views as a binding array takes them.
+    pub fn view_refs(&self) -> Vec<&wgpu::TextureView> {
+        self.texture_views.iter().collect()
+    }
+
+    /// The table as drawers bind it, over `views` ([`Self::view_refs`]).
+    pub fn bindings<'a>(
+        &'a self,
+        views: &'a [&'a wgpu::TextureView],
+    ) -> MaterialTextureBindings<'a> {
+        MaterialTextureBindings {
+            material_textures: &self.material_textures,
+            texture_views: views,
+            sampler: &self.sampler,
+            entries: &self.entries,
+            graph_textures: &self.graph_textures,
+            demand: &self.demand,
+            feedback: &self.feedback,
+            feedback_origin: self.feedback_origin,
+            version: self.version,
         }
     }
 }

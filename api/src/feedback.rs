@@ -47,6 +47,7 @@
 //! which naga cannot express for HLSL or MSL; Sampler Feedback (D3D12 Ultimate)
 //! is the hardware's own and not in WebGPU. This is the first, on every API.
 
+use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 /// The default side, in frame pixels, of the block one pixel of the feedback
@@ -428,37 +429,28 @@ pub fn depth_stencil_state() -> wgpu::DepthStencilState {
     }
 }
 
-/// Graph key of the feedback frame ([`FeedbackFrame`]), published beside the
-/// material texture table.
-pub const FRAME: &str = "texture_feedback_frame";
-
-/// [`FRAME`] as a typed key.
-pub const fn frame_key<T>() -> helio_core::ResourceKey<T> {
-    helio_core::ResourceKey::new(FRAME)
-}
-
 /// What a feedback pass reports to the host: that it encoded draws. A frame is
 /// measured only when at least one pass did ([`crate::TextureDemandPort::measurements`]);
 /// a pass that returns early (nothing to draw, a pipeline still compiling, not
 /// a frame it runs in) does not count, so the host never reads an empty buffer
 /// as "nothing is needed".
-#[derive(Clone, Copy)]
-pub struct FeedbackFrame<'a> {
-    drawn: &'a std::sync::atomic::AtomicU64,
+#[derive(Clone)]
+pub struct FeedbackFrame {
+    drawn: Arc<std::sync::atomic::AtomicU64>,
     /// Whether the table's layout mismatch has been logged.
-    mismatch_logged: &'a std::sync::atomic::AtomicBool,
+    mismatch_logged: Arc<std::sync::atomic::AtomicBool>,
     layout: FeedbackLayout,
 }
 
-impl<'a> FeedbackFrame<'a> {
+impl FeedbackFrame {
     pub(crate) fn new(
-        drawn: &'a std::sync::atomic::AtomicU64,
-        mismatch_logged: &'a std::sync::atomic::AtomicBool,
+        drawn: &Arc<std::sync::atomic::AtomicU64>,
+        mismatch_logged: &Arc<std::sync::atomic::AtomicBool>,
         layout: FeedbackLayout,
     ) -> Self {
         Self {
-            drawn,
-            mismatch_logged,
+            drawn: drawn.clone(),
+            mismatch_logged: mismatch_logged.clone(),
             layout,
         }
     }
@@ -505,27 +497,24 @@ impl<'a> FeedbackFrame<'a> {
 /// is built: [`FeedbackClock::advance_eyes`] sweeps the eyes and
 /// [`eye_depth_view`] reads a layer (`.agents/TEXTURE_STREAMING_PLAN.md`, M-1).
 ///
-/// A registry without a table runs (the stand-in table's origin is active).
-pub fn skips(registry: &helio_core::ResourceRegistry<'_>) -> bool {
-    if registry
-        .get::<&wgpu::Texture>(helio_core::ResourceKey::new(helio_core::resource_keys::DEPTH_TEXTURE))
-        .is_some_and(|depth| depth.depth_or_array_layers() > 1)
-    {
+/// `depth` is the frame's depth texture where the pass has it. A frame without
+/// a table runs (the stand-in table's origin is active).
+pub fn skips(depth: Option<&wgpu::Texture>, table: Option<&crate::table::MaterialTable>) -> bool {
+    if depth.is_some_and(|depth| depth.depth_or_array_layers() > 1) {
         return true;
     }
-    registry
-        .get::<crate::MaterialTextureBindings<'_>>(crate::material_textures())
-        .is_some_and(|textures| !is_active(textures.feedback_origin))
+    table.is_some_and(|table| !is_active(table.feedback_origin))
 }
 
-/// Tells the host a feedback pass of `registry`'s frame drew (a no-op where
-/// no materials table is published: nothing reads the demand then). `divisor`
+/// Tells the host a feedback pass of `table`'s frame drew (a no-op where no
+/// materials table is published: nothing reads the demand then). `divisor`
 /// is the resolution the pass drew at ([`FeedbackLayout::divisor`]): a pass
 /// whose resolution is not the table's has a viewport and a footprint that do
 /// not match the guard's texel, which measures the wrong levels, so it is
 /// logged as an error once.
-pub fn note_drawn_at(registry: &helio_core::ResourceRegistry<'_>, divisor: u32) {
-    if let Some(frame) = registry.get::<FeedbackFrame<'_>>(frame_key()) {
+pub fn note_drawn_at(table: Option<&crate::table::MaterialTable>, divisor: u32) {
+    if let Some(table) = table {
+        let frame = &table.frame;
         if frame.layout.divisor != divisor {
             frame.log_mismatch(divisor);
         }

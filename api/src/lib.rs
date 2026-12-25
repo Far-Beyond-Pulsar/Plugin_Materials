@@ -95,7 +95,7 @@ pub use shader::{
 pub use table::{
     create_demand_buffer, create_demand_buffer_with_tiles, create_empty_graph_textures,
     create_entry_buffer, create_feedback_buffer, create_identity_entries, demand_tile_words,
-    MaterialStandIn, MaterialTextureTable, TableSyncReport, TableSyncStats, TextureDemandPort,
+    MaterialStandIn, MaterialTable, MaterialTextureTable, TableSyncReport, TableSyncStats, TextureDemandPort,
     MATERIAL_TEXTURE_DATA_WORDS, MIN_ENTRY_IDS,
 };
 #[cfg(feature = "gpu")]
@@ -140,9 +140,12 @@ pub struct MaterialSampler(pub wgpu::SamplerDescriptor<'static>);
 #[cfg(feature = "gpu")]
 pub const MATERIAL_TEXTURES: &str = "material_textures";
 
-/// [`MATERIAL_TEXTURES`] as a typed key.
+/// The frame's material texture table ([`table::MaterialTable`]), filled
+/// every frame by the materials plugin's publisher.
 #[cfg(feature = "gpu")]
-#[inline]
-pub const fn material_textures<T>() -> helio_core::ResourceKey<T> {
-    helio_core::ResourceKey::new(MATERIAL_TEXTURES)
-}
+pub const MATERIAL_TABLE: helio_core::graph::ports::Contract<
+    helio_core::graph::ports::Value<table::MaterialTable>,
+> = helio_core::graph::ports::Contract::<helio_core::graph::ports::Value<table::MaterialTable>>::value(
+    MATERIAL_TEXTURES,
+    "helio_mats.material_table",
+);
