@@ -432,7 +432,7 @@ impl PinPreview {
                     catch_unwind(AssertUnwindSafe(|| {
                         PinPreviewRenderer::new(&device, &queue, &compiled)
                     }))
-                    .map_err(|_| "The GPU rejected the preview shader (see log)".to_string())?
+                    .map_err(|_| rust_i18n::t!("ShaderEditor.Preview.Rejected").to_string())?
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

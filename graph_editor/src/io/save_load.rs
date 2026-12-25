@@ -297,7 +297,7 @@ impl ShaderEditorPanel {
     ) -> Result<(), String> {
         let path = self
             .get_graph_file_path()
-            .ok_or_else(|| "No file path set - cannot load autosave".to_string())?;
+            .ok_or_else(|| rust_i18n::t!("ShaderEditor.Error.NoAutosavePath").into_owned())?;
         let autosave_path = path.with_extension("material.autosave");
         self.load_from_path(&autosave_path, window, cx)?;
         // Delete autosave after successful recovery
@@ -335,7 +335,7 @@ impl ShaderEditorPanel {
                 .unwrap_or("Untitled")
                 .to_string()
         } else {
-            "Untitled Shader".to_string()
+            rust_i18n::t!("ShaderEditor.Untitled").to_string()
         }
     }
 

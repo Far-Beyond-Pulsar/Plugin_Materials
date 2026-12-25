@@ -184,7 +184,7 @@ impl PropertiesRenderer {
             PropDesc::graph_field(
                 &pin.id,
                 format_property_name(&pin.pin.name),
-                "Inputs",
+                &t!("ShaderEditor.Properties.Inputs"),
                 0,
                 false,
             )
@@ -193,7 +193,7 @@ impl PropertiesRenderer {
             PropDesc::graph_field(
                 &pin.id,
                 format_property_name(&pin.pin.name),
-                "Outputs",
+                &t!("ShaderEditor.Properties.Outputs"),
                 1,
                 true,
             )
@@ -215,14 +215,20 @@ impl PropertiesRenderer {
             .collect();
         keys.sort_unstable();
         fields.extend(keys.into_iter().map(|key| {
-            PropDesc::graph_field(key, format_property_name(key), "Properties", 2, false)
+            PropDesc::graph_field(
+                key,
+                format_property_name(key),
+                &t!("ShaderEditor.Properties.Group"),
+                2,
+                false,
+            )
         }));
         // A switch of the material, listed whether or not the graph sets it.
         if node.node_type == "fragment_output" {
             fields.push(PropDesc::graph_field(
                 DOUBLE_SIDED,
                 sidedness_title(),
-                "Surface",
+                &t!("ShaderEditor.Properties.Surface"),
                 2,
                 false,
             ));
@@ -230,7 +236,7 @@ impl PropertiesRenderer {
                 fields.push(PropDesc::graph_field(
                     key,
                     light_through_label(key),
-                    "Light Through",
+                    &t!("ShaderEditor.Properties.LightThrough"),
                     2,
                     false,
                 ));
@@ -238,14 +244,20 @@ impl PropertiesRenderer {
             fields.push(PropDesc::graph_field(
                 EMISSIVE_LIGHTS_SCENE,
                 format_property_name(EMISSIVE_LIGHTS_SCENE),
-                "Emission",
+                &t!("ShaderEditor.Properties.Emission"),
                 2,
                 false,
             ));
         }
+        // The names are what `render_inspector_row` matches; labels are drawn.
+        let info = t!("ShaderEditor.Properties.NodeInfo").to_string();
         fields.extend(
-            ["Node ID", "Type", "Position"]
-                .map(|label| PropDesc::graph_field(label, label, "Node Info", 3, true)),
+            [
+                ("Node ID", t!("ShaderEditor.Properties.NodeId")),
+                ("Type", t!("ShaderEditor.Properties.Type")),
+                ("Position", t!("ShaderEditor.Properties.Position")),
+            ]
+            .map(|(name, label)| PropDesc::graph_field(name, label.to_string(), &info, 3, true)),
         );
         let card = CardDesc {
             key: node.node_type.clone(),
@@ -296,48 +308,48 @@ impl PropertiesRenderer {
         else {
             return div().into_any_element();
         };
-        let element = match field.category.as_deref() {
-            Some("Inputs") => node
-                .inputs
-                .iter()
-                .find(|pin| pin.id == field.name)
-                .map(|pin| {
-                    let connected = panel
-                        .canvas
-                        .read(cx)
-                        .graph()
-                        .connections
-                        .iter()
-                        .any(|c| c.target_node == node.id && c.target_pin == pin.id);
-                    Self::render_input_pin_row(panel, &node, pin, connected, false, window, cx)
+        // The section a row is in is its order and name, not its translated title.
+        let element =
+            match (field.category_order, field.name.as_str()) {
+                (Some(0), _) => node
+                    .inputs
+                    .iter()
+                    .find(|pin| pin.id == field.name)
+                    .map(|pin| {
+                        let connected = panel
+                            .canvas
+                            .read(cx)
+                            .graph()
+                            .connections
+                            .iter()
+                            .any(|c| c.target_node == node.id && c.target_pin == pin.id);
+                        Self::render_input_pin_row(panel, &node, pin, connected, false, window, cx)
+                    }),
+                (Some(1), _) => node
+                    .outputs
+                    .iter()
+                    .find(|pin| pin.id == field.name)
+                    .map(|pin| Self::render_pin_row(pin, cx).into_any_element()),
+                (Some(2), DOUBLE_SIDED) => Some(Self::render_sidedness(panel, &node, cx)),
+                (Some(2), TRANSMISSION | TRANSMISSION_DIRECTIONAL) => Some(
+                    Self::render_light_through(panel, &node, &field.name, window, cx),
+                ),
+                (Some(2), EMISSIVE_LIGHTS_SCENE) => {
+                    Some(Self::render_lights_scene(panel, &node, cx))
+                }
+                (Some(2), _) => node.properties.get(&field.name).map(|value| {
+                    Self::render_property_field(panel, &node, &field.name, value, window, cx)
                 }),
-            Some("Outputs") => node
-                .outputs
-                .iter()
-                .find(|pin| pin.id == field.name)
-                .map(|pin| Self::render_pin_row(pin, cx).into_any_element()),
-            Some("Properties") => node.properties.get(&field.name).map(|value| {
-                Self::render_property_field(panel, &node, &field.name, value, window, cx)
-            }),
-            Some("Surface") => Some(Self::render_sidedness(panel, &node, cx)),
-            Some("Light Through") => Some(Self::render_light_through(
-                panel,
-                &node,
-                &field.name,
-                window,
-                cx,
-            )),
-            Some("Emission") => Some(Self::render_lights_scene(panel, &node, cx)),
-            Some("Node Info") => {
-                let value = match field.name.as_str() {
-                    "Node ID" => node.id.clone(),
-                    "Type" => node.node_type.clone(),
-                    _ => format!("({:.0}, {:.0})", node.position.x, node.position.y),
-                };
-                Some(Self::render_info_row(&field.display_name, &value, cx).into_any_element())
-            }
-            _ => None,
-        };
+                (Some(3), _) => {
+                    let value = match field.name.as_str() {
+                        "Node ID" => node.id.clone(),
+                        "Type" => node.node_type.clone(),
+                        _ => format!("({:.0}, {:.0})", node.position.x, node.position.y),
+                    };
+                    Some(Self::render_info_row(&field.display_name, &value, cx).into_any_element())
+                }
+                _ => None,
+            };
         let element = element.unwrap_or_else(|| div().into_any_element());
         panel
             .node_inspector

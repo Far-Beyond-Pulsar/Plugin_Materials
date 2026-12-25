@@ -42,7 +42,7 @@ impl Exporter for PngExporter {
         request: &ExportRequest<'_>,
         progress: &mut dyn FnMut(f32, &str),
     ) -> Result<Exported, String> {
-        progress(0.2, "Reading the image");
+        progress(0.2, &rust_i18n::t!("MaterialExport.ReadingImage"));
         let bytes = engine_fs::virtual_fs::read_file(request.source)
             .map_err(|error| format!("could not read {}: {error:#}", request.source.display()))?;
         let mut lost = Vec::new();
@@ -53,15 +53,15 @@ impl Exporter for PngExporter {
             .unwrap_or_default()
             .to_ascii_lowercase();
         match ext.as_str() {
-            "dds" => lost.push("Only the largest mip level is written.".to_string()),
-            "gif" => lost.push("Only the first frame is written.".to_string()),
+            "dds" => lost.push(rust_i18n::t!("MaterialExport.LargestMip").into_owned()),
+            "gif" => lost.push(rust_i18n::t!("MaterialExport.FirstFrame").into_owned()),
             _ => {}
         }
         // Already a PNG: the file as it is, metadata and bit depth included.
         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Ok(Exported { bytes, lost });
         }
-        progress(0.5, "Encoding");
+        progress(0.5, &rust_i18n::t!("MaterialExport.Encoding"));
         let image = helio_component::image_files::decode(&bytes)?;
         Ok(Exported {
             bytes: encode_png(&image)?,
@@ -339,9 +339,7 @@ fn follow(
         feed.computed = true;
     }
     if feed.computed {
-        lost.push(format!(
-            "The graph computes part of `{pin}`, which is not carried."
-        ));
+        lost.push(rust_i18n::t!("MaterialExport.Computed", pin = pin).into_owned());
     }
     Some(feed)
 }
@@ -353,9 +351,7 @@ fn read_graph(
     fallback: &SourceFactors,
 ) -> ReadSurface {
     let graph = graph::prepare(graph);
-    let mut lost = vec![format!(
-        "Material graph `{name}` is written as its constants and textures only."
-    )];
+    let mut lost = vec![rust_i18n::t!("MaterialExport.ConstantsOnly", name = name).into_owned()];
     let output = graph
         .nodes
         .values()
@@ -376,7 +372,7 @@ fn read_graph(
             path = project_root.join(path);
         }
         if !engine_fs::virtual_fs::is_file(&path) {
-            lost.push(format!("Texture `{asset}` was not found."));
+            lost.push(rust_i18n::t!("MaterialExport.TextureMissing", asset = asset).into_owned());
             return false;
         }
         images.push(SourceImage {
@@ -443,7 +439,7 @@ fn read_graph(
         if feed.channel.unwrap_or(0) == 0 {
             image_of(&feed, SourceImageRole::Occlusion, &mut lost);
         } else {
-            lost.push("The occlusion is not read from red, so it is left out.".to_string());
+            lost.push(rust_i18n::t!("MaterialExport.Occlusion").into_owned());
         }
     }
 
@@ -465,36 +461,45 @@ fn read_graph(
                 _ => SourceAlpha::Opaque,
             },
             _ => {
-                lost.push(
-                    "The cut-out mask is not the base colour's alpha, so it is left out."
-                        .to_string(),
-                );
+                lost.push(rust_i18n::t!("MaterialExport.CutOut").into_owned());
                 SourceAlpha::Opaque
             }
         }
     };
 
     for (present, what) in [
-        (graph::glass(&graph).is_some(), "Glass transmission"),
+        (
+            graph::glass(&graph).is_some(),
+            rust_i18n::t!("MaterialExport.Glass"),
+        ),
         (
             graph::transmission(&graph) > 0.0,
-            "Thin-surface transmission",
+            rust_i18n::t!("MaterialExport.Thin"),
         ),
         (
             graph::colours_light_through(&graph),
-            "The colour of the light through a leaf",
+            rust_i18n::t!("MaterialExport.LeafColour"),
         ),
-        (graph::clearcoat(&graph).is_some(), "The clear coat"),
-        (graph::sheen(&graph).is_some(), "The sheen layer"),
-        (graph::specular_tint(&graph).is_some(), "The specular tint"),
-        (graph::unlit(&graph), "Unlit shading"),
+        (
+            graph::clearcoat(&graph).is_some(),
+            rust_i18n::t!("MaterialExport.ClearCoat"),
+        ),
+        (
+            graph::sheen(&graph).is_some(),
+            rust_i18n::t!("MaterialExport.Sheen"),
+        ),
+        (
+            graph::specular_tint(&graph).is_some(),
+            rust_i18n::t!("MaterialExport.SpecularTint"),
+        ),
+        (graph::unlit(&graph), rust_i18n::t!("MaterialExport.Unlit")),
         (
             graph.nodes.values().any(|n| n.node_type == "time"),
-            "Animation over time",
+            rust_i18n::t!("MaterialExport.Animation"),
         ),
     ] {
         if present {
-            lost.push(format!("{what} is not written."));
+            lost.push(rust_i18n::t!("MaterialExport.NotWritten", what = what).into_owned());
         }
     }
 
