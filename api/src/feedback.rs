@@ -78,7 +78,7 @@ pub const PERIOD: u32 = 1;
 /// costs is a `SHARE`th of the geometry it mirrors, in every frame alike. A
 /// texture's demand is the finest of what a few seconds of runs read, so
 /// surfaces that take turns are held as if each were measured every run; a
-/// surface that has just come into view is measured up to `SHARE - 1` runs
+/// surface that has just come into view is measured up to `SHARE` runs
 /// later.
 pub const SHARE: u32 = 4;
 
@@ -388,18 +388,31 @@ impl FeedbackClock {
     }
 
     /// The part of the draws the run [`Self::advance_eyes`] last started
-    /// measures (`eyes` as given to it). It moves on every run, and by one more
-    /// each time the sweep of texels and eyes starts over, so whatever the
-    /// divisor, the eyes and the share, every part is measured at every texel
-    /// for every eye within `share` sweeps.
+    /// measures (`eyes` as given to it). The parts cycle over
+    /// [`Self::slice_cycle`] runs, a count with no factor in common with the
+    /// sweep of texels and eyes (nor with 2), so every part is measured at
+    /// every texel for every eye within the product of the two, by one stream
+    /// as by one that sees every second run. The runs past `share` repeat the
+    /// first parts.
     pub fn slice(&self, layout: FeedbackLayout, config: FeedbackConfig, eyes: u32) -> FeedbackSlice {
         let of = config.share.clamp(1, MAX_SHARE);
         let run = self.runs.saturating_sub(1);
-        let sweep = (u64::from(layout.block_texels()) + 1) * u64::from(eyes.max(1));
+        let step = run % u64::from(Self::slice_cycle(layout, of, eyes));
         FeedbackSlice {
-            index: ((run + run / sweep) % u64::from(of)) as u32,
+            index: (step % u64::from(of)) as u32,
             of,
         }
+    }
+
+    /// Runs in which `share` parts are each measured: the least odd count of
+    /// at least `share` that shares no factor with the sweep's
+    /// `(divisor^2 + 1) * eyes` runs.
+    pub fn slice_cycle(layout: FeedbackLayout, share: u32, eyes: u32) -> u32 {
+        let sweep = (layout.block_texels() + 1) * eyes.max(1);
+        let shares_a_factor = |cycle: u32| (2..=cycle).any(|f| cycle % f == 0 && sweep % f == 0);
+        (share.max(1)..)
+            .find(|&cycle| cycle % 2 == 1 && !shares_a_factor(cycle))
+            .expect("an odd number without the sweep's factors")
     }
 
     /// Renders counted.
@@ -795,31 +808,39 @@ mod tests {
     #[test]
     fn every_part_of_the_draws_is_measured_at_every_texel_for_every_eye() {
         for layout in layouts() {
-            for share in [1u32, 2, 3, 4, 5, 16] {
+            for share in 1..=MAX_SHARE {
                 for eyes in [1u32, 2, 3] {
                     let config = FeedbackConfig { share, ..Default::default() };
-                    let mut clock = FeedbackClock::default();
-                    let runs = (layout.block_texels() + 1) * eyes * share;
-                    let mut seen = std::collections::HashSet::new();
-                    let mut last = None;
-                    for _ in 0..runs {
-                        let (texel, eye) = clock.advance_eyes(layout, config, eyes);
-                        let slice = clock.slice(layout, config, eyes);
-                        assert!(slice.of == share && slice.index < share);
-                        // Never the same part twice in a row (of two, only
-                        // where a sweep starts over).
-                        assert!(share <= 2 || last != Some(slice.index));
-                        last = Some(slice.index);
-                        seen.insert((texel, eye, slice.index));
+                    let cycle = FeedbackClock::slice_cycle(layout, share, eyes);
+                    let runs = (layout.block_texels() + 1) * eyes * cycle;
+                    let all = (layout.block_texels() * eyes * share) as usize;
+                    // One stream, and one that sees every second run.
+                    for every in [1u32, 2] {
+                        if every == 2 && eyes == 2 {
+                            // The eyes' own sweep pairs with every second run.
+                            continue;
+                        }
+                        let mut clock = FeedbackClock::default();
+                        let mut seen = std::collections::HashSet::new();
+                        for run in 0..runs * every {
+                            let (texel, eye) = clock.advance_eyes(layout, config, eyes);
+                            let slice = clock.slice(layout, config, eyes);
+                            assert!(slice.of == share && slice.index < share);
+                            if run % every == 0 {
+                                seen.insert((texel, eye, slice.index));
+                            }
+                        }
+                        let what = format!("{layout:?}, share {share}, {eyes} eyes, every {every}");
+                        // An odd divisor's sweep is even: a stream of every
+                        // second run meets half its texels at any share.
+                        if every == 1 || (layout.block_texels() + 1) % 2 == 1 {
+                            assert_eq!(seen.len(), all, "{what}");
+                        }
                     }
-                    assert_eq!(
-                        seen.len() as u32,
-                        layout.block_texels() * eyes * share,
-                        "{layout:?}, share {share}, {eyes} eyes"
-                    );
                 }
             }
         }
+        assert_eq!(FeedbackClock::slice_cycle(FeedbackLayout::default(), SHARE, 1), 5);
     }
 
     #[test]
