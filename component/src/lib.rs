@@ -16,6 +16,8 @@
 //! (`materials_plugin`) submits the render feature, the asset loader and the
 //! reloads through the engine's generic seams.
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 pub mod assets;
 pub mod export;
 pub mod graph;

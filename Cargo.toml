@@ -13,9 +13,11 @@ dll = ["editor", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # The editor's registration (the material graph editor's provider) and the
 # crates it needs. A game links the root without it, so it takes no editor
 # dependency.
-editor = ["dep:asset_import", "dep:materials_editor", "dep:plugin_manager", "plugin_editor_api/editor"]
+editor = ["dep:asset_import", "dep:materials_editor", "dep:plugin_manager", "plugin_editor_api/editor", "dep:rust-i18n"]
 
 [dependencies]
+# The root's own text (`locales/`).
+rust-i18n = { workspace = true, optional = true }
 # Image and material files changed on disk are asset updates (`engine_fs::AssetChangeKind`).
 engine_fs = { workspace = true }
 ui_types_common = { workspace = true }

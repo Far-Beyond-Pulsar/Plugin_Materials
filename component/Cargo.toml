@@ -10,6 +10,8 @@ description = "Materials (pulsar.materials): the material assets (loader and rel
 name = "materials_component"
 
 [dependencies]
+# The export's progress and what it says it left out.
+rust-i18n = { workspace = true }
 # CPU scopes of the material bind (`Material::bind_graph`).
 profiling = { workspace = true }
 # Warnings for materials the engine cannot draw as authored (`assets`).

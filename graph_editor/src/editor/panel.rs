@@ -281,7 +281,8 @@ impl ShaderEditorPanel {
     ) -> Self {
         let _ = library_id;
         let mut panel = Self::new_internal(GraphDescription::new("ShaderGraph"), window, cx);
-        panel.tab_title = Some(format!("Library: {}", library_name));
+        panel.tab_title =
+            Some(rust_i18n::t!("ShaderEditor.LibraryTab", name = library_name).to_string());
         panel
     }
 
