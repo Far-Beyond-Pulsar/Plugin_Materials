@@ -2069,6 +2069,7 @@ mod transmission_tests {
             "opacity",
             psgc::ConnectionType::Data,
         ));
+        add_input_pins(&mut graph);
         let with = compile_material_graph(&graph, &Default::default()).unwrap();
         assert!(with.contains("material_depth_behind(frag_coord)"), "{with}");
         assert!(with.contains("let frag_coord = input.clip_position;"));
@@ -2123,6 +2124,27 @@ mod transmission_tests {
 
     /// A leaf whose base colour is one texture and whose light through is
     /// another's, by way of a `light_through` node.
+    /// The input pins a graph from the editor has: code generation finds what
+    /// the output depends on through them.
+    fn add_input_pins(graph: &mut GraphDescription) {
+        for connection in graph.connections.clone() {
+            let node = graph
+                .nodes
+                .get_mut(&connection.target_node)
+                .expect("the node");
+            let pin = connection.target_pin;
+            node.inputs.push(psgc::PinInstance::new(
+                &pin,
+                psgc::Pin::new(
+                    &pin,
+                    &pin,
+                    psgc::DataType::Data(psgc::TypeInfo::new("f32")),
+                    psgc::PinType::Input,
+                ),
+            ));
+        }
+    }
+
     fn leaf_with_its_own_light() -> GraphDescription {
         let mut graph = graph_with_transmission(None);
         let at = || Position { x: 0.0, y: 0.0 };
@@ -2151,6 +2173,7 @@ mod transmission_tests {
                 psgc::ConnectionType::Data,
             ));
         }
+        add_input_pins(&mut graph);
         graph
     }
 

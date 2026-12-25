@@ -62,7 +62,13 @@ impl Exporter for PngExporter {
             return Ok(Exported { bytes, lost });
         }
         progress(0.5, &rust_i18n::t!("MaterialExport.Encoding"));
-        let image = helio_component::image_files::decode(&bytes)?;
+        // A TGA file has no magic to know it by.
+        let image = if ext == "tga" {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
+                .map_err(|error| error.to_string())?
+        } else {
+            helio_component::image_files::decode(&bytes)?
+        };
         Ok(Exported {
             bytes: encode_png(&image)?,
             lost,
