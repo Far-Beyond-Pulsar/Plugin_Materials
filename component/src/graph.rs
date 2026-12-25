@@ -1088,6 +1088,71 @@ pub fn compile_material_graph(
     compile_material_graph_for(graph, texture_bindings, TextureSource::MaterialList)
 }
 
+/// A texture sample wired straight into the output's `normal` pin is a normal
+/// map (the pin's texture use is [`helio_component::cooked_texture::TextureUse::Normal`],
+/// [`texture_uses`]), but the sample is a `vec4` texel and the pin a `vec3`
+/// direction: put the `normal_map` decode between them.
+fn decode_raw_normal_samples(graph: &mut psgc::GraphDescription) {
+    let Some(at) = graph.connections.iter().position(|connection| {
+        connection.target_pin == "normal"
+            && graph
+                .nodes
+                .get(&connection.target_node)
+                .is_some_and(|node| node.node_type == "fragment_output")
+            && graph
+                .nodes
+                .get(&connection.source_node)
+                .is_some_and(|node| is_texture_sample(&node.node_type))
+    }) else {
+        return;
+    };
+    let raw = graph.connections.remove(at);
+    let catalogue = psgc::get_shader_nodes();
+    let node = |id: &str, kind: &str| {
+        let mut node = psgc::NodeInstance::new(id, kind, psgc::Position { x: 0.0, y: 0.0 });
+        for param in catalogue
+            .iter()
+            .filter(|meta| meta.name == kind)
+            .flat_map(|meta| meta.params.iter())
+        {
+            node.inputs.push(psgc::PinInstance::new(
+                &param.name,
+                psgc::Pin::new(
+                    &param.name,
+                    &param.name,
+                    psgc::DataType::Data(psgc::TypeInfo::new(&param.param_type)),
+                    psgc::PinType::Input,
+                ),
+            ));
+        }
+        node
+    };
+    const DECODE: &str = "raw_normal_decode";
+    for (id, kind) in [
+        (DECODE, "normal_map"),
+        ("raw_normal_uv", "frag_uv"),
+        ("raw_normal_surface", "frag_normal"),
+        ("raw_normal_position", "world_position"),
+    ] {
+        graph.add_node(node(id, kind));
+    }
+    for (from, pin, to, into) in [
+        (raw.source_node.as_str(), raw.source_pin.as_str(), DECODE, "texel"),
+        ("raw_normal_uv", "result", DECODE, "uv"),
+        ("raw_normal_surface", "result", DECODE, "normal"),
+        ("raw_normal_position", "result", DECODE, "position"),
+        (DECODE, "result", raw.target_node.as_str(), "normal"),
+    ] {
+        graph.add_connection(psgc::Connection::new(
+            from,
+            pin,
+            to,
+            into,
+            psgc::ConnectionType::Data,
+        ));
+    }
+}
+
 /// [`compile_material_graph`] for the texture indices `source` names: the
 /// compiler writes each index expression itself, so nothing patches the
 /// generated WGSL afterwards.
@@ -1125,6 +1190,7 @@ pub fn compile_material_graph_for(
     let tint = specular_tint(graph);
     let coat = clearcoat(graph);
     let mut graph = prepare(graph);
+    decode_raw_normal_samples(&mut graph);
     for node in graph.nodes.values_mut() {
         for pin in texture_pins(&node.node_type) {
             if let Some(ordinal) = node
