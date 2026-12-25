@@ -56,17 +56,27 @@ impl Parallax {
             Some(ConfigValue::Int(number)) => u32::try_from(*number).ok(),
             _ => None,
         };
-        steps.map_or_else(Self::default, |steps| Self { steps: steps.min(max) })
+        steps.map_or_else(Self::default, |steps| Self {
+            steps: steps.min(max),
+        })
     }
 
     /// The project's setting now: call it where programs are built, never per frame.
     pub fn current() -> Self {
-        Self::from_value(global_config().get(NS_PROJECT, crate::sampling::OWNER, STEPS_KEY).ok().as_ref())
+        Self::from_value(
+            global_config()
+                .get(NS_PROJECT, crate::sampling::OWNER, STEPS_KEY)
+                .ok()
+                .as_ref(),
+        )
     }
 
     /// The helper with its cap: module-scope WGSL for a program whose graph calls [`CALL`].
     pub fn wgsl(self) -> String {
-        format!("const MATERIAL_PARALLAX_STEPS: f32 = {}.0;\n{WGSL}", self.steps)
+        format!(
+            "const MATERIAL_PARALLAX_STEPS: f32 = {}.0;\n{WGSL}",
+            self.steps
+        )
     }
 }
 
@@ -77,10 +87,22 @@ mod tests {
     #[test]
     fn stored_values_read_back_and_unknown_ones_are_the_default() {
         assert_eq!(Parallax::from_value(None), Parallax::default());
-        assert_eq!(Parallax::from_value(Some(&ConfigValue::String("0".into()))).steps, 0);
-        assert_eq!(Parallax::from_value(Some(&ConfigValue::String("32".into()))).steps, 32);
-        assert_eq!(Parallax::from_value(Some(&ConfigValue::Int(4096))).steps, 128);
-        assert_eq!(Parallax::from_value(Some(&ConfigValue::String("lots".into()))), Parallax::default());
+        assert_eq!(
+            Parallax::from_value(Some(&ConfigValue::String("0".into()))).steps,
+            0
+        );
+        assert_eq!(
+            Parallax::from_value(Some(&ConfigValue::String("32".into()))).steps,
+            32
+        );
+        assert_eq!(
+            Parallax::from_value(Some(&ConfigValue::Int(4096))).steps,
+            128
+        );
+        assert_eq!(
+            Parallax::from_value(Some(&ConfigValue::String("lots".into()))),
+            Parallax::default()
+        );
         assert!(STEP_CHOICES.contains(&Parallax::default().steps));
     }
 
@@ -89,7 +111,9 @@ mod tests {
         let text = Parallax { steps: 16 }.wgsl();
         assert!(text.starts_with("const MATERIAL_PARALLAX_STEPS: f32 = 16.0;\n"));
         assert!(text.contains(&format!("fn {CALL}")) && text.contains(&format!("fn {BLEND_CALL}")));
-        assert!(called_by("let p = material_parallax_blend_uv(a, b, 0.5, uv, n, v, 0.02);"));
+        assert!(called_by(
+            "let p = material_parallax_blend_uv(a, b, 0.5, uv, n, v, 0.02);"
+        ));
         assert!(!called_by("let p = uv;"));
     }
 

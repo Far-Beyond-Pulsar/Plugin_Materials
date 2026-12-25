@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::graph::{compile_material_graph_for, texture_assets, TextureSource};
+use crate::graph::{TextureSource, compile_material_graph_for, texture_assets};
 use helio_mats::asset::SHADER_GRAPH_FILE;
 
 /// A graph material ready to host in a preview shader.

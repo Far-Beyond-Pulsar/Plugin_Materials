@@ -49,17 +49,28 @@ fn require_gpu() -> bool {
 fn gpu(bindless: bool) -> Option<Gpu> {
     let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-    let usable = adapter
-        .as_ref()
-        .filter(|adapter| !bindless || adapter.features().contains(helio_mats::BINDLESS_MATERIAL_FEATURES));
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let usable = adapter.as_ref().filter(|adapter| {
+        !bindless
+            || adapter
+                .features()
+                .contains(helio_mats::BINDLESS_MATERIAL_FEATURES)
+    });
     let Some(adapter) = usable else {
-        assert!(!require_gpu(), "PULSAR_REQUIRE_GPU=1 and no adapter for bindless={bindless}");
+        assert!(
+            !require_gpu(),
+            "PULSAR_REQUIRE_GPU=1 and no adapter for bindless={bindless}"
+        );
         eprintln!("texture anisotropy: no adapter for bindless={bindless}; skipped");
         return None;
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: if bindless { helio_mats::BINDLESS_MATERIAL_FEATURES } else { wgpu::Features::empty() },
+        required_features: if bindless {
+            helio_mats::BINDLESS_MATERIAL_FEATURES
+        } else {
+            wgpu::Features::empty()
+        },
         required_limits: adapter.limits(),
         ..Default::default()
     }))
@@ -85,7 +96,13 @@ fn noise_levels() -> Vec<(u32, Vec<u8>)> {
     let mut side = SIZE;
     let mut levels = Vec::new();
     for _ in 0..LEVELS {
-        levels.push((side, level.iter().flat_map(|t| t.map(|c| (c * 255.0 + 0.5) as u8)).collect()));
+        levels.push((
+            side,
+            level
+                .iter()
+                .flat_map(|t| t.map(|c| (c * 255.0 + 0.5) as u8))
+                .collect(),
+        ));
         if side == 1 {
             break;
         }
@@ -178,22 +195,34 @@ impl<'a> Run<'a> {
         angle: f32,
         textures: &[wgpu::Texture],
     ) -> Self {
-        let config = MaterialBindingConfig { mode, max_textures: textures.len() + 1 };
+        let config = MaterialBindingConfig {
+            mode,
+            max_textures: textures.len() + 1,
+        };
         let frag = wgpu::ShaderStages::FRAGMENT;
         let mut layout_entries = Vec::new();
         config.append_layout_entries_sampled(&sampling, &mut layout_entries, 0, frag);
         let layout_group = gpu
             .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &layout_entries });
-        let pipeline_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout_group)],
-            immediate_size: 0,
-        });
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &layout_entries,
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout_group)],
+                immediate_size: 0,
+            });
         // Slot 0 is the fallback; vid k names physical slot k.
         let fallback = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -216,28 +245,51 @@ impl<'a> Run<'a> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        gpu.queue.write_buffer(&entries, 0, bytemuck::cast_slice(&words));
+        gpu.queue
+            .write_buffer(&entries, 0, bytemuck::cast_slice(&words));
         let first = sampler(gpu, first_anisotropy);
         let alt = (sampling.extra_samplers() == 1).then(|| sampler(gpu, sampling.alternative));
         let source = config.lower_scene_texture_table_sampled(
             &sampling,
             &helio_mats::without_texture_demand(&program(angle)),
         );
-        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("anisotropy"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("anisotropy"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
         let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
         let mut bind_entries = Vec::new();
         let samplers: Vec<&wgpu::Sampler> = std::iter::once(&first).chain(alt.as_ref()).collect();
         let graph_textures = helio_mats::create_empty_graph_textures(&gpu.device);
-        config.append_bind_group_entries_sampled(&sampling, &mut bind_entries, 0, &view_refs, samplers, &entries, &graph_textures);
+        config.append_bind_group_entries_sampled(
+            &sampling,
+            &mut bind_entries,
+            0,
+            &view_refs,
+            samplers,
+            &entries,
+            &graph_textures,
+        );
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout_group,
             entries: &bind_entries,
         });
-        Self { gpu, config, sampling, first, alt, entries, views, module, layout_group, group, pipeline_layout }
+        Self {
+            gpu,
+            config,
+            sampling,
+            first,
+            alt,
+            entries,
+            views,
+            module,
+            layout_group,
+            group,
+            pipeline_layout,
+        }
     }
 
     /// The target after `entry_point` drew: luma of every pixel, 0 to 1.
@@ -245,7 +297,11 @@ impl<'a> Run<'a> {
         let device = &self.gpu.device;
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: TARGET,
+                height: TARGET,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -290,7 +346,10 @@ impl<'a> Run<'a> {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -316,15 +375,24 @@ impl<'a> Run<'a> {
                     rows_per_image: Some(TARGET),
                 },
             },
-            wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: TARGET,
+                height: TARGET,
+                depth_or_array_layers: 1,
+            },
         );
         self.gpu.queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = readback.slice(..).get_mapped_range().unwrap();
         let luma = data
             .chunks_exact(4)
-            .map(|p| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0)
+            .map(|p| {
+                (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
+                    / 255.0
+            })
             .collect();
         drop(data);
         readback.unmap();
@@ -338,7 +406,11 @@ fn textures(gpu: &Gpu) -> Vec<wgpu::Texture> {
         .map(|_| {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("noise"),
-                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: levels.len() as u32,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -361,7 +433,11 @@ fn textures(gpu: &Gpu) -> Vec<wgpu::Texture> {
                         bytes_per_row: Some(side * 4),
                         rows_per_image: Some(*side),
                     },
-                    wgpu::Extent3d { width: *side, height: *side, depth_or_array_layers: 1 },
+                    wgpu::Extent3d {
+                        width: *side,
+                        height: *side,
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
             texture
@@ -379,12 +455,19 @@ fn contrast(pixels: &[f32]) -> f32 {
     (pixels.iter().map(|p| (p - mean).powi(2)).sum::<f32>() / pixels.len() as f32).sqrt()
 }
 
-const MODES: [(MaterialBindingMode, bool); 2] =
-    [(MaterialBindingMode::BindingArray, true), (MaterialBindingMode::Expanded, false)];
+const MODES: [(MaterialBindingMode, bool); 2] = [
+    (MaterialBindingMode::BindingArray, true),
+    (MaterialBindingMode::Expanded, false),
+];
 const ANGLES: [f32; 3] = [0.0, 0.5, 1.2];
 
 fn sampling(method: AnisotropyMethod) -> SceneSampling {
-    SceneSampling { method, project: PROJECT, alternative: ALTERNATIVE, anisotropic_demand: false }
+    SceneSampling {
+        method,
+        project: PROJECT,
+        alternative: ALTERNATIVE,
+        anisotropic_demand: false,
+    }
 }
 
 /// A project with no key: the global method reads every texture with the project's sampler
@@ -395,11 +478,22 @@ fn global_reads_every_texture_with_the_projects_sampler() {
         let Some(gpu) = gpu(bindless) else { continue };
         let textures = textures(&gpu);
         for angle in ANGLES {
-            let run = Run::new(&gpu, mode, sampling(AnisotropyMethod::Global), PROJECT, angle, &textures);
+            let run = Run::new(
+                &gpu,
+                mode,
+                sampling(AnisotropyMethod::Global),
+                PROJECT,
+                angle,
+                &textures,
+            );
             for index in 0..CLASSES.len() {
                 let shared = run.render(&format!("shared_{index}"));
                 let plain = run.render(&format!("plain_{index}"));
-                assert_eq!(shared, plain, "{mode:?} angle {angle} class {}: global must not change a pixel", CLASSES[index]);
+                assert_eq!(
+                    shared, plain,
+                    "{mode:?} angle {angle} class {}: global must not change a pixel",
+                    CLASSES[index]
+                );
             }
         }
     }
@@ -414,11 +508,26 @@ fn gradient_limits_the_footprint_like_a_hardware_sampler_of_that_limit() {
         let Some(gpu) = gpu(bindless) else { continue };
         let textures = textures(&gpu);
         for angle in ANGLES {
-            let gradient = Run::new(&gpu, mode, sampling(AnisotropyMethod::Gradient), 16, angle, &textures);
+            let gradient = Run::new(
+                &gpu,
+                mode,
+                sampling(AnisotropyMethod::Gradient),
+                16,
+                angle,
+                &textures,
+            );
             // The references: the same plane read by hardware samplers of 8 (the project's),
             // 2, 16 and 4.
             let hardware = |limit: u32| {
-                Run::new(&gpu, mode, sampling(AnisotropyMethod::Global), limit, angle, &textures).render("plain_0")
+                Run::new(
+                    &gpu,
+                    mode,
+                    sampling(AnisotropyMethod::Global),
+                    limit,
+                    angle,
+                    &textures,
+                )
+                .render("plain_0")
             };
             let by_limit = [(0usize, PROJECT), (1, 2), (2, 16), (3, 4)];
             let blurry = hardware(2);
@@ -451,7 +560,9 @@ fn gradient_limits_the_footprint_like_a_hardware_sampler_of_that_limit() {
             assert_ne!(contrast(&two), contrast(&sixteen), "{mode:?} angle {angle}");
         }
     }
-    eprintln!("gradient method, worst mean error against a hardware sampler of the same limit: {worst:.5} (luma 0..1)");
+    eprintln!(
+        "gradient method, worst mean error against a hardware sampler of the same limit: {worst:.5} (luma 0..1)"
+    );
 }
 
 /// The classes method: the class picks the project's sampler or the alternative, and the pixels
@@ -462,21 +573,58 @@ fn classes_pick_one_of_two_samplers() {
         let Some(gpu) = gpu(bindless) else { continue };
         let textures = textures(&gpu);
         for angle in ANGLES {
-            let classes = Run::new(&gpu, mode, sampling(AnisotropyMethod::Classes), PROJECT, angle, &textures);
-            let project = Run::new(&gpu, mode, sampling(AnisotropyMethod::Global), PROJECT, angle, &textures).render("plain_0");
-            let alternative =
-                Run::new(&gpu, mode, sampling(AnisotropyMethod::Global), ALTERNATIVE, angle, &textures).render("plain_0");
+            let classes = Run::new(
+                &gpu,
+                mode,
+                sampling(AnisotropyMethod::Classes),
+                PROJECT,
+                angle,
+                &textures,
+            );
+            let project = Run::new(
+                &gpu,
+                mode,
+                sampling(AnisotropyMethod::Global),
+                PROJECT,
+                angle,
+                &textures,
+            )
+            .render("plain_0");
+            let alternative = Run::new(
+                &gpu,
+                mode,
+                sampling(AnisotropyMethod::Global),
+                ALTERNATIVE,
+                angle,
+                &textures,
+            )
+            .render("plain_0");
             let mask = sampling(AnisotropyMethod::Classes).alternative_mask();
             for index in 0..CLASSES.len() {
                 let got = classes.render(&format!("shared_{index}"));
                 let alt = mask >> CLASSES[index] & 1 == 1;
                 let want = if alt { &alternative } else { &project };
                 let error = mean_abs_difference(&got, want);
-                eprintln!("{mode:?} angle {angle:.1}: class {} -> {}: error {error:.6}", CLASSES[index], if alt { "alternative" } else { "project" });
-                assert!(error < 1e-6, "{mode:?} class {} reads with its sampler: error {error}", CLASSES[index]);
+                eprintln!(
+                    "{mode:?} angle {angle:.1}: class {} -> {}: error {error:.6}",
+                    CLASSES[index],
+                    if alt { "alternative" } else { "project" }
+                );
+                assert!(
+                    error < 1e-6,
+                    "{mode:?} class {} reads with its sampler: error {error}",
+                    CLASSES[index]
+                );
             }
             assert_eq!(classes.sampling.method, AnisotropyMethod::Classes);
-            let _ = (&classes.first, &classes.alt, &classes.entries, &classes.views, &classes.layout_group, &classes.config);
+            let _ = (
+                &classes.first,
+                &classes.alt,
+                &classes.entries,
+                &classes.views,
+                &classes.layout_group,
+                &classes.config,
+            );
         }
     }
 }

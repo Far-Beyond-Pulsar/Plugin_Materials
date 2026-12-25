@@ -106,7 +106,11 @@ impl Feature for MaterialsFeature {
                         build.env.setting::<GpuMirrorHandle>(),
                         build.env.setting::<MaterialSampler>(),
                         build.env.setting::<TextureDemandPort>(),
-                        build.env.setting::<helio_mats::FeedbackLayout>().copied().unwrap_or_default(),
+                        build
+                            .env
+                            .setting::<helio_mats::FeedbackLayout>()
+                            .copied()
+                            .unwrap_or_default(),
                     );
                     build.graph.add_frame_input_publisher(Box::new(table));
                     Ok(())
@@ -168,7 +172,8 @@ impl SceneMaterialTextures {
             ports,
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
-            table: MaterialTextureTable::new(device, queue, sampler, demand).with_feedback_layout(layout),
+            table: MaterialTextureTable::new(device, queue, sampler, demand)
+                .with_feedback_layout(layout),
         }
     }
 }
@@ -213,7 +218,9 @@ impl FrameInputPublisher for SceneMaterialTextures {
         // A frame in which the store did not change costs one comparison.
         self.table
             .sync(ctx.device, ctx.queue, &guard)
-            .map_err(|message| helio_core::Error::InvalidPassConfig(format!("SceneDB {message}")))?;
+            .map_err(|message| {
+                helio_core::Error::InvalidPassConfig(format!("SceneDB {message}"))
+            })?;
         drop(guard);
         self.current = Some(self.table.snapshot());
         Ok(())

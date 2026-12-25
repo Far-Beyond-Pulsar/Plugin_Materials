@@ -22,16 +22,16 @@ pub mod compute;
 #[cfg(feature = "gpu")]
 pub mod cut_out_opacity;
 #[cfg(feature = "gpu")]
+pub mod depth_behind;
+#[cfg(feature = "gpu")]
 pub mod feedback;
 #[cfg(feature = "host-rows")]
 pub mod host_rows;
 #[cfg(feature = "instances")]
 pub mod instance;
+pub mod light_through;
 #[cfg(feature = "gpu")]
 pub mod material;
-#[cfg(feature = "gpu")]
-pub mod depth_behind;
-pub mod light_through;
 #[cfg(feature = "gpu")]
 pub mod parallax;
 #[cfg(feature = "gpu")]
@@ -57,7 +57,7 @@ pub mod vg_alpha;
 pub use compute::{MaterialProgram, MaterialPrograms};
 #[cfg(feature = "gpu")]
 pub use cut_out_opacity::{
-    CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutPart, CutOutTest, cut_out_opacity,
+    cut_out_opacity, CutOutAlpha, CutOutDetail, CutOutOpacity, CutOutPart, CutOutTest,
 };
 #[cfg(feature = "gpu")]
 pub use feedback::{FeedbackConfig, FeedbackLayout, SamplePattern};
@@ -95,8 +95,8 @@ pub use shader::{
 pub use table::{
     create_demand_buffer, create_demand_buffer_with_tiles, create_empty_graph_textures,
     create_entry_buffer, create_feedback_buffer, create_identity_entries, demand_tile_words,
-    MaterialStandIn, MaterialTable, MaterialTextureTable, TableSyncReport, TableSyncStats, TextureDemandPort,
-    MATERIAL_TEXTURE_DATA_WORDS, MIN_ENTRY_IDS,
+    MaterialStandIn, MaterialTable, MaterialTextureTable, TableSyncReport, TableSyncStats,
+    TextureDemandPort, MATERIAL_TEXTURE_DATA_WORDS, MIN_ENTRY_IDS,
 };
 #[cfg(feature = "gpu")]
 pub use texture::{

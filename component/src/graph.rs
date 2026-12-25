@@ -1137,7 +1137,12 @@ fn decode_raw_normal_samples(graph: &mut psgc::GraphDescription) {
         graph.add_node(node(id, kind));
     }
     for (from, pin, to, into) in [
-        (raw.source_node.as_str(), raw.source_pin.as_str(), DECODE, "texel"),
+        (
+            raw.source_node.as_str(),
+            raw.source_pin.as_str(),
+            DECODE,
+            "texel",
+        ),
         ("raw_normal_uv", "result", DECODE, "uv"),
         ("raw_normal_surface", "result", DECODE, "normal"),
         ("raw_normal_position", "result", DECODE, "position"),
@@ -2026,9 +2031,11 @@ mod transmission_tests {
     fn a_clearcoat_is_compiled_into_the_surface() {
         let mut graph = graph_with_transmission(None);
         assert!(clearcoat(&graph).is_none());
-        assert!(!compile_material_graph(&graph, &Default::default())
-            .unwrap()
-            .contains("SURFACE_FLAG_CLEARCOAT"));
+        assert!(
+            !compile_material_graph(&graph, &Default::default())
+                .unwrap()
+                .contains("SURFACE_FLAG_CLEARCOAT")
+        );
         if let Some(output) = graph.nodes.get_mut("out") {
             output
                 .properties

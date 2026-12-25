@@ -62,10 +62,14 @@ struct Gpu {
 
 fn gpu(bindless: bool) -> Option<Gpu> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
-    let usable = adapter
-        .as_ref()
-        .filter(|adapter| !bindless || adapter.features().contains(helio_mats::BINDLESS_MATERIAL_FEATURES));
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let usable = adapter.as_ref().filter(|adapter| {
+        !bindless
+            || adapter
+                .features()
+                .contains(helio_mats::BINDLESS_MATERIAL_FEATURES)
+    });
     let Some(adapter) = usable else {
         assert!(
             !require_gpu(),
@@ -218,7 +222,9 @@ impl Gpu {
         readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, |result| result.unwrap());
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
         let words = {
             let data = readback.slice(..).get_mapped_range().unwrap();
             data.chunks_exact(4)
@@ -255,12 +261,22 @@ impl DepthSpec {
     /// A one-layer depth of `extent` pixels a side (larger than `FRAME`: the
     /// frame is the corner of it, as under dynamic resolution).
     fn own(extent: u32) -> Self {
-        Self { extent, layers: 1, layer: 0, shared: None }
+        Self {
+            extent,
+            layers: 1,
+            layer: 0,
+            shared: None,
+        }
     }
 
     /// A depth array of `layers` eyes, FRAME pixels a side, for the scene of `layer`.
     fn eyes(depth: &wgpu::Texture, layer: u32) -> Self {
-        Self { extent: FRAME, layers: depth.depth_or_array_layers(), layer, shared: Some(depth.clone()) }
+        Self {
+            extent: FRAME,
+            layers: depth.depth_or_array_layers(),
+            layer,
+            shared: Some(depth.clone()),
+        }
     }
 }
 
@@ -292,7 +308,15 @@ impl Scene {
         feedback_config: feedback::FeedbackConfig,
         inputs: Option<Inputs>,
     ) -> Self {
-        Self::build(gpu, bindless, quads, feedback_layout, feedback_config, inputs, DepthSpec::own(FRAME))
+        Self::build(
+            gpu,
+            bindless,
+            quads,
+            feedback_layout,
+            feedback_config,
+            inputs,
+            DepthSpec::own(FRAME),
+        )
     }
 
     /// A scene whose frame depth is `depth` (see [`DepthSpec`]).
@@ -309,7 +333,12 @@ impl Scene {
         let config = binding(bindless);
         let table = quads
             .iter()
-            .map(|quad| format!("vec4<f32>({:?}, {:?}, {:?}, {:?})", quad.rect[0], quad.rect[1], quad.rect[2], quad.rect[3]))
+            .map(|quad| {
+                format!(
+                    "vec4<f32>({:?}, {:?}, {:?}, {:?})",
+                    quad.rect[0], quad.rect[1], quad.rect[2], quad.rect[3]
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let depths = quads
@@ -434,7 +463,8 @@ impl Scene {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
@@ -484,7 +514,14 @@ impl Scene {
                 resource: rows.as_entire_binding(),
             },
         ];
-        config.append_bind_group_entries(&mut entries, 2, &view_refs, &sampler, &texture_entries, &graph_textures);
+        config.append_bind_group_entries(
+            &mut entries,
+            2,
+            &view_refs,
+            &sampler,
+            &texture_entries,
+            &graph_textures,
+        );
         config.append_feedback_bind_group_entries(&mut entries, 2, &textures, &depth_view);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -515,14 +552,19 @@ impl Scene {
     /// The demand words after the depth prepass and the feedback pass of frame
     /// `frame` (the table's demand buffer reset first).
     fn frame(&self, sample: u64) -> Vec<u32> {
-        self.frame_at(feedback::origin(self.config.pattern, self.layout.divisor, sample))
+        self.frame_at(feedback::origin(
+            self.config.pattern,
+            self.layout.divisor,
+            sample,
+        ))
     }
 
     /// [`Self::frame`] sampling the texel `origin` of each block.
     fn frame_at(&self, origin: [u32; 2]) -> Vec<u32> {
         let gpu = &self.gpu;
         let params = TextureFeedbackParams::new(origin, self.layout, self.config);
-        gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        gpu.queue
+            .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         gpu.queue
             .write_buffer(&self.demand, 0, &vec![0xFFu8; SLOTS * 4]);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -618,7 +660,10 @@ fn config(pattern: feedback::SamplePattern) -> feedback::FeedbackConfig {
     }
 }
 
-const PATTERNS: [feedback::SamplePattern; 2] = [feedback::SamplePattern::Bayer, feedback::SamplePattern::Raster];
+const PATTERNS: [feedback::SamplePattern; 2] = [
+    feedback::SamplePattern::Bayer,
+    feedback::SamplePattern::Raster,
+];
 
 /// Runs `check` for every divisor and pattern in every binding mode the adapter
 /// can run; returns how many runs there were.
@@ -626,7 +671,13 @@ fn each_layout(name: &str, quads: &[Quad], check: impl Fn(&Scene)) -> usize {
     let mut ran = 0;
     for divisor in DIVISORS {
         for pattern in PATTERNS {
-            ran += each_mode_with(&format!("{name} 1/{divisor} {pattern:?}"), quads, layout(divisor), config(pattern), &check);
+            ran += each_mode_with(
+                &format!("{name} 1/{divisor} {pattern:?}"),
+                quads,
+                layout(divisor),
+                config(pattern),
+                &check,
+            );
         }
     }
     ran
@@ -696,7 +747,10 @@ fn what_is_hidden_notes_nothing_and_what_is_visible_notes() {
     let ran = each_layout("visibility", &quads, |scene| {
         for sample in 0..u64::from(scene.layout.block_texels()) {
             let words = scene.frame(sample);
-            assert_ne!(words[1], UNSEEN, "the background shows between the others (sample {sample})");
+            assert_ne!(
+                words[1], UNSEEN,
+                "the background shows between the others (sample {sample})"
+            );
             assert_ne!(words[2], UNSEEN, "the near quad shows (sample {sample})");
             assert_eq!(words[3], UNSEEN, "behind the near quad (sample {sample})");
             assert_ne!(words[4], UNSEEN, "the sloped quad shows (sample {sample})");
@@ -713,9 +767,22 @@ fn what_is_hidden_notes_nothing_and_what_is_visible_notes() {
 /// pixel) and hidden with none.
 #[test]
 fn the_guards_tolerances_are_the_configs() {
-    let flat = [quad([0, 0, 64, 64], 0.5, 1), quad([8, 8, 56, 56], 0.4999, 2)];
-    let steep = Quad { rect: [0.0, 0.0, 64.0, 64.0], depth: [0.2, 0.9], slot: 1, uv_scale: 1.0 };
-    let behind = Quad { rect: [0.0, 0.0, 64.0, 64.0], depth: [0.196, 0.896], slot: 2, uv_scale: 1.0 };
+    let flat = [
+        quad([0, 0, 64, 64], 0.5, 1),
+        quad([8, 8, 56, 56], 0.4999, 2),
+    ];
+    let steep = Quad {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        depth: [0.2, 0.9],
+        slot: 1,
+        uv_scale: 1.0,
+    };
+    let behind = Quad {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        depth: [0.196, 0.896],
+        slot: 2,
+        uv_scale: 1.0,
+    };
     let sloped = [steep, behind];
     for divisor in DIVISORS {
         let mut ran = 0;
@@ -724,20 +791,34 @@ fn the_guards_tolerances_are_the_configs() {
             (
                 "the largest tolerance, flat",
                 &flat,
-                feedback::FeedbackConfig { depth_epsilon: 1.0e-3, ..Default::default() },
+                feedback::FeedbackConfig {
+                    depth_epsilon: 1.0e-3,
+                    ..Default::default()
+                },
                 false,
             ),
-            ("shipped slope allowance, steep", &sloped, Default::default(), false),
+            (
+                "shipped slope allowance, steep",
+                &sloped,
+                Default::default(),
+                false,
+            ),
             (
                 "no slope allowance, steep",
                 &sloped,
-                feedback::FeedbackConfig { depth_slope_scale: 0.0, ..Default::default() },
+                feedback::FeedbackConfig {
+                    depth_slope_scale: 0.0,
+                    ..Default::default()
+                },
                 true,
             ),
             (
                 "the largest slope allowance, steep",
                 &sloped,
-                feedback::FeedbackConfig { depth_slope_scale: 4.0, ..Default::default() },
+                feedback::FeedbackConfig {
+                    depth_slope_scale: 4.0,
+                    ..Default::default()
+                },
                 false,
             ),
         ];
@@ -769,7 +850,12 @@ fn quads_straddling_an_edge_record_the_surfaces_exact_level() {
         // ... a nearer surface whose edge cuts through the pass's pixels.
         quad([0, 0, 29, 64], 0.5, 2),
         // A sloped nearer one, its edge at an angle.
-        Quad { rect: [40.0, 0.0, 64.0, 64.0], depth: [0.3, 0.9], slot: 3, uv_scale: 1.0 },
+        Quad {
+            rect: [40.0, 0.0, 64.0, 64.0],
+            depth: [0.3, 0.9],
+            slot: 3,
+            uv_scale: 1.0,
+        },
     ];
     let ran = each_layout("edge quads", &quads, |scene| {
         for sample in 0..u64::from(scene.layout.block_texels()) {
@@ -807,14 +893,35 @@ fn every_pixel_is_sampled_within_a_cycle_of_runs() {
             .collect();
         let texel = [37 % divisor, 22 % divisor];
         for (origin, seen) in &runs {
-            assert_eq!(*seen, *origin == texel, "origin {origin:?} for the pixel's texel {texel:?}");
+            assert_eq!(
+                *seen,
+                *origin == texel,
+                "origin {origin:?} for the pixel's texel {texel:?}"
+            );
         }
-        let in_first_cycle = runs[..cycle as usize].iter().filter(|(_, seen)| *seen).count();
-        let middle = feedback::origin(scene.config.pattern, divisor, u64::from(scene.layout.block_texels() / 2));
-        assert_eq!(in_first_cycle, if texel == middle { 2 } else { 1 }, "{texel:?} in a cycle of {cycle}");
+        let in_first_cycle = runs[..cycle as usize]
+            .iter()
+            .filter(|(_, seen)| *seen)
+            .count();
+        let middle = feedback::origin(
+            scene.config.pattern,
+            divisor,
+            u64::from(scene.layout.block_texels() / 2),
+        );
+        assert_eq!(
+            in_first_cycle,
+            if texel == middle { 2 } else { 1 },
+            "{texel:?} in a cycle of {cycle}"
+        );
         // And the cycle repeats.
-        let first: Vec<bool> = runs[..cycle as usize].iter().map(|(_, seen)| *seen).collect();
-        let second: Vec<bool> = runs[cycle as usize..].iter().map(|(_, seen)| *seen).collect();
+        let first: Vec<bool> = runs[..cycle as usize]
+            .iter()
+            .map(|(_, seen)| *seen)
+            .collect();
+        let second: Vec<bool> = runs[cycle as usize..]
+            .iter()
+            .map(|(_, seen)| *seen)
+            .collect();
         assert_eq!(first, second);
     });
     eprintln!("coverage: {ran} run(s)");
@@ -847,10 +954,22 @@ fn a_depth_larger_than_the_frame_is_read_inside_the_frames_size() {
         for pattern in PATTERNS {
             for bindless in [true, false] {
                 for (name, quads) in &scenes {
-                    let Some(device) = devices[usize::from(bindless)].as_ref() else { continue };
-                    let copy = || Gpu { device: device.device.clone(), queue: device.queue.clone() };
+                    let Some(device) = devices[usize::from(bindless)].as_ref() else {
+                        continue;
+                    };
+                    let copy = || Gpu {
+                        device: device.device.clone(),
+                        queue: device.queue.clone(),
+                    };
                     for extent in [FRAME * 2, FRAME + 5] {
-                        let own = Scene::new(copy(), bindless, quads, layout(divisor), config(pattern), None);
+                        let own = Scene::new(
+                            copy(),
+                            bindless,
+                            quads,
+                            layout(divisor),
+                            config(pattern),
+                            None,
+                        );
                         let larger = Scene::build(
                             copy(),
                             bindless,
@@ -886,10 +1005,22 @@ fn a_depth_larger_than_the_frame_is_read_inside_the_frames_size() {
 /// eye 0's depth is nearer than it: reading eye 0's layer for eye 1 hides it).
 fn eye_quads() -> [Vec<Quad>; 2] {
     [
-        vec![quad([0, 0, 32, 32], 0.9, 1), Quad { uv_scale: 1.5, ..quad([40, 40, 48, 48], 0.5, 2) }],
         vec![
-            Quad { uv_scale: 1.5, ..quad([0, 0, 64, 64], 0.3, 1) },
-            Quad { uv_scale: 1.5, ..quad([8, 8, 24, 24], 0.5, 3) },
+            quad([0, 0, 32, 32], 0.9, 1),
+            Quad {
+                uv_scale: 1.5,
+                ..quad([40, 40, 48, 48], 0.5, 2)
+            },
+        ],
+        vec![
+            Quad {
+                uv_scale: 1.5,
+                ..quad([0, 0, 64, 64], 0.3, 1)
+            },
+            Quad {
+                uv_scale: 1.5,
+                ..quad([8, 8, 24, 24], 0.5, 3)
+            },
         ],
     ]
 }
@@ -903,11 +1034,19 @@ const UNION: [(usize, i32); 3] = [(1, 2), (2, 5), (3, 4)];
 
 /// Both eyes' scenes over one depth array, one demand buffer and one parameter
 /// buffer: what a multiview frame's two layers are.
-fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) -> Option<[Scene; 2]> {
+fn eye_scenes(
+    bindless: bool,
+    divisor: u32,
+    pattern: feedback::SamplePattern,
+) -> Option<[Scene; 2]> {
     let first = gpu(bindless)?;
     let depth = first.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("multiview frame depth"),
-        size: wgpu::Extent3d { width: FRAME, height: FRAME, depth_or_array_layers: 2 },
+        size: wgpu::Extent3d {
+            width: FRAME,
+            height: FRAME,
+            depth_or_array_layers: 2,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -923,7 +1062,10 @@ fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) ->
     let quads = eye_quads();
     let make = |eye: usize| {
         Scene::build(
-            Gpu { device: first.device.clone(), queue: first.queue.clone() },
+            Gpu {
+                device: first.device.clone(),
+                queue: first.queue.clone(),
+            },
             bindless,
             &quads[eye],
             layout(divisor),
@@ -945,8 +1087,14 @@ fn eye_scenes(bindless: bool, divisor: u32, pattern: feedback::SamplePattern) ->
 fn run_eyes(scenes: &[Scene; 2], eyes: &[usize], origin: [u32; 2]) -> Vec<u32> {
     let first = &scenes[0];
     let params = TextureFeedbackParams::new(origin, first.layout, first.config);
-    first.gpu.queue.write_buffer(&first.params, 0, bytemuck::bytes_of(&params));
-    first.gpu.queue.write_buffer(&first.demand, 0, &vec![0xFFu8; SLOTS * 4]);
+    first
+        .gpu
+        .queue
+        .write_buffer(&first.params, 0, bytemuck::bytes_of(&params));
+    first
+        .gpu
+        .queue
+        .write_buffer(&first.demand, 0, &vec![0xFFu8; SLOTS * 4]);
     let mut encoder = first.gpu.device.create_command_encoder(&Default::default());
     for eye in eyes {
         scenes[*eye].encode(&mut encoder, origin);
@@ -967,10 +1115,13 @@ fn both_eyes_feed_one_union_and_a_texture_one_eye_sees_is_demanded() {
     for divisor in DIVISORS {
         for pattern in PATTERNS {
             for bindless in [true, false] {
-                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else { continue };
+                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else {
+                    continue;
+                };
                 for sample in 0..u64::from(scenes[0].layout.block_texels()) {
                     let origin = feedback::origin(pattern, divisor, sample);
-                    let context = format!("1/{divisor} {pattern:?} bindless={bindless} sample {sample}");
+                    let context =
+                        format!("1/{divisor} {pattern:?} bindless={bindless} sample {sample}");
                     // Both eyes in one measurement: the union.
                     let both = run_eyes(&scenes, &[0, 1], origin);
                     for (slot, expected) in UNION {
@@ -984,7 +1135,11 @@ fn both_eyes_feed_one_union_and_a_texture_one_eye_sees_is_demanded() {
                     assert_eq!(level(left[2]), 5, "{context}");
                     let right = run_eyes(&scenes, &[1], origin);
                     assert_eq!(right[2], UNSEEN, "slot 2 is eye 0's only, {context}");
-                    assert_eq!(level(right[1]), 2, "eye 1 sees slot 1 at level 2, {context}");
+                    assert_eq!(
+                        level(right[1]),
+                        2,
+                        "eye 1 sees slot 1 at level 2, {context}"
+                    );
                     assert_eq!(level(right[3]), 4, "{context}");
                     ran += 1;
                 }
@@ -1006,7 +1161,9 @@ fn the_clocks_eyes_measure_every_eye_within_the_bound() {
     for divisor in DIVISORS {
         for pattern in PATTERNS {
             for bindless in [true, false] {
-                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else { continue };
+                let Some(scenes) = eye_scenes(bindless, divisor, pattern) else {
+                    continue;
+                };
                 let mut clock = feedback::FeedbackClock::default();
                 let mut measured = [i32::MAX; SLOTS];
                 let mut first_seen = [None; SLOTS];
@@ -1024,7 +1181,10 @@ fn the_clocks_eyes_measure_every_eye_within_the_bound() {
                     ran += 1;
                 }
                 for (slot, expected) in UNION {
-                    assert_eq!(measured[slot], expected, "slot {slot} 1/{divisor} {pattern:?} bindless={bindless}");
+                    assert_eq!(
+                        measured[slot], expected,
+                        "slot {slot} 1/{divisor} {pattern:?} bindless={bindless}"
+                    );
                     assert!(
                         first_seen[slot].unwrap() < bound,
                         "slot {slot} was first noted by run {:?}, past the bound of {bound}",
@@ -1055,16 +1215,17 @@ mod frame_path {
     use std::time::{Duration, Instant};
 
     use engine_backend::scene::texture_demand_feedback::{
-        live_ids, DemandEncoding, TextureDemandFeedback,
+        DemandEncoding, TextureDemandFeedback, live_ids,
     };
     use helio_component::cooked_texture::TextureUse;
     use helio_component::texture_assets::{
-        decode_image_file, reconcile_detail, resident_slot_staged, TEXTURE_ASSET_KIND,
-    };
-    use pulsar_scenedb::gpu::{
-        EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, TextureStore, UploadBudget,
+        TEXTURE_ASSET_KIND, decode_image_file, reconcile_detail, resident_slot_staged,
     };
     use pulsar_scenedb::AssetId;
+    use pulsar_scenedb::gpu::{
+        EngineGpuContext, GpuMirrorHandle, SceneGpuConfig, SceneGpuStore, TextureStore,
+        UploadBudget,
+    };
 
     use super::*;
 
@@ -1137,12 +1298,20 @@ mod frame_path {
             .enumerate()
             .map(|(index, name)| {
                 let path = dir.path().join(format!("{name}.png"));
-                image::RgbImage::from_fn(512, 512, |x, y| image::Rgb([(x * 3 + index as u32) as u8, (y * 5) as u8, 30]))
-                    .save(&path)
-                    .unwrap();
+                image::RgbImage::from_fn(512, 512, |x, y| {
+                    image::Rgb([(x * 3 + index as u32) as u8, (y * 5) as u8, 30])
+                })
+                .save(&path)
+                .unwrap();
                 let image = decode_image_file(&path).unwrap();
-                resident_slot_staged(AssetId::of(TEXTURE_ASSET_KIND, name), 1, &image, TextureUse::Color, &mirror)
-                    .unwrap()
+                resident_slot_staged(
+                    AssetId::of(TEXTURE_ASSET_KIND, name),
+                    1,
+                    &image,
+                    TextureUse::Color,
+                    &mirror,
+                )
+                .unwrap()
             })
             .collect();
         finish_uploads(&queue, &textures);
@@ -1165,7 +1334,10 @@ mod frame_path {
         refresh(&mut table);
         // The scene's programs are lowered for an expanded device (below), which compiles the tiled read in: their
         // feedback buffer carries its request bitmap, which the table of this (binding array) device does not make.
-        assert!(port.buffer().is_some(), "the table published its demand buffer");
+        assert!(
+            port.buffer().is_some(),
+            "the table published its demand buffer"
+        );
         let demand = helio_mats::create_demand_buffer_with_tiles(
             &device,
             table.entry_ids(),
@@ -1175,20 +1347,29 @@ mod frame_path {
         // Near: 64 texels over 64 pixels, level 0. Far: all 512 texels over 7 pixels,
         // level 6. The quads sit apart so each is visible whole.
         let quads = [
-            Quad { uv_scale: 0.125, ..quad([0, 0, 40, 40], 0.5, near) },
+            Quad {
+                uv_scale: 0.125,
+                ..quad([0, 0, 40, 40], 0.5, near)
+            },
             quad([48, 48, 55, 55], 0.5, far),
         ];
         let layout = feedback::FeedbackLayout::default();
         let build_scene = |table: &helio_mats::MaterialTextureTable| {
             let bindings = table.bindings();
             Scene::new(
-                Gpu { device: gpu.device.clone(), queue: gpu.queue.clone() },
+                Gpu {
+                    device: gpu.device.clone(),
+                    queue: gpu.queue.clone(),
+                },
                 false,
                 &quads,
                 layout,
                 feedback::FeedbackConfig::default(),
                 Some(Inputs {
-                    views: bindings.texture_views[..SLOTS].iter().map(|view| (*view).clone()).collect(),
+                    views: bindings.texture_views[..SLOTS]
+                        .iter()
+                        .map(|view| (*view).clone())
+                        .collect(),
                     demand: demand.clone(),
                     params: bindings.feedback.clone(),
                     entries: bindings.entries.clone(),
@@ -1210,12 +1391,18 @@ mod frame_path {
         let deadline = Instant::now() + Duration::from_secs(40);
         let mut frames = 0u64;
         while width_at(&textures, far) == 512 {
-            assert!(Instant::now() < deadline, "the far texture never trimmed after {frames} frames");
+            assert!(
+                Instant::now() < deadline,
+                "the far texture never trimmed after {frames} frames"
+            );
             frames += 1;
             // What the last finished copy measured goes to the residency, as the
             // materials' derivation does before the frame draws.
             let measured: Option<Vec<(u32, u8)>> = feedback.poll().map(|entries| {
-                entries.iter().map(|entry| (entry.id, entry.needed_mip)).collect()
+                entries
+                    .iter()
+                    .map(|entry| (entry.id, entry.needed_mip))
+                    .collect()
             });
             if let Some(entries) = &measured {
                 if first_report.is_none() && !entries.is_empty() {
@@ -1243,7 +1430,10 @@ mod frame_path {
                 bound = now;
             }
             let origin = table.bindings().feedback_origin;
-            assert!(feedback::is_active(origin), "every render runs at the default period");
+            assert!(
+                feedback::is_active(origin),
+                "every render runs at the default period"
+            );
             let mut encoder = device.create_command_encoder(&Default::default());
             feedback.record(&device, &mut encoder, &demand, live_ids(&mirror));
             scene.encode(&mut encoder, origin);
@@ -1268,9 +1458,17 @@ mod frame_path {
         // The far texture was trimmed in its own slot to the coarse tier (128
         // texels, level 2: the floor), the near one is still at full detail, and
         // so is the texture no view named.
-        assert_eq!(width_at(&textures, far), 128, "the coarse tier, in the same slot");
+        assert_eq!(
+            width_at(&textures, far),
+            128,
+            "the coarse tier, in the same slot"
+        );
         assert_eq!(width_at(&textures, near), 512);
-        assert_eq!(width_at(&textures, unseen), 512, "a texture nothing named is left alone");
+        assert_eq!(
+            width_at(&textures, unseen),
+            512,
+            "a texture nothing named is left alone"
+        );
         eprintln!("frame path: far trimmed after {frames} frames; the first report {report:?}");
     }
 }

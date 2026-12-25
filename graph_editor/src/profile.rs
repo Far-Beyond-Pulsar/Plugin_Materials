@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use crate::definitions::{NodeDefinition, NodeDefinitions};
 use crate::previews::{
-    texture_input_value, PinPreviews, PREVIEW_MIN_WIDTH, PREVIEW_ROW_H, TEXTURE_INPUT_PREVIEW_ROW_H,
-    TEXTURE_INPUT_SLOT,
+    texture_input_value, PinPreviews, PREVIEW_MIN_WIDTH, PREVIEW_ROW_H,
+    TEXTURE_INPUT_PREVIEW_ROW_H, TEXTURE_INPUT_SLOT,
 };
 use crate::types::{is_texture_previewable, pin_color, resolver};
 

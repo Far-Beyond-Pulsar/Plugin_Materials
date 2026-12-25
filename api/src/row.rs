@@ -104,7 +104,12 @@ impl MaterialRow {
     /// colour.
     pub fn foliage(mut self, transmission: f32) -> Self {
         self.material_class = crate::MATERIAL_CLASS_FOLIAGE;
-        self.class_params = [transmission.clamp(0.0, crate::TRANSMISSION_MAX), 0.0, 0.0, 0.0];
+        self.class_params = [
+            transmission.clamp(0.0, crate::TRANSMISSION_MAX),
+            0.0,
+            0.0,
+            0.0,
+        ];
         self
     }
 
@@ -143,7 +148,8 @@ impl MaterialRow {
         self.roughness_metallic[2] = glass.ior;
         self.class_params[1] = glass.weight;
         self.class_params[2] = f32::from_bits(pack_halves(glass.thickness, glass.absorption[0]));
-        self.class_params[3] = f32::from_bits(pack_halves(glass.absorption[1], glass.absorption[2]));
+        self.class_params[3] =
+            f32::from_bits(pack_halves(glass.absorption[1], glass.absorption[2]));
         self
     }
 
@@ -165,7 +171,9 @@ impl MaterialRow {
 
     /// The share of light passing through (two-sided foliage), else 0.
     pub fn transmission(&self) -> f32 {
-        if self.material_class == crate::MATERIAL_CLASS_FOLIAGE || self.flags & crate::FLAG_TRANSMISSIVE != 0 {
+        if self.material_class == crate::MATERIAL_CLASS_FOLIAGE
+            || self.flags & crate::FLAG_TRANSMISSIVE != 0
+        {
             self.class_params[0].clamp(0.0, crate::TRANSMISSION_MAX)
         } else {
             0.0
@@ -270,7 +278,9 @@ impl MaterialGlass {
             weight: finite(self.weight, 0.0).clamp(0.0, 1.0),
             ior: finite(self.ior, 1.5).clamp(1.0, 4.0),
             thickness: finite(self.thickness, 0.0).clamp(0.0, 60_000.0),
-            absorption: self.absorption.map(|a| finite(a, 0.0).clamp(0.0, Self::MAX_ABSORPTION)),
+            absorption: self
+                .absorption
+                .map(|a| finite(a, 0.0).clamp(0.0, Self::MAX_ABSORPTION)),
         }
     }
 }
@@ -349,7 +359,9 @@ mod tests {
         // GPU reads them as floats before unpacking).
         assert!(row.class_params[2].is_normal() && row.class_params[3].is_normal());
         // No weight: no glass, and the leaf share is untouched.
-        let leaf = super::MaterialRow::STAND_IN.foliage(0.3).with_glass(Default::default());
+        let leaf = super::MaterialRow::STAND_IN
+            .foliage(0.3)
+            .with_glass(Default::default());
         assert_eq!(leaf.glass(), None);
         assert_eq!(leaf.transmission(), 0.3);
     }
@@ -360,7 +372,10 @@ mod tests {
         assert!((sigma[0] - std::f32::consts::LN_2 / 2.0).abs() < 1e-6);
         assert_eq!(sigma[1], 0.0);
         assert_eq!(sigma[2], super::MaterialGlass::MAX_ABSORPTION);
-        assert_eq!(super::MaterialGlass::absorption_of([0.5; 3], f32::INFINITY), [0.0; 3]);
+        assert_eq!(
+            super::MaterialGlass::absorption_of([0.5; 3], f32::INFINITY),
+            [0.0; 3]
+        );
         assert_eq!(super::MaterialGlass::absorption_of([0.5; 3], 0.0), [0.0; 3]);
     }
 
@@ -368,7 +383,10 @@ mod tests {
     fn halves_match_wgsl_pack2x16float() {
         for value in [0.0f32, 1e-6, 0.075, 0.22, 1.0, 2.27, 223.1, 60_000.0] {
             let (back, _) = super::unpack_halves(super::pack_halves(value, 0.0));
-            assert!((back - value).abs() <= value * 1e-3 + 1e-7, "{value} -> {back}");
+            assert!(
+                (back - value).abs() <= value * 1e-3 + 1e-7,
+                "{value} -> {back}"
+            );
         }
     }
 
@@ -378,7 +396,11 @@ mod tests {
         assert_eq!(plain.transmission(), 0.0);
         let mut with_params = plain;
         with_params.class_params = [0.6, 0.0, 0.0, 0.0];
-        assert_eq!(with_params.transmission(), 0.0, "a class_params nobody reads as transmission");
+        assert_eq!(
+            with_params.transmission(),
+            0.0,
+            "a class_params nobody reads as transmission"
+        );
         with_params.flags |= crate::FLAG_TRANSMISSIVE;
         assert_eq!(with_params.transmission(), 0.6);
         assert_eq!(plain.foliage(0.3).transmission(), 0.3);
@@ -387,16 +409,37 @@ mod tests {
     #[test]
     fn only_a_thin_transmissive_row_has_a_directional_share() {
         let plain = super::MaterialRow::STAND_IN;
-        assert_eq!(plain.with_directional_transmission(1.0), plain, "an opaque row is unchanged");
+        assert_eq!(
+            plain.with_directional_transmission(1.0),
+            plain,
+            "an opaque row is unchanged"
+        );
         let leaf = plain.foliage(0.3);
         assert_eq!(leaf.directional_transmission(), 0.0, "off unless asked for");
-        assert_eq!(leaf.with_directional_transmission(0.7).directional_transmission(), 0.7);
-        assert_eq!(leaf.with_directional_transmission(3.0).directional_transmission(), 1.0);
+        assert_eq!(
+            leaf.with_directional_transmission(0.7)
+                .directional_transmission(),
+            0.7
+        );
+        assert_eq!(
+            leaf.with_directional_transmission(3.0)
+                .directional_transmission(),
+            1.0
+        );
         // Glass keeps its weight in the field.
-        let glass = super::MaterialGlass { weight: 0.8, ..Default::default() };
+        let glass = super::MaterialGlass {
+            weight: 0.8,
+            ..Default::default()
+        };
         let pane = leaf.with_glass(glass);
         assert_eq!(pane.directional_transmission(), 0.0);
-        assert_eq!(pane.with_directional_transmission(0.2).glass().unwrap().weight, 0.8);
+        assert_eq!(
+            pane.with_directional_transmission(0.2)
+                .glass()
+                .unwrap()
+                .weight,
+            0.8
+        );
     }
 
     #[test]

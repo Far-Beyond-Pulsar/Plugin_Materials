@@ -17,10 +17,10 @@
 
 use std::sync::Mutex;
 
-use helio_component::cooked_texture::{cook_as, CookFormat, TextureUse};
+use helio_component::cooked_texture::{CookFormat, TextureUse, cook_as};
 use materials_plugin as _;
-use pulsar_scenedb::gpu::texture_entry::{MODE_NORMAL_RG, MODE_PLAIN};
 use pulsar_scenedb::gpu::TextureStore;
+use pulsar_scenedb::gpu::texture_entry::{MODE_NORMAL_RG, MODE_PLAIN};
 
 static DEVICE_CREATION: Mutex<()> = Mutex::new(());
 
@@ -52,12 +52,22 @@ fn require_gpu() -> bool {
 fn gpu(bindless: bool) -> Option<Gpu> {
     let _creation = DEVICE_CREATION.lock().unwrap_or_else(|p| p.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let needed = wgpu::Features::TEXTURE_COMPRESSION_BC
-        | if bindless { helio_mats::BINDLESS_MATERIAL_FEATURES } else { wgpu::Features::empty() };
-    let usable = adapter.as_ref().filter(|adapter| adapter.features().contains(needed));
+        | if bindless {
+            helio_mats::BINDLESS_MATERIAL_FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
+    let usable = adapter
+        .as_ref()
+        .filter(|adapter| adapter.features().contains(needed));
     let Some(adapter) = usable else {
-        assert!(!require_gpu(), "PULSAR_REQUIRE_GPU=1 and no adapter with BC (bindless={bindless})");
+        assert!(
+            !require_gpu(),
+            "PULSAR_REQUIRE_GPU=1 and no adapter with BC (bindless={bindless})"
+        );
         eprintln!("bc5 normals: no adapter with BC (bindless={bindless}); skipped");
         return None;
     };
@@ -68,7 +78,11 @@ fn gpu(bindless: bool) -> Option<Gpu> {
     }))
     .ok()?;
     eprintln!("[gpu-test] bc5 normals: ran, bindless={bindless}");
-    Some(Gpu { device, queue, bindless })
+    Some(Gpu {
+        device,
+        queue,
+        bindless,
+    })
 }
 
 fn both_modes(test: impl Fn(&Gpu)) {
@@ -83,7 +97,9 @@ fn both_modes(test: impl Fn(&Gpu)) {
 /// in the usual encoding (`n * 0.5 + 0.5`), alpha 255.
 fn normal_map() -> Vec<u8> {
     let height = |x: f32, y: f32| {
-        0.6 * (x * 0.21).sin() * (y * 0.17).cos() + 0.25 * (x * 0.9 + y * 0.4).sin() + 0.1 * (y * 1.7).cos()
+        0.6 * (x * 0.21).sin() * (y * 0.17).cos()
+            + 0.25 * (x * 0.9 + y * 0.4).sin()
+            + 0.1 * (y * 1.7).cos()
     };
     let mut out = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
@@ -108,7 +124,11 @@ fn texture(gpu: &Gpu, format: CookFormat) -> wgpu::Texture {
         &gpu.queue,
         &wgpu::TextureDescriptor {
             label: Some("normal map"),
-            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: cooked.mip_count(),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -150,7 +170,8 @@ impl<'a> Harness<'a> {
         let config = helio_mats::MaterialBindingConfig::for_device(&gpu.device);
         assert_eq!(config.uses_binding_arrays(), gpu.bindless);
         let port = helio_mats::TextureDemandPort::default();
-        let table = helio_mats::MaterialTextureTable::new(&gpu.device, &gpu.queue, None, Some(&port));
+        let table =
+            helio_mats::MaterialTextureTable::new(&gpu.device, &gpu.queue, None, Some(&port));
         let base = config.demand_binding(0);
         let source = READER
             .replace("RESULTS", &(base + 1).to_string())
@@ -158,10 +179,12 @@ impl<'a> Harness<'a> {
             .replace("UVS", &(base + 3).to_string())
             .replace("LEVEL", &format!("{level:?}"));
         let source = config.lower_scene_texture_table(&helio_mats::inline_texture_demand(&source));
-        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bc5 normals reader"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bc5 normals reader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -178,25 +201,42 @@ impl<'a> Harness<'a> {
         entries.push(storage(base + 1, false));
         entries.push(storage(base + 2, true));
         entries.push(storage(base + 3, true));
-        let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-        let pipeline_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Self { gpu, config, table, layout, pipeline }
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &entries,
+            });
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        Self {
+            gpu,
+            config,
+            table,
+            layout,
+            pipeline,
+        }
     }
 
     fn sync(&mut self, store: &TextureStore) {
-        self.table.sync(&self.gpu.device, &self.gpu.queue, store).expect("the store fits the table");
+        self.table
+            .sync(&self.gpu.device, &self.gpu.queue, store)
+            .expect("the store fits the table");
     }
 
     /// What each `(handle, uv)` reads.
@@ -204,24 +244,60 @@ impl<'a> Harness<'a> {
         let device = &self.gpu.device;
         let bindings = self.table.bindings();
         let make = |size: u64, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
         };
-        let results = make(16 * queries.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let handles = make(4 * queries.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let uvs = make(8 * queries.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let results = make(
+            16 * queries.len() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let handles = make(
+            4 * queries.len() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let uvs = make(
+            8 * queries.len() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
         let handle_words: Vec<u32> = queries.iter().map(|(handle, _)| *handle).collect();
         let uv_words: Vec<[f32; 2]> = queries.iter().map(|(_, uv)| *uv).collect();
-        self.gpu.queue.write_buffer(&handles, 0, bytemuck::cast_slice(&handle_words));
-        self.gpu.queue.write_buffer(&uvs, 0, bytemuck::cast_slice(&uv_words));
+        self.gpu
+            .queue
+            .write_buffer(&handles, 0, bytemuck::cast_slice(&handle_words));
+        self.gpu
+            .queue
+            .write_buffer(&uvs, 0, bytemuck::cast_slice(&uv_words));
         let mut entries = Vec::new();
-        self.config.append_bind_group_entries(&mut entries, 0, bindings.texture_views, bindings.sampler, bindings.entries, bindings.graph_textures);
-        self.config.append_demand_bind_group_entry(&mut entries, 0, bindings.demand);
+        self.config.append_bind_group_entries(
+            &mut entries,
+            0,
+            bindings.texture_views,
+            bindings.sampler,
+            bindings.entries,
+            bindings.graph_textures,
+        );
+        self.config
+            .append_demand_bind_group_entry(&mut entries, 0, bindings.demand);
         let base = self.config.demand_binding(0);
         for (offset, buffer) in [(1, &results), (2, &handles), (3, &uvs)] {
-            entries.push(wgpu::BindGroupEntry { binding: base + offset, resource: buffer.as_entire_binding() });
+            entries.push(wgpu::BindGroupEntry {
+                binding: base + offset,
+                resource: buffer.as_entire_binding(),
+            });
         }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.layout, entries: &entries });
-        let readback = make(results.size(), wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &entries,
+        });
+        let readback = make(
+            results.size(),
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -231,35 +307,57 @@ impl<'a> Harness<'a> {
         }
         encoder.copy_buffer_to_buffer(&results, 0, &readback, 0, results.size());
         self.gpu.queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = readback.slice(..).get_mapped_range().unwrap();
         let all: &[f32] = bytemuck::cast_slice(&data);
-        all.chunks_exact(4).map(|texel| [texel[0], texel[1], texel[2], texel[3]]).collect()
+        all.chunks_exact(4)
+            .map(|texel| [texel[0], texel[1], texel[2], texel[3]])
+            .collect()
     }
 }
 
 /// The unit normal a read texel encodes (`rgb * 2 - 1`, normalised: what every consumer does).
 fn decode(texel: [f32; 4]) -> [f32; 3] {
-    let n = [texel[0] * 2.0 - 1.0, texel[1] * 2.0 - 1.0, texel[2] * 2.0 - 1.0];
+    let n = [
+        texel[0] * 2.0 - 1.0,
+        texel[1] * 2.0 - 1.0,
+        texel[2] * 2.0 - 1.0,
+    ];
     let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
     n.map(|c| c / length)
 }
 
 fn encoded_length(texel: [f32; 4]) -> f32 {
-    let n = [texel[0] * 2.0 - 1.0, texel[1] * 2.0 - 1.0, texel[2] * 2.0 - 1.0];
+    let n = [
+        texel[0] * 2.0 - 1.0,
+        texel[1] * 2.0 - 1.0,
+        texel[2] * 2.0 - 1.0,
+    ];
     (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
 }
 
 fn angle_degrees(a: [f32; 4], b: [f32; 4]) -> f32 {
     let (a, b) = (decode(a), decode(b));
-    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0).acos().to_degrees()
+    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees()
 }
 
 /// The texel centres of the map, a grid of them.
 fn uv_grid() -> Vec<[f32; 2]> {
     (0..SIZE / 4)
-        .flat_map(|j| (0..SIZE / 4).map(move |i| [((i * 4 + 1) as f32 + 0.5) / SIZE as f32, ((j * 4 + 2) as f32 + 0.5) / SIZE as f32]))
+        .flat_map(|j| {
+            (0..SIZE / 4).map(move |i| {
+                [
+                    ((i * 4 + 1) as f32 + 0.5) / SIZE as f32,
+                    ((j * 4 + 2) as f32 + 0.5) / SIZE as f32,
+                ]
+            })
+        })
         .collect()
 }
 
@@ -271,14 +369,22 @@ fn bc7_and_bc5_normals_read_like_the_uncompressed_map() {
         for level in 0..4u32 {
             let mut harness = Harness::new(gpu, level as f32);
             let mut store = TextureStore::with_reserved_slots(8, 1);
-            let rgba8 = store.register_shared(texture(gpu, CookFormat::Rgba8), 0).unwrap();
-            let bc7 = store.register_shared(texture(gpu, CookFormat::Bc7), 0).unwrap();
-            let bc5 = store.register_shared(texture(gpu, CookFormat::Bc5), 0).unwrap();
+            let rgba8 = store
+                .register_shared(texture(gpu, CookFormat::Rgba8), 0)
+                .unwrap();
+            let bc7 = store
+                .register_shared(texture(gpu, CookFormat::Bc7), 0)
+                .unwrap();
+            let bc5 = store
+                .register_shared(texture(gpu, CookFormat::Bc5), 0)
+                .unwrap();
             store.set_mode(bc5, MODE_NORMAL_RG).unwrap();
             harness.sync(&store);
 
             let uvs = uv_grid();
-            let query = |handle: u32| -> Vec<(u32, [f32; 2])> { uvs.iter().map(|uv| (handle, *uv)).collect() };
+            let query = |handle: u32| -> Vec<(u32, [f32; 2])> {
+                uvs.iter().map(|uv| (handle, *uv)).collect()
+            };
             let reference = harness.read(&query(rgba8));
             let from_bc7 = harness.read(&query(bc7));
             let from_bc5 = harness.read(&query(bc5));
@@ -288,8 +394,14 @@ fn bc7_and_bc5_normals_read_like_the_uncompressed_map() {
                 worst[level as usize][1] = worst[level as usize][1].max(angle_degrees(r, b));
                 // BC5: the third channel is rebuilt to a unit normal, the spread is the constant.
                 worst_length = worst_length.max((encoded_length(b) - 1.0).abs());
-                assert_eq!(b[3], 1.0, "level {level}: a BC5 read's spread is the constant one");
-                assert!(a[3] <= 1.0 + 1e-3 && a[3] > 0.0, "level {level}: a BC7 read keeps its own spread: {a:?}");
+                assert_eq!(
+                    b[3], 1.0,
+                    "level {level}: a BC5 read's spread is the constant one"
+                );
+                assert!(
+                    a[3] <= 1.0 + 1e-3 && a[3] > 0.0,
+                    "level {level}: a BC7 read keeps its own spread: {a:?}"
+                );
             }
         }
         for (level, [bc7, bc5]) in worst.iter().enumerate() {
@@ -298,11 +410,20 @@ fn bc7_and_bc5_normals_read_like_the_uncompressed_map() {
                 gpu.bindless
             );
         }
-        eprintln!("bindless={}: measured_bc5_length_error={worst_length:.4}", gpu.bindless);
+        eprintln!(
+            "bindless={}: measured_bc5_length_error={worst_length:.4}",
+            gpu.bindless
+        );
         for (level, [bc7, bc5]) in worst.iter().enumerate() {
-            assert!(*bc7 < BC7_TOLERANCE_DEGREES && *bc5 < BC5_TOLERANCE_DEGREES, "level {level}: {bc7} / {bc5} degrees");
+            assert!(
+                *bc7 < BC7_TOLERANCE_DEGREES && *bc5 < BC5_TOLERANCE_DEGREES,
+                "level {level}: {bc7} / {bc5} degrees"
+            );
         }
-        assert!(worst_length < LENGTH_TOLERANCE, "the rebuilt normal has length 1 +- {LENGTH_TOLERANCE}: {worst_length}");
+        assert!(
+            worst_length < LENGTH_TOLERANCE,
+            "the rebuilt normal has length 1 +- {LENGTH_TOLERANCE}: {worst_length}"
+        );
     });
 }
 
@@ -311,14 +432,27 @@ fn a_plain_entry_reads_the_texel_as_stored_and_the_mode_marks_only_what_it_names
     both_modes(|gpu| {
         let mut harness = Harness::new(gpu, 0.0);
         let mut store = TextureStore::with_reserved_slots(8, 1);
-        let bc7 = store.register_shared(texture(gpu, CookFormat::Bc7), 0).unwrap();
-        let bc5 = store.register_shared(texture(gpu, CookFormat::Bc5), 0).unwrap();
+        let bc7 = store
+            .register_shared(texture(gpu, CookFormat::Bc7), 0)
+            .unwrap();
+        let bc5 = store
+            .register_shared(texture(gpu, CookFormat::Bc5), 0)
+            .unwrap();
         // Neither marked: both read as stored. A BC5 texture read plain has no third channel.
         harness.sync(&store);
         let uv = uv_grid()[37];
         let read = harness.read(&[(bc7, uv), (bc5, uv)]);
-        assert!(read[0][2] > 0.5, "a BC7 normal's blue is its own: {:?}", read[0]);
-        assert_eq!((read[1][2], read[1][3]), (0.0, 1.0), "BC5 read plain: blue 0, alpha 1: {:?}", read[1]);
+        assert!(
+            read[0][2] > 0.5,
+            "a BC7 normal's blue is its own: {:?}",
+            read[0]
+        );
+        assert_eq!(
+            (read[1][2], read[1][3]),
+            (0.0, 1.0),
+            "BC5 read plain: blue 0, alpha 1: {:?}",
+            read[1]
+        );
         // Marking the BC5 texture is all it takes, and the BC7 one is untouched by it.
         store.set_mode(bc5, MODE_NORMAL_RG).unwrap();
         harness.sync(&store);
@@ -336,8 +470,12 @@ fn a_vacated_bc5_texture_reads_the_fallback_and_returns_in_bc5_form_with_its_mod
     both_modes(|gpu| {
         let mut harness = Harness::new(gpu, 0.0);
         let mut store = TextureStore::with_reserved_slots(8, 1);
-        let filler = store.register_shared(texture(gpu, CookFormat::Bc7), 0).unwrap();
-        let bc5 = store.register_shared(texture(gpu, CookFormat::Bc5), 0).unwrap();
+        let filler = store
+            .register_shared(texture(gpu, CookFormat::Bc7), 0)
+            .unwrap();
+        let bc5 = store
+            .register_shared(texture(gpu, CookFormat::Bc5), 0)
+            .unwrap();
         store.set_mode(bc5, MODE_NORMAL_RG).unwrap();
         harness.sync(&store);
         let uv = uv_grid()[11];
@@ -348,15 +486,31 @@ fn a_vacated_bc5_texture_reads_the_fallback_and_returns_in_bc5_form_with_its_mod
         // it always was: white, not a normal rebuilt from white.
         store.vacate(bc5).unwrap();
         harness.sync(&store);
-        assert_eq!(store.entry(pulsar_scenedb::gpu::texture_entry::handle_id(bc5)).unwrap().mode, MODE_NORMAL_RG);
+        assert_eq!(
+            store
+                .entry(pulsar_scenedb::gpu::texture_entry::handle_id(bc5))
+                .unwrap()
+                .mode,
+            MODE_NORMAL_RG
+        );
         assert_eq!(harness.read(&[(bc5, uv)])[0], WHITE);
 
         // It comes back (another physical slot after a rotation) and reads as before.
-        let other = store.register_shared(texture(gpu, CookFormat::Bc7), 0).unwrap();
-        store.replace(bc5, texture(gpu, CookFormat::Bc5), 0).unwrap();
+        let other = store
+            .register_shared(texture(gpu, CookFormat::Bc7), 0)
+            .unwrap();
+        store
+            .replace(bc5, texture(gpu, CookFormat::Bc5), 0)
+            .unwrap();
         harness.sync(&store);
         let back = harness.read(&[(bc5, uv), (filler, uv), (other, uv)]);
         assert_eq!(back[0], resident, "the same texels in the same read");
-        assert_eq!(store.entry(pulsar_scenedb::gpu::texture_entry::handle_id(bc5)).unwrap().mode, MODE_NORMAL_RG);
+        assert_eq!(
+            store
+                .entry(pulsar_scenedb::gpu::texture_entry::handle_id(bc5))
+                .unwrap()
+                .mode,
+            MODE_NORMAL_RG
+        );
     });
 }

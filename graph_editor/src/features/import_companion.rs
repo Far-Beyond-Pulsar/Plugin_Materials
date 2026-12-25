@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use materials_component::graph::{
-    ALPHA_CUTOFF, ATTENUATION_COLOR, ATTENUATION_DISTANCE, BLEND, DOUBLE_SIDED, IOR, SPECULAR_TRANSMISSION,
-    SPECULAR_TRANSMISSION_TEXTURE, THICKNESS, TRANSMISSION,
+    ALPHA_CUTOFF, ATTENUATION_COLOR, ATTENUATION_DISTANCE, BLEND, DOUBLE_SIDED, IOR,
+    SPECULAR_TRANSMISSION, SPECULAR_TRANSMISSION_TEXTURE, THICKNESS, TRANSMISSION,
 };
 use materials_component::graph_nodes::{
     texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
@@ -196,15 +196,31 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
     }
     if factors.clearcoat > 0.0 {
         set_output(graph, "clearcoat", factors.clearcoat.clamp(0.0, 1.0).into());
-        set_output(graph, "clearcoat_roughness", factors.clearcoat_roughness.clamp(0.0, 1.0).into());
+        set_output(
+            graph,
+            "clearcoat_roughness",
+            factors.clearcoat_roughness.clamp(0.0, 1.0).into(),
+        );
     }
     if factors.specular_color != [1.0; 3] || factors.specular_weight != 1.0 {
-        set_output(graph, "specular_color", serde_json::json!(factors.specular_color));
-        set_output(graph, "specular_weight", factors.specular_weight.clamp(0.0, 1.0).into());
+        set_output(
+            graph,
+            "specular_color",
+            serde_json::json!(factors.specular_color),
+        );
+        set_output(
+            graph,
+            "specular_weight",
+            factors.specular_weight.clamp(0.0, 1.0).into(),
+        );
     }
     if factors.sheen_color.iter().any(|c| *c > 0.0) {
         set_output(graph, "sheen_color", serde_json::json!(factors.sheen_color));
-        set_output(graph, "sheen_roughness", factors.sheen_roughness.clamp(0.0, 1.0).into());
+        set_output(
+            graph,
+            "sheen_roughness",
+            factors.sheen_roughness.clamp(0.0, 1.0).into(),
+        );
     }
     // A thin two-sided surface (a leaf, paper): the graph's `transmission`,
     // tinted by its base colour. A leaf's share is a multiple of its colour
@@ -215,7 +231,10 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
         set_output(
             graph,
             TRANSMISSION,
-            factors.transmission.clamp(0.0, helio_mats::TRANSMISSION_MAX).into(),
+            factors
+                .transmission
+                .clamp(0.0, helio_mats::TRANSMISSION_MAX)
+                .into(),
         );
     }
     // Glass (`KHR_materials_transmission`, `_ior`, `_volume`): the scene
@@ -223,14 +242,26 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
     // (`helio_mats::MaterialGlass`), so it is drawn by the transparent drawer,
     // fully covering where the source covers. Not the leaves' scattering pin.
     if factors.specular_transmission > 0.0 {
-        set_output(graph, SPECULAR_TRANSMISSION, factors.specular_transmission.clamp(0.0, 1.0).into());
+        set_output(
+            graph,
+            SPECULAR_TRANSMISSION,
+            factors.specular_transmission.clamp(0.0, 1.0).into(),
+        );
         set_output(graph, IOR, factors.ior.clamp(1.0, 4.0).into());
         if factors.thickness > 0.0 {
             set_output(graph, THICKNESS, factors.thickness.into());
         }
         if factors.attenuation_distance > 0.0 && factors.attenuation_color != [1.0; 3] {
-            set_output(graph, ATTENUATION_COLOR, serde_json::json!(factors.attenuation_color));
-            set_output(graph, ATTENUATION_DISTANCE, factors.attenuation_distance.into());
+            set_output(
+                graph,
+                ATTENUATION_COLOR,
+                serde_json::json!(factors.attenuation_color),
+            );
+            set_output(
+                graph,
+                ATTENUATION_DISTANCE,
+                factors.attenuation_distance.into(),
+            );
         }
         set_output(graph, BLEND, true.into());
         if matches!(factors.alpha, SourceAlpha::Opaque) {
@@ -243,7 +274,11 @@ fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result
             if let Some(row) = base_color {
                 add_cut_out(graph, row)?;
                 // The factor's alpha scales the texel's before the test.
-                set_output(graph, ALPHA_CUTOFF, (cutoff / alpha.max(1e-3)).min(1.0).into());
+                set_output(
+                    graph,
+                    ALPHA_CUTOFF,
+                    (cutoff / alpha.max(1e-3)).min(1.0).into(),
+                );
             }
         }
         // Foliage is often authored as blended with a base colour that is only
@@ -290,7 +325,12 @@ fn add_foliage_response(graph: &mut GraphDescription) -> Result<(), String> {
         }
     };
     if let Some(index) = feed_of(graph, "base_color") {
-        graph.add_node(node("foliage_instance_color", "instance_color", 800.0, 40.0)?);
+        graph.add_node(node(
+            "foliage_instance_color",
+            "instance_color",
+            800.0,
+            40.0,
+        )?);
         graph.connections[index].target_node = "foliage_instance_color".into();
         graph.connections[index].target_pin = "color".into();
         connect(graph, "foliage_instance_color", "output", "base_color");
@@ -388,9 +428,8 @@ fn add_constants(graph: &mut GraphDescription, surface: &SourceSurface) {
 /// the source states one other than 1.
 fn factor_of(surface: &SourceSurface, role: SourceImageRole, pin: &str) -> Option<Factor> {
     let factors = surface.factors?;
-    let color = |[r, g, b]: [f32; 3]| {
-        ([r, g, b] != [1.0; 3]).then_some(Factor::Color([r, g, b, 1.0]))
-    };
+    let color =
+        |[r, g, b]: [f32; 3]| ([r, g, b] != [1.0; 3]).then_some(Factor::Color([r, g, b, 1.0]));
     let scalar = |value: f32| (value != 1.0).then_some(Factor::Scalar(value));
     match (role, pin) {
         (SourceImageRole::BaseColor, _) => {
@@ -519,7 +558,10 @@ fn uv_transform_node(
     from: &str,
     y: f64,
 ) -> Result<String, String> {
-    if let Some((_, _, id)) = transforms.iter().find(|(known, source, _)| *known == transform && source == from) {
+    if let Some((_, _, id)) = transforms
+        .iter()
+        .find(|(known, source, _)| *known == transform && source == from)
+    {
         return Ok(id.clone());
     }
     let id = format!("uv_transform_{}", transforms.len());
@@ -570,7 +612,10 @@ fn build_graph(
                 .get_mut("output")
                 .expect("added above")
                 .properties
-                .insert(SPECULAR_TRANSMISSION_TEXTURE.into(), serde_json::json!(reference(&image.path)?));
+                .insert(
+                    SPECULAR_TRANSMISSION_TEXTURE.into(),
+                    serde_json::json!(reference(&image.path)?),
+                );
             continue;
         }
         // An occlusion map that is the colour map itself (an asset that points
@@ -579,8 +624,10 @@ fn build_graph(
         // (one image, one encoding) so the darkening is also gamma-wrong.
         if image.role == SourceImageRole::Occlusion
             && surface.images.iter().any(|other| {
-                matches!(other.role, SourceImageRole::BaseColor | SourceImageRole::Emissive)
-                    && other.path == image.path
+                matches!(
+                    other.role,
+                    SourceImageRole::BaseColor | SourceImageRole::Emissive
+                ) && other.path == image.path
             })
         {
             tracing::warn!(
@@ -881,7 +928,10 @@ mod tests {
             .connections
             .iter()
             .all(|c| c.target_pin != "ambient_occlusion"));
-        assert!(graph.connections.iter().any(|c| c.target_pin == "base_color"));
+        assert!(graph
+            .connections
+            .iter()
+            .any(|c| c.target_pin == "base_color"));
         let separate = build_graph(
             &surface(&[
                 (SourceImageRole::BaseColor, "a.png"),
@@ -922,9 +972,15 @@ mod tests {
             &std::collections::HashMap::from([("a.png".to_string(), 0), ("e.png".to_string(), 1)]),
         )
         .unwrap();
-        assert!(compiled.contains("let uv1 = input.tex_coords1;"), "{compiled}");
+        assert!(
+            compiled.contains("let uv1 = input.tex_coords1;"),
+            "{compiled}"
+        );
         assert!(!compiled.contains("let uv1 = uv;"), "{compiled}");
-        assert!(compiled.contains("let node_uv1_result = uv1;"), "{compiled}");
+        assert!(
+            compiled.contains("let node_uv1_result = uv1;"),
+            "{compiled}"
+        );
         assert!(compiled.contains("1u), (node_uv1_result))"), "{compiled}");
         assert!(compiled.contains("0u), (node_uv_result))"), "{compiled}");
     }
@@ -1195,7 +1251,9 @@ mod tests {
             Some(f64::from(0.4f32))
         );
         assert_eq!(
-            graph::role_textures(&graph)[0].as_ref().map(|r| r.texture.as_str()),
+            graph::role_textures(&graph)[0]
+                .as_ref()
+                .map(|r| r.texture.as_str()),
             Some("decal.png")
         );
         let preview = materials_component::graph_preview::compile_graph(&graph, root).unwrap();
@@ -1239,7 +1297,8 @@ mod tests {
             (SourceImageRole::MetallicRoughness, "mr.png"),
         ]);
         surface.factors = Some(factors(SourceAlpha::Opaque));
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         let before = materials_component::graph::role_textures(&graph);
         add_foliage_response(&mut graph).unwrap();
         let feeds = |from: &str, to: &str, pin: &str| {
@@ -1253,7 +1312,9 @@ mod tests {
         assert!(feeds("foliage_view", "foliage_gloss", "view"));
         assert!(feeds("foliage_normal", "foliage_gloss", "normal"));
         assert!(
-            !graph.connections.iter().any(|c| c.target_node == "output" && c.target_pin == "roughness" && c.source_node != "foliage_gloss"),
+            !graph.connections.iter().any(|c| c.target_node == "output"
+                && c.target_pin == "roughness"
+                && c.source_node != "foliage_gloss"),
             "the output's roughness has one feed"
         );
         assert_eq!(materials_component::graph::role_textures(&graph), before);
@@ -1270,11 +1331,13 @@ mod tests {
             transmission: 0.75,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::transmission(&graph), 0.75);
         surface.factors = Some(factors(SourceAlpha::Opaque));
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::transmission(&graph), 0.0);
     }
@@ -1289,14 +1352,16 @@ mod tests {
             transmission: 2.4,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::transmission(&graph), 2.4);
         surface.factors = Some(plugin_editor_api::SourceFactors {
             transmission: 70.0,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(
             materials_component::graph::transmission(&graph),
@@ -1316,7 +1381,10 @@ mod tests {
         let out = node("output", "fragment_output", 0.0, 0.0).unwrap();
         graph.nodes.insert("output".into(), out);
         add_coverage(&mut graph, &surface).unwrap();
-        assert_eq!(graph.nodes["output"].properties.get("unlit"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            graph.nodes["output"].properties.get("unlit"),
+            Some(&serde_json::json!(true))
+        );
     }
 
     /// A cloth's sheen layer reaches the graph's output properties.
@@ -1328,9 +1396,13 @@ mod tests {
             sheen_roughness: 0.6,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
-        assert_eq!(materials_component::graph::sheen(&graph), Some(([0.05, 0.17, 0.5], 0.6)));
+        assert_eq!(
+            materials_component::graph::sheen(&graph),
+            Some(([0.05, 0.17, 0.5], 0.6))
+        );
     }
 
     /// Glass (specular transmission) is drawn blended at the source's own
@@ -1347,12 +1419,16 @@ mod tests {
             attenuation_distance: 0.155,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::transmission(&graph), 0.0);
         let output = &graph.nodes["output"];
         assert_eq!(output.properties["blend"], serde_json::Value::Bool(true));
-        let opacity = match &output.properties["opacity"] { serde_json::Value::Number(n) => n.as_f64().unwrap() as f32, other => panic!("{other:?}") };
+        let opacity = match &output.properties["opacity"] {
+            serde_json::Value::Number(n) => n.as_f64().unwrap() as f32,
+            other => panic!("{other:?}"),
+        };
         assert!((opacity - 0.35).abs() < 1e-5, "opacity {opacity}");
         let glass = materials_component::graph::glass(&graph).expect("glass");
         assert_eq!(glass.weight, 1.0);
@@ -1360,7 +1436,11 @@ mod tests {
         assert!((glass.thickness - 0.22).abs() < 1e-6);
         let expected = helio_mats::MaterialGlass::absorption_of([0.921, 0.64, 0.064], 0.155);
         for (a, b) in glass.absorption.iter().zip(expected) {
-            assert!((a - b).abs() < 1e-4, "{:?} vs {expected:?}", glass.absorption);
+            assert!(
+                (a - b).abs() < 1e-4,
+                "{:?} vs {expected:?}",
+                glass.absorption
+            );
         }
         // A two-sided source says so; a one-sided one writes nothing.
         assert!(materials_component::graph::double_sided(&graph) == false);
@@ -1368,12 +1448,14 @@ mod tests {
             double_sided: true,
             ..factors(SourceAlpha::Opaque)
         });
-        let mut two_sided = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut two_sided =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut two_sided, &surface).unwrap();
         assert!(materials_component::graph::double_sided(&two_sided));
         // A plain blended or opaque surface is no glass.
         surface.factors = Some(factors(SourceAlpha::Opaque));
-        let mut graph = build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
+        let mut graph =
+            build_graph(&surface, |path| Ok(path.to_string_lossy().into_owned())).unwrap();
         add_coverage(&mut graph, &surface).unwrap();
         assert_eq!(materials_component::graph::glass(&graph), None);
     }
@@ -1548,7 +1630,10 @@ mod tests {
         // the texture's demand): the three tiled samples read at explicit
         // gradients, and no read is left on the raw call.
         assert_eq!(
-            preview.snippet.matches("material_graph_sample_grad(").count(),
+            preview
+                .snippet
+                .matches("material_graph_sample_grad(")
+                .count(),
             3,
             "{}",
             preview.snippet

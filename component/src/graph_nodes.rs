@@ -161,7 +161,9 @@ fn parallax_occlusion_uv() -> NodeMetadata {
         .with_return_type("vec2<f32>")
         // `normal`, `camera_pos` and `world_pos` are the graph function's own
         // (the surface's geometric normal, the eye and the point).
-        .with_source("material_parallax_uv(texture, uv, normal, normalize(camera_pos - world_pos), depth)")
+        .with_source(
+            "material_parallax_uv(texture, uv, normal, normalize(camera_pos - world_pos), depth)",
+        )
 }
 
 /// [`PARALLAX_OCCLUSION_UV`] over two height maps blended as two layers'
@@ -359,14 +361,42 @@ mod tests {
     fn the_surface_nodes_join_the_catalogue_with_modest_defaults() {
         let nodes = psgc::get_shader_nodes();
         for (kind, call, pins) in [
-            (DETAIL_NORMAL, "material_detail_normal(", vec!["normal", "overlay", "strength"]),
-            (MICRO_ROUGHNESS, "material_micro_roughness(", vec!["roughness", "uv", "amount", "scale"]),
-            (INSTANCE_COLOR, "material_instance_color(", vec!["color", "amount"]),
-            (INSTANCE_ROUGHNESS, "material_instance_roughness(", vec!["roughness", "amount"]),
-            (GRAZING_GLOSS, "material_grazing_gloss(", vec!["roughness", "normal", "view", "amount"]),
+            (
+                DETAIL_NORMAL,
+                "material_detail_normal(",
+                vec!["normal", "overlay", "strength"],
+            ),
+            (
+                MICRO_ROUGHNESS,
+                "material_micro_roughness(",
+                vec!["roughness", "uv", "amount", "scale"],
+            ),
+            (
+                INSTANCE_COLOR,
+                "material_instance_color(",
+                vec!["color", "amount"],
+            ),
+            (
+                INSTANCE_ROUGHNESS,
+                "material_instance_roughness(",
+                vec!["roughness", "amount"],
+            ),
+            (
+                GRAZING_GLOSS,
+                "material_grazing_gloss(",
+                vec!["roughness", "normal", "view", "amount"],
+            ),
             (DEPTH_BEHIND, helio_mats::depth_behind::CALL, vec![]),
-            (LIGHT_THROUGH, helio_mats::light_through::CALL, vec!["base_color", "light_through"]),
-            (PARALLAX_OCCLUSION_UV, helio_mats::parallax::CALL, vec!["texture", "uv", "depth"]),
+            (
+                LIGHT_THROUGH,
+                helio_mats::light_through::CALL,
+                vec!["base_color", "light_through"],
+            ),
+            (
+                PARALLAX_OCCLUSION_UV,
+                helio_mats::parallax::CALL,
+                vec!["texture", "uv", "depth"],
+            ),
             (
                 PARALLAX_OCCLUSION_BLEND_UV,
                 helio_mats::parallax::BLEND_CALL,
@@ -378,10 +408,18 @@ mod tests {
             assert_eq!(params, pins, "{kind}");
             assert!(node.function_source.contains(call), "{kind}");
             let mut graph = psgc::GraphDescription::new("t");
-            graph.add_node(psgc::NodeInstance::new("n", kind, psgc::Position { x: 0.0, y: 0.0 }));
+            graph.add_node(psgc::NodeInstance::new(
+                "n",
+                kind,
+                psgc::Position { x: 0.0, y: 0.0 },
+            ));
             let prepared = crate::graph::prepare(&graph);
             for (pin, value) in input_defaults(kind) {
-                assert_eq!(prepared.nodes["n"].properties[*pin], default_value(value), "{kind}.{pin}");
+                assert_eq!(
+                    prepared.nodes["n"].properties[*pin],
+                    default_value(value),
+                    "{kind}.{pin}"
+                );
             }
         }
         // A detail's amount is modest: half a slope, a quarter roughness, 8% colour.

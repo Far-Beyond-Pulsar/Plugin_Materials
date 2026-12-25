@@ -28,10 +28,10 @@ use std::time::Duration;
 use helio_mats::instance::MaterialInstanceComponent;
 use materials_component::assets::material_sources_for_file;
 use meshes_component::components::{
-    resolve_slot_material, StaticMeshComponent, StaticMeshMaterialSlot,
+    StaticMeshComponent, StaticMeshMaterialSlot, resolve_slot_material,
 };
 use meshes_component::mesh_materials::{
-    material_asset_id_of, MeshMaterialInstances, MeshMaterials,
+    MeshMaterialInstances, MeshMaterials, material_asset_id_of,
 };
 use pulsar_scenedb::{AssetState, Entity, World};
 

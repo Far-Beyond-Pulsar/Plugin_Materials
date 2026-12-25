@@ -16,8 +16,8 @@
 //! | `parallax_steps` | `"64"` | the parallax occlusion march's step cap (`helio_mats::Parallax`): `"0"` (off), `"16"`, `"32"`, `"64"`, `"128"` |
 
 use engine_state::settings::{
-    ConfigManager, ConfigValue, DropdownOption, FieldType, NamespaceSchema, SchemaEntry,
-    Validator, NS_PROJECT,
+    ConfigManager, ConfigValue, DropdownOption, FieldType, NS_PROJECT, NamespaceSchema,
+    SchemaEntry, Validator,
 };
 
 /// The project settings owner of the material sampler (the key names are the materials api's:
@@ -368,8 +368,14 @@ mod tests {
         register(cfg);
         let settings = cfg.list_settings(NS_PROJECT, OWNER).expect("registered");
         let values = |key: &str| -> Vec<String> {
-            match settings.iter().find(|info| info.key == key).and_then(|info| info.field_type.clone()) {
-                Some(FieldType::Dropdown { options }) => options.into_iter().map(|o| o.value).collect(),
+            match settings
+                .iter()
+                .find(|info| info.key == key)
+                .and_then(|info| info.field_type.clone())
+            {
+                Some(FieldType::Dropdown { options }) => {
+                    options.into_iter().map(|o| o.value).collect()
+                }
                 other => panic!("{key} is not a dropdown: {other:?}"),
             }
         };
@@ -377,7 +383,10 @@ mod tests {
             .iter()
             .map(|v| SamplerSettings::from_values(Some(v), None, None).filter)
             .collect();
-        assert_eq!(filters, [Filter::Trilinear, Filter::Bilinear, Filter::Nearest]);
+        assert_eq!(
+            filters,
+            [Filter::Trilinear, Filter::Bilinear, Filter::Nearest]
+        );
         let wraps: Vec<Wrap> = values("wrap")
             .iter()
             .map(|v| SamplerSettings::from_values(None, None, Some(v)).wrap)
@@ -430,33 +439,74 @@ mod anisotropy_method_tests {
             .find(|info| info.key == helio_mats::sampling::keys::ANISOTROPY_METHOD)
             .and_then(|info| info.field_type.clone())
         {
-            Some(FieldType::Dropdown { options }) => options.into_iter().map(|o| o.value).collect::<Vec<_>>(),
+            Some(FieldType::Dropdown { options }) => {
+                options.into_iter().map(|o| o.value).collect::<Vec<_>>()
+            }
             other => panic!("not a dropdown: {other:?}"),
         };
-        assert_eq!(options, ["global", "gradient"], "`classes` waits for every reader to bind its second sampler");
+        assert_eq!(
+            options,
+            ["global", "gradient"],
+            "`classes` waits for every reader to bind its second sampler"
+        );
         let methods: Vec<AnisotropyMethod> = options
             .iter()
             .map(|word| SamplerSettings::default().with_method(word).method)
             .collect();
-        assert_eq!(methods, [AnisotropyMethod::Global, AnisotropyMethod::Gradient]);
+        assert_eq!(
+            methods,
+            [AnisotropyMethod::Global, AnisotropyMethod::Gradient]
+        );
         let anisotropic = |word: &str, anisotropy: u16| {
-            SamplerSettings { anisotropy, ..Default::default() }.with_method(word).descriptor().anisotropy_clamp
+            SamplerSettings {
+                anisotropy,
+                ..Default::default()
+            }
+            .with_method(word)
+            .descriptor()
+            .anisotropy_clamp
         };
-        assert_eq!((anisotropic("global", 4), anisotropic("gradient", 4)), (4, 16));
+        assert_eq!(
+            (anisotropic("global", 4), anisotropic("gradient", 4)),
+            (4, 16)
+        );
         // Nothing to limit without trilinear filtering: global, and wgpu's own rule (1).
-        let nearest = SamplerSettings { filter: Filter::Nearest, ..Default::default() }.with_method("gradient");
-        assert_eq!((nearest.method, nearest.descriptor().anisotropy_clamp), (AnisotropyMethod::Global, 1));
+        let nearest = SamplerSettings {
+            filter: Filter::Nearest,
+            ..Default::default()
+        }
+        .with_method("gradient");
+        assert_eq!(
+            (nearest.method, nearest.descriptor().anisotropy_clamp),
+            (AnisotropyMethod::Global, 1)
+        );
     }
 
     /// The component's reading of the settings and the shared read's are one: the sampler the table
     /// is built with is the one the shader's text assumes.
     #[test]
     fn the_sampler_and_the_shared_read_agree_on_the_method() {
-        for (word, filter) in [("global", "trilinear"), ("gradient", "trilinear"), ("gradient", "bilinear")] {
+        for (word, filter) in [
+            ("global", "trilinear"),
+            ("gradient", "trilinear"),
+            ("gradient", "bilinear"),
+        ] {
             let own = SamplerSettings::from_values(Some(filter), Some(4), None).with_method(word);
-            let shared = helio_mats::sampling::SceneSampling::from_values(Some(filter), Some(4), Some(word), None);
+            let shared = helio_mats::sampling::SceneSampling::from_values(
+                Some(filter),
+                Some(4),
+                Some(word),
+                None,
+            );
             assert_eq!(own.method, shared.method, "{word} {filter}");
-            assert_eq!(u32::from(own.descriptor().anisotropy_clamp), if own.filter == Filter::Trilinear { shared.sampler_anisotropy() } else { 1 });
+            assert_eq!(
+                u32::from(own.descriptor().anisotropy_clamp),
+                if own.filter == Filter::Trilinear {
+                    shared.sampler_anisotropy()
+                } else {
+                    1
+                }
+            );
         }
     }
 }
