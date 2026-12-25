@@ -394,7 +394,12 @@ impl FeedbackClock {
     /// every texel for every eye within the product of the two, by one stream
     /// as by one that sees every second run. The runs past `share` repeat the
     /// first parts.
-    pub fn slice(&self, layout: FeedbackLayout, config: FeedbackConfig, eyes: u32) -> FeedbackSlice {
+    pub fn slice(
+        &self,
+        layout: FeedbackLayout,
+        config: FeedbackConfig,
+        eyes: u32,
+    ) -> FeedbackSlice {
         let of = config.share.clamp(1, MAX_SHARE);
         let run = self.runs.saturating_sub(1);
         let step = run % u64::from(Self::slice_cycle(layout, of, eyes));
@@ -810,7 +815,10 @@ mod tests {
         for layout in layouts() {
             for share in 1..=MAX_SHARE {
                 for eyes in [1u32, 2, 3] {
-                    let config = FeedbackConfig { share, ..Default::default() };
+                    let config = FeedbackConfig {
+                        share,
+                        ..Default::default()
+                    };
                     let cycle = FeedbackClock::slice_cycle(layout, share, eyes);
                     let runs = (layout.block_texels() + 1) * eyes * cycle;
                     let all = (layout.block_texels() * eyes * share) as usize;
@@ -840,7 +848,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(FeedbackClock::slice_cycle(FeedbackLayout::default(), SHARE, 1), 5);
+        assert_eq!(
+            FeedbackClock::slice_cycle(FeedbackLayout::default(), SHARE, 1),
+            5
+        );
     }
 
     #[test]
