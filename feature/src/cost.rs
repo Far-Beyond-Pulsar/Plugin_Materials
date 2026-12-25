@@ -22,12 +22,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::graph::host;
 use helio_core::{
     CachedBindGroup, CommandRecorder, DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop,
-    PassContext, PrepareContext, RenderPass, RenderSize, ResourceKey, Result as HelioResult,
-    ViewGroup,
+    PassContext, PortReads, PrepareContext, RenderPass, RenderSize, Result as HelioResult,
 };
-use helio_frame_api::diagnostics::{PerfOverlayMode, TileCounter, HEATMAP_SNIPPET};
+use helio_frame_api::diagnostics::{PerfOverlayMode, TileCounter, HEATMAP_SNIPPET, TILE_COUNTS};
+use helio_frame_api::gbuffer::{DEPTH, ORM};
 
 use crate::SURFACE_PROBE;
 
@@ -393,8 +395,30 @@ impl Gpu {
     }
 }
 
+/// The pins of the shading-cost view.
+#[derive(Clone, Copy)]
+pub struct CostPorts {
+    orm: Port<Texture>,
+    depth: Port<Texture>,
+    tile_counts: Opt<Buffer>,
+    target: Port<Texture>,
+}
+
+impl Ports for CostPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            orm: io.read("orm", ORM),
+            depth: io.read("depth", DEPTH),
+            tile_counts: io.maybe("tile_counts", TILE_COUNTS),
+            target: io.host_target("target", host::TARGET),
+        }
+    }
+}
+
 /// The shading-cost view ([`crate::cost`]).
 pub struct ShadingCostPass {
+    decls: Vec<PortDecl>,
+    io: CostPorts,
     /// The tile counter a lighting model offered; without one the view has
     /// no light counts and is not shown.
     counter: Option<TileCounter>,
@@ -417,7 +441,10 @@ impl ShadingCostPass {
         target_format: wgpu::TextureFormat,
         size: RenderSize,
     ) -> Self {
+        let (decls, io) = CostPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             counter,
             overlay_mode: mode == PerfOverlayMode::ShaderComplexity,
             debug_view: false,
@@ -564,13 +591,8 @@ impl RenderPass for ShadingCostPass {
         self.shown()
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, size: RenderSize) {
@@ -621,17 +643,16 @@ impl RenderPass for ShadingCostPass {
         if !matches!(self.measurement, Measurement::Done { .. }) {
             return Ok(());
         }
-        let (Some(gpu), Some(counter)) = (self.gpu.as_ref(), self.counter.as_ref()) else {
+        let Some(gpu) = self.gpu.as_ref() else {
             return Ok(());
         };
-        let (Some(gbuffer), Some(tile_counts)) = (
-            ctx.registry
-                .get::<ViewGroup<'_, 4>>(ResourceKey::new(helio_frame_api::gbuffer::GROUP)),
-            ctx.registry
-                .get::<&wgpu::Buffer>(ResourceKey::new(counter.resource)),
-        ) else {
+        // Without a lighting model that counts lights per tile there is no view.
+        let Some(tile_counts) = ctx.try_buffer(self.io.tile_counts) else {
             return Ok(());
         };
+        let orm = ctx.view(self.io.orm);
+        let depth = ctx.view(self.io.depth);
+        let target = ctx.view(self.io.target);
         let bind_group = self.view_bg.get_or_create(
             ctx.device,
             &wgpu::BindGroupDescriptor {
@@ -644,11 +665,11 @@ impl RenderPass for ShadingCostPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(gbuffer.views[2]),
+                        resource: wgpu::BindingResource::TextureView(&orm),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(ctx.depth),
+                        resource: wgpu::BindingResource::TextureView(&depth),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -665,7 +686,7 @@ impl RenderPass for ShadingCostPass {
         let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Shading Cost View"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: ctx.target,
+                view: &target,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {

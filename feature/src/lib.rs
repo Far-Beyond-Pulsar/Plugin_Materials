@@ -4,7 +4,7 @@
 //! Every frame, before any pass runs, the table is refreshed from the
 //! scene's texture store (SceneDB owns texture residency) and the materials'
 //! texture data rows (`helio_mats::MATERIAL_TEXTURE_DATA`), and published as
-//! [`helio_mats::MATERIAL_TEXTURES`]: one view per physical slot of the texture store
+//! [`helio_mats::MATERIAL_TABLE`]: one view per physical slot of the texture store
 //! (a white texture where a slot is empty), the entry per virtual id, the material sampler and the
 //! per-material texture metadata (`helio_mats::MaterialTextureTable`).
 //! Every kind's drawers bind it through the materials api
@@ -33,11 +33,15 @@ pub use settings::{
 
 use std::sync::{Arc, RwLock};
 
-use helio_core::{FrameInputContext, FrameInputPublisher, ResourceRegistry};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Value};
+use helio_core::{FrameInputContext, FrameInputPublisher, PassIo};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeDescriptor};
 use helio_frame_api::diagnostics::PerfOverlayMode;
-use helio_frame_api::{host_kind, FrameNode, Slot, HOST_INPUTS};
-use helio_mats::{MaterialSampler, MaterialTextureTable, TextureDemandPort, MATERIAL_TEXTURES};
+use helio_frame_api::{FrameNode, Slot};
+use helio_mats::{
+    MaterialSampler, MaterialTable, MaterialTextureTable, TextureDemandPort, MATERIAL_TABLE,
+    MATERIAL_TEXTURES,
+};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, TextureStore};
 
 /// The materials' feature: the texture table ([`SceneMaterialTextures`]).
@@ -84,18 +88,18 @@ impl Feature for MaterialsFeature {
                     Ok(())
                 },
             )
+            .with_ports::<cost::CostPorts>()
+            .main_only()
             .in_slot(Slot::Display, 19),
         );
-        // The host input's node (the kind `helio_frame_api::host_input`
-        // gives it): it declares the input and supplies it.
+        // The table's publisher: not a pass, the graph runs it before any.
         registrar.node(
             NodeDescriptor::new(
-                &host_kind(MATERIAL_TEXTURES),
-                &format!("Host::{MATERIAL_TEXTURES}"),
+                TABLE_NODE,
+                "Host::material_textures",
                 "Host",
                 "The material texture table: the scene's textures, their sampler and metadata.",
                 |build| {
-                    build.graph.declare_external_input(MATERIAL_TEXTURES);
                     let table = SceneMaterialTextures::new(
                         build.env.device,
                         build.env.queue,
@@ -108,11 +112,27 @@ impl Feature for MaterialsFeature {
                     Ok(())
                 },
             )
-            .with_data_only()
-            .with_generated_pins()
+            .with_ports::<TablePorts>()
             .once_per_frame()
-            .at(HOST_INPUTS, 0),
+            .in_slot(Slot::Prepare, -200),
         );
+    }
+}
+
+/// The node kind of the table's publisher, as graphs name it.
+const TABLE_NODE: &str = "host.material_textures";
+
+/// What the publisher fills.
+#[derive(Clone, Copy)]
+struct TablePorts {
+    table: Port<Value<MaterialTable>>,
+}
+
+impl Ports for TablePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            table: io.publish(MATERIAL_TEXTURES, MATERIAL_TABLE),
+        }
     }
 }
 
@@ -126,6 +146,10 @@ pub struct SceneMaterialTextures {
     scene: Option<GpuMirrorHandle>,
     store: Option<Arc<RwLock<TextureStore>>>,
     table: MaterialTextureTable,
+    /// This frame's snapshot of the table.
+    current: Option<MaterialTable>,
+    decls: Vec<PortDecl>,
+    ports: TablePorts,
 }
 
 impl SceneMaterialTextures {
@@ -137,7 +161,11 @@ impl SceneMaterialTextures {
         demand: Option<&TextureDemandPort>,
         layout: helio_mats::FeedbackLayout,
     ) -> Self {
+        let (decls, ports) = TablePorts::declared(Vec::new());
         Self {
+            current: None,
+            decls,
+            ports,
             scene: scene.cloned(),
             store: scene.and_then(GpuMirrorHandle::texture_store),
             table: MaterialTextureTable::new(device, queue, sampler, demand).with_feedback_layout(layout),
@@ -169,6 +197,7 @@ impl FrameInputPublisher for SceneMaterialTextures {
                 .set_graph_textures(lists.as_ref().map(|lists| (&lists.buffer, lists.epoch)));
         }
         let Some(store) = self.store.clone() else {
+            self.current = Some(self.table.snapshot());
             return Ok(());
         };
         let guard = {
@@ -185,19 +214,18 @@ impl FrameInputPublisher for SceneMaterialTextures {
         self.table
             .sync(ctx.device, ctx.queue, &guard)
             .map_err(|message| helio_core::Error::InvalidPassConfig(format!("SceneDB {message}")))?;
+        drop(guard);
+        self.current = Some(self.table.snapshot());
         Ok(())
     }
 
-    fn publish<'a>(&'a self, frame: &mut ResourceRegistry<'a>) {
-        frame.write(
-            helio_mats::material_textures(),
-            self.table.bindings(),
-            "Materials",
-        );
-        frame.write(
-            helio_mats::feedback::frame_key(),
-            self.table.feedback_frame(),
-            "Materials",
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        if let Some(table) = &self.current {
+            ports.publish(self.ports.table, table.clone());
+        }
     }
 }
