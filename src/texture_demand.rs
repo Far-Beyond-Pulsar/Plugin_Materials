@@ -335,6 +335,7 @@ mod tests {
         let values = FeedbackValues {
             config: helio_mats::FeedbackConfig {
                 period: 3,
+                share: 2,
                 pattern: helio_mats::SamplePattern::Raster,
                 depth_epsilon: 1.0e-4,
                 depth_slope_scale: 1.0,
