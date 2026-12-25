@@ -70,6 +70,12 @@ pub use features::import_companion::MATERIAL_IMPORT_COMPANION;
 /// The file manager's double-sided switch over materials.
 pub use features::sidedness::DOUBLE_SIDED_SWITCH;
 
+/// List the project's older materials that an import left one-sided (once a
+/// session, off the UI thread).
+pub fn list_older_materials() {
+    features::unstated_sidedness::list_older_materials();
+}
+
 /// The material graph editor's id.
 pub const EDITOR_ID: &str = "shader-editor";
 

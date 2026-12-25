@@ -72,6 +72,7 @@ impl plugin_manager::BuiltinEditorProvider for MaterialGraphEditorProvider {
     ) -> Result<std::sync::Arc<dyn ui::dock::PanelView>, PluginError> {
         use gpui::AppContext as _;
         use materials_graph_editor::ShaderEditorPanel;
+        materials_graph_editor::list_older_materials();
         let panel = cx.new(|cx| {
             ShaderEditorPanel::new_with_path(file_path.clone(), window, cx).unwrap_or_else(|e| {
                 tracing::error!("Failed to load material {:?}: {}", file_path, e);
