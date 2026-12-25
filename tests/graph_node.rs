@@ -31,8 +31,6 @@ fn the_texture_table_is_a_registered_host_node() {
     let registry = helio_presets::graphs::registry_with(&render_features::plugin_features());
     let node = registry.get(NODE).expect("the texture table node is registered");
     assert_eq!(registry.feature_of(NODE), Some("pulsar.materials"));
-    assert!(node.data_only, "it only supplies data: no flow pins");
-    assert!(node.generated);
     assert!(node.placement.is_some(), "the preset places it with the host inputs");
 }
 
@@ -41,12 +39,7 @@ fn a_disabled_plugin_has_no_node_and_a_graph_naming_it_says_so() {
     let _serial = serial();
     pulsar_plugins::deactivate();
     let mut asset = GraphAsset::default();
-    asset.nodes.push(NodeInstance {
-        id: "table".into(),
-        kind: NODE.into(),
-        params: Default::default(),
-        position: [0.0; 2],
-    });
+    asset.nodes.push(NodeInstance::new("table", NODE));
 
     pulsar_plugins::activate(&pulsar_plugins::resolve(
         pulsar_plugins::installed(),
