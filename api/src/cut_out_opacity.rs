@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use helio_core::OpacityMicromaps;
 use wgpu::{BlasTriangleOpacity, OpacityMicromapFormat, OpacityMicromapTriangle};
 
-use crate::{GpuMaterial, MaterialTextureData, FLAG_ALPHA_TEST, FLAG_TEXTURE_DATA};
+use crate::{FLAG_ALPHA_TEST, FLAG_TEXTURE_DATA, GpuMaterial, MaterialTextureData};
 
 /// How far a texel's alpha must be from the cutoff to be decided: what block
 /// compression may move it by.
@@ -91,11 +91,7 @@ pub enum CutOutPart {
 
 impl CutOutPart {
     fn with(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else {
-            Self::Edge
-        }
+        if self == other { self } else { Self::Edge }
     }
 
     /// Its state in a four-state micromap.
