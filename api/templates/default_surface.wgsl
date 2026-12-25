@@ -34,6 +34,16 @@ fn radiant_eval_surface(material: GpuMaterial, material_tex: MaterialTextureData
     // RADIANT_OVERRIDE_SURFACE
     // RADIANT_OVERRIDE_END
 
+    // A graph reads a texture whose texels are not here as white: bare metal
+    // from a metalness map, a normal leaning 55 degrees from a normal map. While
+    // the texture in the row's role for either is on its way, the surface is a
+    // dielectric with the mesh's normal.
+    if material_texture_pending(material_tex.roughness_metallic) {
+        metallic = 0.0;
+        specular_f0 = min(specular_f0, vec3<f32>(0.04));
+    }
+    if material_texture_pending(material_tex.normal) { N = normalize(input.world_normal); }
+
     // Repack — fields that were not touched by the graph keep their default values.
     s.albedo = albedo;
     s.normal = N;

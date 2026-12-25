@@ -102,6 +102,21 @@ fn sample_texture(slot: MaterialTextureSlot, base_uv: vec2<f32>, fallback: vec4<
     return select(fallback, texel, scene_texture_here(slot.texture_index));
 }
 
+// Whether a slot names a texture whose texels are on their way or were evicted.
+fn material_texture_pending(slot: MaterialTextureSlot) -> bool {
+    return slot.texture_index != MATERIAL_NO_TEXTURE && !scene_texture_here(slot.texture_index);
+}
+
+// The packed roughness and metalness texture: one in every channel where there
+// is none (the row's factors stand alone), rough and not metal while its texels
+// are not here. A material with such a map has a metalness factor of 1, so
+// white there is bare metal: no diffuse light, and none sent back by a ray
+// that lands on it.
+fn sample_roughness_metallic(slot: MaterialTextureSlot, base_uv: vec2<f32>) -> vec4<f32> {
+    let pending = material_texture_pending(slot);
+    return sample_texture(slot, base_uv, vec4<f32>(1.0, 1.0, select(1.0, 0.0, pending), 1.0));
+}
+
 // A row's `tex_*` slot with identity UVs.
 fn material_slot(index: u32) -> MaterialTextureSlot {
     return MaterialTextureSlot(index,0u,0u,0u,vec4<f32>(0.0,0.0,1.0,1.0),vec4<f32>(0.0,1.0,0.0,0.0));
@@ -276,12 +291,14 @@ fn resolve_specular_f0(
 // ── Default PBR material evaluation ──────────────────────────────────────────
 
 // The surface a diffuse consumer needs and nothing else (the ray streams'
-// `SurfaceDetail::Diffuse`): base colour and emission at the point, the
-// geometric (vertex) normal, roughness and metalness as the material's
-// constants; no normal, ORM, occlusion or specular textures, no specular
-// anti-aliasing. A pipeline constant: a program compiled once is two
-// pipelines, and the compiler drops what the diffuse one does not read.
-// Drawers leave it false (the whole material).
+// `SurfaceDetail::Diffuse`): base colour, roughness, metalness and emission at
+// the point, the geometric (vertex) normal; no normal, occlusion or specular
+// textures, no specular anti-aliasing. Metalness is read because what is not
+// metal is what scatters: a glTF material with a packed roughness and
+// metalness map leaves both factors at 1, so its constants alone say rough
+// metal. A pipeline constant: a program compiled once is two pipelines, and
+// the compiler drops what the diffuse one does not read. Drawers leave it
+// false (the whole material).
 override MATERIAL_SURFACE_DIFFUSE: bool = false;
 
 fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData, input: MaterialInput) -> SurfaceData {
@@ -294,8 +311,9 @@ fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData,
 
     if MATERIAL_SURFACE_DIFFUSE {
         let emissive_sample = sample_texture(material_tex.emissive, uv, vec4<f32>(1.0));
-        let metallic = select(0.0, clamp(material.roughness_metallic.y, 0.0, 1.0), material.workflow == MATERIAL_WORKFLOW_METALLIC);
-        return SurfaceData(albedo, N_geom, 1.0, clamp(material.roughness_metallic.x, 0.045, 1.0), metallic,
+        let orm_sample = sample_roughness_metallic(material_tex.roughness_metallic, uv);
+        let metallic = select(0.0, clamp(material.roughness_metallic.y * orm_sample.b, 0.0, 1.0), material.workflow == MATERIAL_WORKFLOW_METALLIC);
+        return SurfaceData(albedo, N_geom, 1.0, clamp(material.roughness_metallic.x * orm_sample.g, 0.045, 1.0), metallic,
                            clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), vec3<f32>(0.999)),
                            material.emissive.rgb * material.emissive.w * emissive_sample.rgb, alpha,
                            0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
@@ -312,7 +330,7 @@ fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData,
         N = N_geom;
     }
 
-    let orm_sample = sample_texture(material_tex.roughness_metallic, uv, vec4<f32>(1.0));
+    let orm_sample = sample_roughness_metallic(material_tex.roughness_metallic, uv);
     let occlusion_sample = sample_texture(material_tex.occlusion, uv, vec4<f32>(1.0));
     let emissive_sample = sample_texture(material_tex.emissive, uv, vec4<f32>(1.0));
 
