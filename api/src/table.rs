@@ -287,6 +287,8 @@ pub struct MaterialTextureTable {
     /// [`crate::feedback::TextureFeedbackParams`]) and the origin they hold.
     feedback: wgpu::Buffer,
     feedback_origin: [u32; 2],
+    /// The part of their draws this run's passes measure.
+    feedback_slice: crate::feedback::FeedbackSlice,
     /// Which renders run the feedback passes, and the texel they sample
     /// ([`Self::begin_feedback`]).
     clock: crate::feedback::FeedbackClock,
@@ -402,6 +404,7 @@ impl MaterialTextureTable {
                 crate::feedback::DECIMATE,
                 0,
             ),
+            feedback_slice: Default::default(),
             clock: Default::default(),
             layout: Default::default(),
             port: port.cloned(),
@@ -708,6 +711,7 @@ impl MaterialTextureTable {
             }
         }
         self.feedback_origin = origin;
+        self.feedback_slice = self.clock.slice(self.layout, config, 1);
     }
 
     /// What the feedback passes of this frame count their draws in
@@ -740,6 +744,7 @@ impl MaterialTextureTable {
             demand: bindings.demand.clone(),
             feedback: bindings.feedback.clone(),
             feedback_origin: bindings.feedback_origin,
+            feedback_slice: self.feedback_slice,
             version: bindings.version,
             frame,
         }
@@ -806,6 +811,8 @@ pub struct MaterialTable {
     pub demand: wgpu::Buffer,
     pub feedback: wgpu::Buffer,
     pub feedback_origin: [u32; 2],
+    /// The part of its draws a feedback pass measures this frame.
+    pub feedback_slice: crate::feedback::FeedbackSlice,
     pub version: u64,
     /// Where this frame's feedback passes count their draws
     /// ([`crate::feedback::note_drawn_at`]).

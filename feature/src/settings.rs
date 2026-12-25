@@ -91,7 +91,7 @@ mod tests {
 /// The texture feedback pass's settings (`helio_mats::feedback`): which kinds
 /// measure what their visible surfaces read, how often, and how strictly the
 /// guard decides "visible". Every default is the constant the pass was built
-/// with (`helio_mats::feedback::{DECIMATE, PERIOD, DEPTH_EPSILON,
+/// with (`helio_mats::feedback::{DECIMATE, PERIOD, SHARE, DEPTH_EPSILON,
 /// DEPTH_SLOPE_SCALE}`, the host's `DEMAND_RING`).
 ///
 /// What a key changes, and when: `enabled` and `resolution_divisor` are baked
@@ -139,6 +139,16 @@ pub static TEXTURE_FEEDBACK_SETTINGS: Group = Group {
             "Renders between two feedback runs. 1 runs every render; a larger number runs \
              less often, and costs a spike on the renders it runs in when a scene's geometry is \
              heavy",
+        )),
+        live(integer(
+            "share",
+            "Feedback Share (1/N Of The Instances)",
+            "Feedback",
+            (1, 16),
+            4,
+            "Runs that together measure every visible mesh instance: each draws another part of \
+             them, so the pass costs that much less in every frame. A larger number takes that \
+             many renders longer to measure a mesh that has just come into view",
         )),
         live(pick(
             "sample_pattern",
@@ -197,6 +207,7 @@ pub fn texture_feedback_config(settings: &Resolved) -> helio_mats::FeedbackConfi
     debug_assert!(std::ptr::eq(settings.group(), &TEXTURE_FEEDBACK_SETTINGS));
     helio_mats::FeedbackConfig {
         period: settings.number("period_frames") as u32,
+        share: settings.number("share") as u32,
         pattern: helio_mats::SamplePattern::from_key(settings.text("sample_pattern"))
             .unwrap_or_default(),
         depth_epsilon: settings.number("depth_epsilon") as f32,
@@ -214,7 +225,7 @@ pub fn texture_feedback_ring_depth(settings: &Resolved) -> usize {
 #[cfg(test)]
 mod feedback_tests {
     use super::*;
-    use helio_mats::feedback::{DECIMATE, DEPTH_EPSILON, DEPTH_SLOPE_SCALE, PERIOD};
+    use helio_mats::feedback::{DECIMATE, DEPTH_EPSILON, DEPTH_SLOPE_SCALE, PERIOD, SHARE};
     use helio_settings::{Applies, Kind, Value};
 
     fn with(key: &'static str, value: Value) -> Resolved {
@@ -229,8 +240,8 @@ mod feedback_tests {
         assert_eq!(texture_feedback_layout(&defaults).divisor, DECIMATE);
         let config = texture_feedback_config(&defaults);
         assert_eq!(
-            (config.period, config.depth_epsilon, config.depth_slope_scale),
-            (PERIOD, DEPTH_EPSILON, DEPTH_SLOPE_SCALE)
+            (config.period, config.share, config.depth_epsilon, config.depth_slope_scale),
+            (PERIOD, SHARE, DEPTH_EPSILON, DEPTH_SLOPE_SCALE)
         );
         // The host's ring (`engine_backend::...::DEMAND_RING`) is asserted equal to this
         // in the plugin root, which can name it.

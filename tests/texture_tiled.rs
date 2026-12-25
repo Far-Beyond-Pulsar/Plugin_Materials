@@ -608,12 +608,12 @@ fn a_pool_far_smaller_than_the_texture_always_reads_a_defined_colour() {
 
 #[test]
 fn three_hundred_textures_are_held_tiled_on_a_device_with_sixteen_sampled_textures() {
-    // The weak-device case: no binding arrays and 16 sampled textures a stage, which is eleven
-    // table slots. The pool and its table are two of them; three hundred textures cost none.
+    // The weak-device case: no binding arrays and 16 sampled textures a stage, less what a pass
+    // reads beside the table. The pool and its table are two of them; three hundred textures cost none.
     let Some(gpu) = gpu(false, Some(16)) else { return };
     let config = helio_mats::MaterialBindingConfig::for_device(&gpu.device);
     assert!(!config.uses_binding_arrays());
-    assert_eq!(config.max_textures, 11, "a baseline device's table");
+    assert_eq!(config.max_textures, 16 - helio_core::TEXTURE_TABLE_RESERVE, "a baseline device's table");
     let store = Arc::new(RwLock::new(TextureStore::with_reserved_slots(config.max_textures as u32, 1)));
     let mut tiles = TileDevice::new(gpu.device.clone(), &policy(32, 0)).unwrap();
     let mut handles = Vec::new();
@@ -658,7 +658,7 @@ fn three_hundred_textures_are_held_tiled_on_a_device_with_sixteen_sampled_textur
             worst_colour = worst_colour.max(worst(&read.shared, &[expected[index][0], expected[index][1], expected[index][2], 1.0]));
         }
     }
-    eprintln!("300 tiled textures on 11 slots: {frames} frames to write the tails, measured_solid_colour_max_diff={worst_colour:.5}");
+    eprintln!("300 tiled textures on {} slots: {frames} frames to write the tails, measured_solid_colour_max_diff={worst_colour:.5}", config.max_textures);
     assert!(worst_colour < 0.02, "every texture reads its own colour: {worst_colour}");
     // A distinct colour per texture proves no two share a page: the reads differ.
     let distinct: std::collections::HashSet<[u8; 3]> =

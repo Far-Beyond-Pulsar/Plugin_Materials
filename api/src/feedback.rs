@@ -68,8 +68,22 @@ pub const DIVISORS: [u32; 5] = [1, 2, 4, 8, 16];
 ///
 /// It is 1 because a run every `period`th render is a spike every `period`th
 /// frame (+0.556 ms in the 2.1 million triangle case of the bench), where 1
-/// is the same cost every frame. A larger value is a pacing and cost decision.
+/// is the same cost every frame. A larger value is a pacing and cost decision;
+/// [`SHARE`] divides the cost without the spike.
 pub const PERIOD: u32 = 1;
+
+/// The default number of runs a kind's draws are measured over
+/// ([`FeedbackConfig::share`]): each run draws one in `SHARE` of the visible
+/// instances, another part each time ([`FeedbackSlice`]), so what the pass
+/// costs is a `SHARE`th of the geometry it mirrors, in every frame alike. A
+/// texture's demand is the finest of what a few seconds of runs read, so
+/// surfaces that take turns are held as if each were measured every run; a
+/// surface that has just come into view is measured up to `SHARE` runs
+/// later.
+pub const SHARE: u32 = 4;
+
+/// The largest [`FeedbackConfig::share`].
+pub const MAX_SHARE: u32 = 16;
 
 /// The most frames a [`FeedbackConfig::period`] may name.
 pub const MAX_PERIOD: u32 = 64;
@@ -172,6 +186,10 @@ impl FeedbackLayout {
 pub struct FeedbackConfig {
     /// Renders between two runs (1 to [`MAX_PERIOD`]).
     pub period: u32,
+    /// Runs that together draw every visible instance (1 to [`MAX_SHARE`];
+    /// 1: each run draws them all). A kind whose draws the GPU lists takes its
+    /// part from [`FeedbackSlice`]; one that does not draws everything.
+    pub share: u32,
     pub pattern: SamplePattern,
     /// Relative depth tolerance of "the same surface": a fragment this close
     /// to the frame's depth, as a fraction of it, is the visible one.
@@ -185,6 +203,7 @@ impl Default for FeedbackConfig {
     fn default() -> Self {
         Self {
             period: PERIOD,
+            share: SHARE,
             pattern: SamplePattern::Bayer,
             depth_epsilon: DEPTH_EPSILON,
             depth_slope_scale: DEPTH_SLOPE_SCALE,
@@ -198,6 +217,7 @@ impl FeedbackConfig {
     pub fn clamped(self) -> Self {
         Self {
             period: self.period.clamp(1, MAX_PERIOD),
+            share: self.share.clamp(1, MAX_SHARE),
             pattern: self.pattern,
             depth_epsilon: if self.depth_epsilon.is_finite() {
                 self.depth_epsilon.clamp(1.0e-7, 1.0e-3)
@@ -282,6 +302,26 @@ pub fn origin(pattern: SamplePattern, divisor: u32, sample: u64) -> [u32; 2] {
     }
 }
 
+/// The part of its draws a kind's feedback pass measures in one run.
+///
+/// Of `n` instances one indirect record draws, a run draws the contiguous
+/// `[n * k / of, n * (k + 1) / of)` with `k = (index + first_instance) % of`:
+/// `of` runs draw each instance once, a record of thousands costs the same in
+/// every run, and records of one instance take turns by where their instances
+/// lie, so no run draws all of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedbackSlice {
+    pub index: u32,
+    pub of: u32,
+}
+
+impl Default for FeedbackSlice {
+    /// Everything.
+    fn default() -> Self {
+        Self { index: 0, of: 1 }
+    }
+}
+
 /// Which render of the table runs the feedback pass, and which texel it
 /// samples: the table's own counter (the feedback's owner decides, not a
 /// host's frame number, which a host that renders twice a frame through one
@@ -345,6 +385,39 @@ impl FeedbackClock {
         let eye = (position % eyes + step + step / eyes + step / (eyes * eyes)) % eyes;
         let sample = if step == texels { texels / 2 } else { step };
         (origin(config.pattern, layout.divisor, sample), eye as u32)
+    }
+
+    /// The part of the draws the run [`Self::advance_eyes`] last started
+    /// measures (`eyes` as given to it). The parts cycle over
+    /// [`Self::slice_cycle`] runs, a count with no factor in common with the
+    /// sweep of texels and eyes (nor with 2), so every part is measured at
+    /// every texel for every eye within the product of the two, by one stream
+    /// as by one that sees every second run. The runs past `share` repeat the
+    /// first parts.
+    pub fn slice(
+        &self,
+        layout: FeedbackLayout,
+        config: FeedbackConfig,
+        eyes: u32,
+    ) -> FeedbackSlice {
+        let of = config.share.clamp(1, MAX_SHARE);
+        let run = self.runs.saturating_sub(1);
+        let step = run % u64::from(Self::slice_cycle(layout, of, eyes));
+        FeedbackSlice {
+            index: (step % u64::from(of)) as u32,
+            of,
+        }
+    }
+
+    /// Runs in which `share` parts are each measured: the least odd count of
+    /// at least `share` that shares no factor with the sweep's
+    /// `(divisor^2 + 1) * eyes` runs.
+    pub fn slice_cycle(layout: FeedbackLayout, share: u32, eyes: u32) -> u32 {
+        let sweep = (layout.block_texels() + 1) * eyes.max(1);
+        let shares_a_factor = |cycle: u32| (2..=cycle).any(|f| cycle % f == 0 && sweep % f == 0);
+        (share.max(1)..)
+            .find(|&cycle| cycle % 2 == 1 && !shares_a_factor(cycle))
+            .expect("an odd number without the sweep's factors")
     }
 
     /// Renders counted.
@@ -539,6 +612,7 @@ mod tests {
         let config = FeedbackConfig::default();
         assert_eq!(config.period, PERIOD);
         assert_eq!(PERIOD, 1);
+        assert_eq!((config.share, SHARE), (SHARE, 4));
         assert_eq!(config.pattern, SamplePattern::Bayer);
         assert_eq!(config.depth_epsilon, 1.0e-5);
         assert_eq!(config.depth_slope_scale, 0.5);
@@ -737,6 +811,50 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_the_draws_is_measured_at_every_texel_for_every_eye() {
+        for layout in layouts() {
+            for share in 1..=MAX_SHARE {
+                for eyes in [1u32, 2, 3] {
+                    let config = FeedbackConfig {
+                        share,
+                        ..Default::default()
+                    };
+                    let cycle = FeedbackClock::slice_cycle(layout, share, eyes);
+                    let runs = (layout.block_texels() + 1) * eyes * cycle;
+                    let all = (layout.block_texels() * eyes * share) as usize;
+                    // One stream, and one that sees every second run.
+                    for every in [1u32, 2] {
+                        if every == 2 && eyes == 2 {
+                            // The eyes' own sweep pairs with every second run.
+                            continue;
+                        }
+                        let mut clock = FeedbackClock::default();
+                        let mut seen = std::collections::HashSet::new();
+                        for run in 0..runs * every {
+                            let (texel, eye) = clock.advance_eyes(layout, config, eyes);
+                            let slice = clock.slice(layout, config, eyes);
+                            assert!(slice.of == share && slice.index < share);
+                            if run % every == 0 {
+                                seen.insert((texel, eye, slice.index));
+                            }
+                        }
+                        let what = format!("{layout:?}, share {share}, {eyes} eyes, every {every}");
+                        // An odd divisor's sweep is even: a stream of every
+                        // second run meets half its texels at any share.
+                        if every == 1 || (layout.block_texels() + 1) % 2 == 1 {
+                            assert_eq!(seen.len(), all, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            FeedbackClock::slice_cycle(FeedbackLayout::default(), SHARE, 1),
+            5
+        );
+    }
+
+    #[test]
     fn a_consumer_of_every_second_to_fourth_run_is_never_pinned_to_one_eye() {
         for layout in layouts() {
             for eyes in [2u32, 3, 4] {
@@ -863,12 +981,14 @@ mod tests {
     fn config_values_outside_their_ranges_are_brought_in_and_what_is_not_a_number_is_the_default() {
         let wild = FeedbackConfig {
             period: 0,
+            share: 0,
             pattern: SamplePattern::Raster,
             depth_epsilon: -1.0,
             depth_slope_scale: 99.0,
         }
         .clamped();
-        assert_eq!((wild.period, wild.depth_epsilon, wild.depth_slope_scale), (1, 1.0e-7, 4.0));
+        assert_eq!((wild.period, wild.share), (1, 1));
+        assert_eq!((wild.depth_epsilon, wild.depth_slope_scale), (1.0e-7, 4.0));
         let nan = FeedbackConfig {
             depth_epsilon: f32::NAN,
             depth_slope_scale: f32::INFINITY,
