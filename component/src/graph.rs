@@ -1537,6 +1537,18 @@ mod usage_tests {
         assert_eq!(roles_as_sampled(&tinted), [false; 3]);
     }
 
+    /// An unwired multiplier with no stored value is 1, not the type's zero,
+    /// which is black.
+    #[test]
+    fn an_unwired_multiplier_is_one() {
+        let mut graph = GraphDescription::new("multipliers");
+        node(&mut graph, "tint", "color_multiply", None);
+        node(&mut graph, "scale", "multiply", None);
+        let prepared = super::prepare(&graph);
+        assert_eq!(prepared.nodes["tint"].properties["factor"], serde_json::json!(1.0));
+        assert_eq!(prepared.nodes["scale"].properties["b"], serde_json::json!(1.0));
+    }
+
     /// A parallax node's height map is a texture the graph needs, read as data
     /// though it steers a colour's UV, and never fills a row's role.
     #[test]
