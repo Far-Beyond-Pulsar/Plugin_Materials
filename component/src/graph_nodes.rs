@@ -246,6 +246,9 @@ pub fn input_defaults(kind: &str) -> &'static [(&'static str, &'static [f64])] {
         INSTANCE_ROUGHNESS => &[("amount", &[0.1])],
         GRAZING_GLOSS => &[("amount", &[0.35])],
         PARALLAX_OCCLUSION_UV | PARALLAX_OCCLUSION_BLEND_UV => &[("depth", &[0.02])],
+        // Multiplying by the type's zero is black: the identity is 1.
+        "color_multiply" => &[("factor", &[1.0])],
+        "multiply" => &[("b", &[1.0])],
         // A division or a remainder by the type's zero is infinite or undefined, and the compiler
         // rejects it where both sides are constants: the neutral operand is 1.
         "divide" | "modulo" => &[("b", &[1.0])],
