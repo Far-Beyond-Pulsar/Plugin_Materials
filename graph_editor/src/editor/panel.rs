@@ -184,6 +184,11 @@ pub struct ShaderEditorPanel {
     pub(crate) remote_dirty: bool,
     /// Live sharing of the graph with others in the session.
     pub(crate) share: ui::collab::ModelShare,
+
+    /// Refuses the AI tools until the material is on the canvas.
+    ai_loading: Option<crate::ai_tools::PendingLoad>,
+    /// The AI tools reach this material while the editor lives.
+    _ai_editor: Option<crate::ai_tools::LiveEditor>,
 }
 
 impl ShaderEditorPanel {
@@ -204,24 +209,35 @@ impl ShaderEditorPanel {
         let mut panel = Self::new_internal(GraphDescription::new("ShaderGraph"), window, cx);
         panel.file_loading = true;
         panel.set_path(file_path.clone());
+        panel.ai_loading = Some(crate::ai_tools::PendingLoad::begin(file_path.clone()));
         let graph_file = file_path.join(crate::io::save_load::GRAPH_SAVE_FILE_NAME);
+        let folder = file_path;
         ui_common::document_io::read_in(
             window,
             cx,
             &graph_file,
-            Self::parse_asset_from_path,
-            move |panel, parsed, window, cx| {
+            move |graph_file: &std::path::Path| {
+                // The AI tools' key asks the disk, so it is found here.
+                let key = crate::ai_tools::session_key(&folder);
+                (key, Self::parse_asset_from_path(graph_file))
+            },
+            move |panel, (key, parsed), window, cx| {
                 let result = parsed
                     .and_then(|(path, asset)| panel.apply_loaded_asset(path, asset, window, cx));
                 panel.file_loading = false;
                 match result {
                     Ok(()) => {
                         panel.load_error = None;
-                        crate::upsert_ai_session(file_path.clone(), panel.graph_snapshot(cx));
-                        panel.serve_tool_edits(&file_path, window, cx);
+                        crate::ai_tools::upsert_session(key.clone(), panel.graph_snapshot(cx));
+                        panel.serve_tool_edits(key, window, cx);
+                        // Only now can a call reach the canvas.
+                        panel.ai_loading = None;
                     }
                     Err(error) => {
                         tracing::error!("Failed to load shader: {error}");
+                        if let Some(loading) = &panel.ai_loading {
+                            loading.failed(&error);
+                        }
                         panel.load_error = Some(error);
                     }
                 }
@@ -234,13 +250,9 @@ impl ShaderEditorPanel {
     }
 
     /// Answer the AI tools' reads and edits of this material on its canvas.
-    fn serve_tool_edits(
-        &mut self,
-        file: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let requests = crate::ai_tools::register_live_editor(file);
+    fn serve_tool_edits(&mut self, key: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let (editor, requests) = crate::ai_tools::register_live_editor(key);
+        self._ai_editor = Some(editor);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 let answered = this.update(cx, |panel, cx| match request {
@@ -250,12 +262,23 @@ impl ShaderEditorPanel {
                     crate::ai_tools::LiveRequest::SetSidedness(state) => {
                         panel.set_sidedness(state, cx);
                     }
-                    crate::ai_tools::LiveRequest::Apply(after, reply) => {
+                    crate::ai_tools::LiveRequest::Apply {
+                        before,
+                        after,
+                        reply,
+                    } => {
                         if panel.is_reading() {
                             let _ = reply.try_send(Err("the material is being reloaded".into()));
                             return;
                         }
                         let result = panel.canvas.update(cx, |canvas, cx| {
+                            // `after` is the whole graph: over a canvas edited
+                            // since it was read, it would undo that edit.
+                            if !graphy::diff_commands(canvas.graph(), &before).is_empty() {
+                                return Err("the graph changed on the canvas while the tool \
+                                            was editing it. Nothing was changed; retry the call."
+                                    .to_string());
+                            }
                             let commands = graphy::diff_commands(canvas.graph(), &after);
                             if !commands.is_empty() {
                                 canvas
@@ -402,6 +425,8 @@ impl ShaderEditorPanel {
             file_loading: false,
             reloading: None,
             load_error: None,
+            ai_loading: None,
+            _ai_editor: None,
             editing_comment: None,
             comment_input,
             compilation_status: CompilationStatus::default(),

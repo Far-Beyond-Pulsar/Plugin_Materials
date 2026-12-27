@@ -8,7 +8,8 @@
 //! compared with what a hardware sampler of that limit returns for the same texture:
 //!
 //! - `global` reads every texture with the project's sampler whatever its class says: pixels
-//!   identical to the plain `textureSample` (the saved project with no key);
+//!   identical to a plain `textureSampleGrad` with the pixel's derivatives (the saved project
+//!   with no key);
 //! - `gradient`: one 16x sampler; a texture of class 2 (2x) reads like a hardware 2x sampler, within
 //!   a MEASURED tolerance (printed), and visibly blurrier along the major axis than a 16x
 //!   texture, by far more than that tolerance; class 5 reads as the 16x sampler; class 0 as the
@@ -139,7 +140,9 @@ fn sampler(gpu: &Gpu, anisotropy: u32) -> wgpu::Sampler {
 
 /// The program: a fullscreen triangle whose uv is the plane (`major` texels... see `angle`),
 /// four entry points that read the textures through the shared function, four that read the
-/// same slots with a plain `textureSample`.
+/// same slots with a plain `textureSampleGrad` of the pixel's derivatives: what the shared
+/// function reads with. A `textureSample` is not the reference, as a device may filter it
+/// by other derivatives than the ones `dpdx` gives (a software rasterizer: one set a quad).
 fn program(angle: f32) -> String {
     let (s, c) = angle.sin_cos();
     // uv = R(angle) * (x * 16, y * 1) over the target: a pixel is 16 / TARGET of the texture
@@ -166,7 +169,7 @@ fn handle_of(vid: u32) -> u32 {{ return vid | ({GENERATION}u << 24u); }}
         let vid = index as u32 + 1;
         text.push_str(&format!(
             "@fragment fn shared_{index}(input: VOut) -> @location(0) vec4<f32> {{ return scene_texture_sample(handle_of({vid}u), input.uv); }}\n\
-             @fragment fn plain_{index}(input: VOut) -> @location(0) vec4<f32> {{ return scene_texture_slot_read({vid}u, input.uv); }}\n"
+             @fragment fn plain_{index}(input: VOut) -> @location(0) vec4<f32> {{ return scene_texture_slot_read_grad({vid}u, input.uv, dpdx(input.uv), dpdy(input.uv)); }}\n"
         ));
     }
     text
@@ -471,7 +474,8 @@ fn sampling(method: AnisotropyMethod) -> SceneSampling {
 }
 
 /// A project with no key: the global method reads every texture with the project's sampler
-/// whatever its class says, pixel for pixel what a plain `textureSample` returns.
+/// whatever its class says, pixel for pixel what a plain read with the pixel's derivatives
+/// returns.
 #[test]
 fn global_reads_every_texture_with_the_projects_sampler() {
     for (mode, bindless) in MODES {

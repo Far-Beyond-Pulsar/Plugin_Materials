@@ -22,7 +22,6 @@ rust_i18n::i18n!("locales", fallback = "en");
 use gpui::*;
 use plugin_editor_api::*;
 use serde_json::json;
-use std::path::PathBuf;
 
 // Module declarations
 mod actions;
@@ -41,10 +40,6 @@ mod ui_components;
 pub use actions::*;
 pub use definitions::*;
 pub use editor::panel::ShaderEditorPanel;
-
-pub fn upsert_ai_session(file_path: PathBuf, graph: graphy::GraphDescription) {
-    ai_tools::upsert_session(file_path, graph);
-}
 
 pub fn execute_compiled_tool(
     file_path: &std::path::Path,
