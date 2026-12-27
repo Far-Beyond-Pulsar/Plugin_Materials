@@ -53,11 +53,13 @@ impl Drop for RequestedFileScope {
 /// A request to the editor showing a material, answered on the UI thread.
 pub(crate) enum LiveRequest {
     Read(smol::channel::Sender<GraphDescription>),
-    /// Make the canvas's graph this one, as one undo step.
-    Apply(
-        GraphDescription,
-        smol::channel::Sender<Result<GraphDescription, String>>,
-    ),
+    /// Make the canvas's graph `after`, as one undo step, if the canvas still
+    /// shows `before`, the graph the edit was made on.
+    Apply {
+        before: Box<GraphDescription>,
+        after: GraphDescription,
+        reply: smol::channel::Sender<Result<GraphDescription, String>>,
+    },
     /// Take a sidedness saved outside the editor (`features::sidedness`).
     SetSidedness(usize),
 }
@@ -264,9 +266,9 @@ fn refresh_session() -> Result<PathBuf> {
     Ok(key)
 }
 
-/// Put `graph`, the session's as a tool just edited it, on the canvas. `Ok`
-/// means the editor applied it.
-fn publish_session(key: &Path, graph: GraphDescription) -> Result<()> {
+/// Put `after`, the session's graph as a tool just edited it from `before`, on
+/// the canvas. `Ok` means the editor applied it.
+fn publish_session(key: &Path, before: GraphDescription, after: GraphDescription) -> Result<()> {
     let route = editor_of(key).ok_or_else(|| {
         anyhow!(
             "The editor of {} closed: the edit was not applied.",
@@ -275,7 +277,11 @@ fn publish_session(key: &Path, graph: GraphDescription) -> Result<()> {
     })?;
     let (response, answer) = smol::channel::bounded(1);
     route
-        .send_blocking(LiveRequest::Apply(graph, response))
+        .send_blocking(LiveRequest::Apply {
+            before: Box::new(before),
+            after,
+            reply: response,
+        })
         .map_err(|_| anyhow!("The material editor is no longer available"))?;
     answer
         .recv_blocking()
@@ -426,11 +432,12 @@ fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R>
         .sessions
         .get_mut(&key)
         .ok_or_else(|| anyhow!("Material graph is not open in editor: {}", key.display()))?;
+    let before = session.graph.clone();
     let result = f(session)?;
     // Taken here: a reading call may replace the session's graph at any time.
-    let graph = session.graph.clone();
+    let after = session.graph.clone();
     drop(guard);
-    publish_session(&key, graph)?;
+    publish_session(&key, before, after)?;
     Ok(result)
 }
 
@@ -1194,6 +1201,97 @@ mod tests {
         let error = call(cx, &broken, "material_graph_add_node", add())
             .expect_err("edited a material that was never read");
         assert!(error.contains("could not be loaded"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn an_edit_made_on_the_canvas_during_a_call_is_not_reverted(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        cx.update(ui::init);
+        let root = std::env::temp_dir().join(format!("material_canvas_{}", std::process::id()));
+        let material = root.join("Edited.material");
+        std::fs::create_dir_all(&material).unwrap();
+        std::fs::write(
+            material.join("shader_graph_save.json"),
+            crate::file_types()[0].default_content.to_string(),
+        )
+        .unwrap();
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(material.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if !panel.read_with(cx, |panel, _| panel.file_loading) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let add = json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
+        call(cx, &material, "material_graph_add_node", add).unwrap();
+        let id = panel.read_with(cx, |panel, cx| {
+            panel.graph_snapshot(cx).nodes.into_keys().next().unwrap()
+        });
+
+        // An editing call held between its read of the canvas and its apply.
+        let (editing, has_read) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let (file, node) = (material.clone(), id.clone());
+        let worker = std::thread::spawn(move || {
+            let _requested = RequestedFileScope::enter(&file);
+            with_session_mut(|session| {
+                let node = session.graph.nodes.get_mut(&node).unwrap();
+                node.properties.insert("edited".into(), json!(true));
+                editing.send(()).unwrap();
+                resumed.recv().unwrap();
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+        });
+        while has_read.try_recv().is_err() {
+            assert!(!worker.is_finished(), "the call ended before its edit");
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let moved = graphy::GraphCommand::MoveNode {
+            id: id.clone(),
+            x: 320.0,
+            y: 160.0,
+        };
+        panel.update(cx, |panel, cx| {
+            panel
+                .canvas
+                .update(cx, |canvas, cx| canvas.apply("Move", &[moved], cx))
+                .unwrap();
+        });
+        resume.send(()).unwrap();
+        while !worker.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let error = worker
+            .join()
+            .expect("the tool call panicked")
+            .expect_err("applied over an edit it had not seen");
+        assert!(error.contains("retry"), "{error}");
+        let node = panel.read_with(cx, |panel, cx| panel.graph_snapshot(cx).nodes[&id].clone());
+        assert_eq!((node.position.x, node.position.y), (320.0, 160.0));
+        assert!(!node.properties.contains_key("edited"));
+
+        // The retry reads the canvas again, so both edits stay.
+        let add = json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
+        call(cx, &material, "material_graph_add_node", add).unwrap();
+        let graph = panel.read_with(cx, |panel, cx| panel.graph_snapshot(cx));
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.nodes[&id].position.x, 320.0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

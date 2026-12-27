@@ -262,12 +262,23 @@ impl ShaderEditorPanel {
                     crate::ai_tools::LiveRequest::SetSidedness(state) => {
                         panel.set_sidedness(state, cx);
                     }
-                    crate::ai_tools::LiveRequest::Apply(after, reply) => {
+                    crate::ai_tools::LiveRequest::Apply {
+                        before,
+                        after,
+                        reply,
+                    } => {
                         if panel.is_reading() {
                             let _ = reply.try_send(Err("the material is being reloaded".into()));
                             return;
                         }
                         let result = panel.canvas.update(cx, |canvas, cx| {
+                            // `after` is the whole graph: over a canvas edited
+                            // since it was read, it would undo that edit.
+                            if !graphy::diff_commands(canvas.graph(), &before).is_empty() {
+                                return Err("the graph changed on the canvas while the tool \
+                                            was editing it. Nothing was changed; retry the call."
+                                    .to_string());
+                            }
                             let commands = graphy::diff_commands(canvas.graph(), &after);
                             if !commands.is_empty() {
                                 canvas
