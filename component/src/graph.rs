@@ -1194,6 +1194,7 @@ pub fn compile_material_graph_for(
     let is_unlit = unlit(graph);
     let tint = specular_tint(graph);
     let coat = clearcoat(graph);
+    let masked = opacity_mask(graph) != GraphMask::None;
     let mut graph = prepare(graph);
     decode_raw_normal_samples(&mut graph);
     for node in graph.nodes.values_mut() {
@@ -1224,6 +1225,7 @@ pub fn compile_material_graph_for(
         is_unlit,
         tint,
         coat,
+        masked,
     )?;
     if let Some(line) = glass_texel {
         adapted.push('\n');
@@ -1231,6 +1233,18 @@ pub fn compile_material_graph_for(
     }
     Ok(adapted)
 }
+
+/// The alpha a masked graph (`opacity_mask` connected, the row's `FLAG_ALPHA_TEST`) is cut by: its
+/// mask, the value the depth and shadow passes cut out with.
+const MASKED_CUT_OUT_ALPHA: &str = "// A masked graph covers by its mask.
+if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u { alpha = clamp(graph_surface.opacity_mask, 0.0, 1.0); }";
+
+/// The same for a graph that wires no mask, whose row is masked only as its source material was
+/// (`inherited_cutoff`): its unwired `opacity_mask` is 1 and would cut nothing, so it covers by the
+/// base colour role's alpha, which the depth, shadow and virtual-geometry passes test
+/// (`material_cut_out`).
+const INHERITED_CUT_OUT_ALPHA: &str = "// A source material's cut-out covers by its base colour texture.
+if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u { alpha = material.base_color.a * sample_texture(material_tex.base_color, input.tex_coords, vec4<f32>(1.0)).a; }";
 
 /// UV0's gradients in the graph function, which a texture transform chain's
 /// gradients start from ([`helio_mats::shader::uv_transform_gradients`]).
@@ -1284,6 +1298,7 @@ fn adapt_graph_wgsl(
     is_unlit: bool,
     tint: Option<([f32; 3], f32)>,
     coat: Option<(f32, f32)>,
+    masked: bool,
 ) -> Result<String, String> {
     // A sample through texture transforms reads at the transforms' chained
     // gradients, so a stage without derivatives reads it at its own mip.
@@ -1351,9 +1366,7 @@ fn adapt_graph_wgsl(
 // Preserve the connected RGBA color's alpha. The separate opacity input
 // modulates coverage and defaults to 1 when it is not connected.
 alpha = clamp(graph_surface.base_color.a, 0.0, 1.0) * clamp(graph_surface.opacity, 0.0, 1.0);
-// A masked graph (`opacity_mask` connected, the row's FLAG_ALPHA_TEST) covers
-// by its mask, the value the depth and shadow passes cut out with.
-if (material.flags & MATERIAL_FLAG_ALPHA_TEST) != 0u { alpha = clamp(graph_surface.opacity_mask, 0.0, 1.0); }
+/*CUT_OUT_ALPHA*/
 albedo.a = alpha;
 // The graph's roughness widened like a mesh material's: by the normal maps'
 // spread (Toksvig) and the geometric normal's turn across the pixel
@@ -1365,6 +1378,14 @@ emissive = graph_surface.emissive_color.rgb * graph_surface.emissive_color.a;
 let graph_normal_length = length(graph_surface.normal);
 if graph_normal_length > 0.0001 { N = graph_surface.normal / graph_normal_length; }
 specular_f0 = clamp(mix(vec3<f32>(0.04), albedo.rgb, metallic), vec3<f32>(0.0), vec3<f32>(0.999));"#);
+    body = body.replace(
+        "/*CUT_OUT_ALPHA*/",
+        if masked {
+            MASKED_CUT_OUT_ALPHA
+        } else {
+            INHERITED_CUT_OUT_ALPHA
+        },
+    );
     if let Some(([r, g, b], weight)) = tint {
         // `KHR_materials_specular`: the dielectric's F0 is the 4% reflectance
         // times the colour (capped at 1) times the weight; a metal keeps its
@@ -2161,6 +2182,32 @@ mod transmission_tests {
                 ),
             ));
         }
+    }
+
+    /// A graph that wires no mask over a cut-out source material is cut by the base colour
+    /// role's alpha, as the depth passes cut it; a masked graph by its own mask.
+    #[test]
+    fn an_unwired_mask_cuts_by_the_base_colour_alpha() {
+        let mut graph = graph_with_transmission(None);
+        let unwired = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(unwired.contains("sample_texture(material_tex.base_color"));
+        assert!(!unwired.contains("graph_surface.opacity_mask"));
+        graph.add_node(NodeInstance::new(
+            "cover",
+            "time",
+            Position { x: 0.0, y: 0.0 },
+        ));
+        graph.add_connection(psgc::Connection::new(
+            "cover",
+            "result",
+            "out",
+            "opacity_mask",
+            psgc::ConnectionType::Data,
+        ));
+        add_input_pins(&mut graph);
+        let masked = compile_material_graph(&graph, &Default::default()).unwrap();
+        assert!(masked.contains("alpha = clamp(graph_surface.opacity_mask, 0.0, 1.0); }"));
+        assert!(!masked.contains("sample_texture(material_tex.base_color"));
     }
 
     fn leaf_with_its_own_light() -> GraphDescription {
