@@ -389,8 +389,9 @@ mod tests {
 
     /// A chamfer a pixel wide between two faces at right angles: the pixel on
     /// it faces neither neighbour, so it alone is widened. The faces beside
-    /// it, a plain crease and a feature beside another surface keep the
-    /// roughness their material wrote.
+    /// it and a plain crease keep the roughness their material wrote. The same
+    /// chamfer on an outline, with the sky or a far surface on one side, is
+    /// widened too; a flat face on an outline is not.
     #[test]
     fn only_a_turn_within_a_pixel_is_widened() {
         const A: [f32; 3] = [0.0, 0.0, 1.0];
@@ -421,9 +422,20 @@ mod tests {
         }
         let crease = widened_row([A, A, A, A, C, C, C, C], flat).expect("a GPU");
         assert_eq!(crease, [MATERIAL; 8], "a crease");
-        let mut far = flat;
-        far[4..].fill(100.0);
-        let edge = widened_row([A, A, A, B, C, C, C, C], far).expect("a GPU");
-        assert_eq!(edge, [MATERIAL; 8], "beside another surface");
+        // What is beyond the chamfer: a far surface, then the sky.
+        for beyond in [100.0, f32::INFINITY] {
+            let mut outline = flat;
+            outline[4..].fill(beyond);
+            let edge = widened_row([A, A, A, B, C, C, C, C], outline).expect("a GPU");
+            for (x, texel) in edge.into_iter().enumerate() {
+                if x == 3 {
+                    assert!(texel[1].abs_diff(165) <= 1, "on an outline: {texel:?}");
+                } else {
+                    assert_eq!(texel, MATERIAL, "column {x} beside the outline");
+                }
+            }
+            let face = widened_row([A, A, A, A, C, C, C, C], outline).expect("a GPU");
+            assert_eq!(face, [MATERIAL; 8], "a flat face on an outline");
+        }
     }
 }
