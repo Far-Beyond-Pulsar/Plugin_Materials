@@ -184,6 +184,9 @@ pub struct ShaderEditorPanel {
     pub(crate) remote_dirty: bool,
     /// Live sharing of the graph with others in the session.
     pub(crate) share: ui::collab::ModelShare,
+
+    /// Refuses the AI tools until the material is on the canvas.
+    ai_loading: Option<crate::ai_tools::PendingLoad>,
 }
 
 impl ShaderEditorPanel {
@@ -204,18 +207,16 @@ impl ShaderEditorPanel {
         let mut panel = Self::new_internal(GraphDescription::new("ShaderGraph"), window, cx);
         panel.file_loading = true;
         panel.set_path(file_path.clone());
+        panel.ai_loading = Some(crate::ai_tools::PendingLoad::begin(file_path.clone()));
         let graph_file = file_path.join(crate::io::save_load::GRAPH_SAVE_FILE_NAME);
         let folder = file_path;
-        let empty = panel.graph_snapshot(cx);
         ui_common::document_io::read_in(
             window,
             cx,
             &graph_file,
             move |graph_file: &std::path::Path| {
-                // The AI tools' key asks the disk, so it is found here. The
-                // empty session makes this the active material while it loads.
+                // The AI tools' key asks the disk, so it is found here.
                 let key = crate::ai_tools::session_key(&folder);
-                crate::ai_tools::upsert_session(key.clone(), empty);
                 (key, Self::parse_asset_from_path(graph_file))
             },
             move |panel, (key, parsed), window, cx| {
@@ -227,9 +228,14 @@ impl ShaderEditorPanel {
                         panel.load_error = None;
                         crate::ai_tools::upsert_session(key.clone(), panel.graph_snapshot(cx));
                         panel.serve_tool_edits(key, window, cx);
+                        // Only now can a call reach the canvas.
+                        panel.ai_loading = None;
                     }
                     Err(error) => {
                         tracing::error!("Failed to load shader: {error}");
+                        if let Some(loading) = &panel.ai_loading {
+                            loading.failed(&error);
+                        }
                         panel.load_error = Some(error);
                     }
                 }
@@ -405,6 +411,7 @@ impl ShaderEditorPanel {
             file_loading: false,
             reloading: None,
             load_error: None,
+            ai_loading: None,
             editing_comment: None,
             comment_input,
             compilation_status: CompilationStatus::default(),

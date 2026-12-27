@@ -63,6 +63,8 @@ tool_registry_macros = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# A test context to open the panel in.
+gpui-ce = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

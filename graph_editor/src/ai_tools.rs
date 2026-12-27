@@ -69,6 +69,102 @@ pub(crate) fn set_live_sidedness(folder: &Path, state: usize) {
     }
 }
 
+/// A material an editor is still reading, or could not read.
+struct PendingRead {
+    id: u64,
+    /// As the editor was given it: listing it must not ask the disk.
+    folder: PathBuf,
+    failed: Option<String>,
+}
+
+fn pending_reads() -> std::sync::MutexGuard<'static, Vec<PendingRead>> {
+    static PENDING: Mutex<Vec<PendingRead>> = Mutex::new(Vec::new());
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Held by an editor from the moment it starts reading its material until the
+/// tools can reach its canvas. Tool calls made meanwhile are refused: they
+/// would see an empty graph, and the read would replace what they changed.
+/// Dropped with the editor, so a closed one refuses nothing.
+pub(crate) struct PendingLoad(u64);
+
+impl PendingLoad {
+    pub(crate) fn begin(folder: PathBuf) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pending_reads().push(PendingRead {
+            id,
+            folder,
+            failed: None,
+        });
+        Self(id)
+    }
+
+    /// The read ended without a material: calls stay refused, saying why.
+    pub(crate) fn failed(&self, error: &str) {
+        if let Some(read) = pending_reads().iter_mut().find(|read| read.id == self.0) {
+            read.failed = Some(error.to_owned());
+        }
+    }
+}
+
+impl Drop for PendingLoad {
+    fn drop(&mut self) {
+        pending_reads().retain(|read| read.id != self.0);
+    }
+}
+
+/// Refuse a call for a material that is not on a canvas yet. A call that
+/// names no material would go to whichever one is open, which need not be the
+/// one being opened, so any load in progress refuses it.
+fn refuse_while_loading() -> Result<()> {
+    let requested = state()
+        .lock()
+        .map_err(|_| anyhow!("AI session state lock poisoned"))?
+        .active_file
+        .clone();
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    // Copied out: the UI thread takes this lock, and the keys ask the disk.
+    let pending: Vec<(PathBuf, Option<String>)> = pending_reads()
+        .iter()
+        .map(|read| (read.folder.clone(), read.failed.clone()))
+        .collect();
+    let named = requested
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("material"));
+    for (folder, failed) in pending {
+        if named && session_key(&folder) != requested {
+            continue;
+        }
+        match failed {
+            None => {
+                return Err(anyhow!(
+                    "The material {} is still loading. Nothing was read or changed; retry the call in a moment.",
+                    folder.display()
+                ))
+            }
+            // Another editor of the same material may have read it.
+            Some(error)
+                if named
+                    && !live_editors()
+                        .get(&requested)
+                        .is_some_and(|route| !route.is_closed()) =>
+            {
+                return Err(anyhow!(
+                    "The material {} could not be loaded: {error}. Nothing was read or changed; fix the file, then close and reopen its editor.",
+                    folder.display()
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// The editor showing the active material, if one is open.
 fn live_route() -> Option<(PathBuf, smol::channel::Sender<LiveRequest>)> {
     let key = {
@@ -83,6 +179,7 @@ fn live_route() -> Option<(PathBuf, smol::channel::Sender<LiveRequest>)> {
 /// Copy the canvas into the session, so a call sees what the editor shows.
 /// Neither lock is held while the UI thread answers.
 fn refresh_session() -> Result<()> {
+    refuse_while_loading()?;
     let Some((key, route)) = live_route() else {
         return Ok(());
     };
@@ -875,6 +972,7 @@ mod tests {
         let _ui = register_current_thread(ThreadSpec::new("test-ui", ThreadRole::Main));
         let key = PathBuf::from("materials/test.material");
 
+        let _loading = PendingLoad::begin(key.clone());
         upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
         let _requests = register_live_editor(key);
 
@@ -884,5 +982,93 @@ mod tests {
             .map(|site| site.what)
             .collect::<Vec<_>>();
         assert!(blocked.is_empty(), "{blocked:?}");
+    }
+
+    /// Call a tool from a worker thread, as the chat does, while the test
+    /// thread answers for the editor.
+    fn call(
+        cx: &mut gpui::TestAppContext,
+        file: &Path,
+        tool: &'static str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let file = file.to_path_buf();
+        let worker = std::thread::spawn(move || {
+            execute_compiled_tool(&file, tool, args).map_err(|error| error.to_string())
+        });
+        while !worker.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        worker.join().expect("the tool call panicked")
+    }
+
+    #[gpui::test]
+    fn a_call_made_while_the_material_loads_is_refused_and_loses_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        cx.update(ui::init);
+        let root = std::env::temp_dir().join(format!("material_loading_{}", std::process::id()));
+        let material = root.join("Loading.material");
+        std::fs::create_dir_all(&material).unwrap();
+        std::fs::write(
+            material.join("shader_graph_save.json"),
+            crate::file_types()[0].default_content.to_string(),
+        )
+        .unwrap();
+        let add = || json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(material.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+
+        // Nothing has run the read yet.
+        assert!(panel.read_with(cx, |panel, _| panel.file_loading));
+        for tool in ["material_graph_add_node", "material_graph_query_graph"] {
+            let args = if tool == "material_graph_add_node" {
+                add()
+            } else {
+                json!({})
+            };
+            let error = execute_compiled_tool(&material, tool, args)
+                .expect_err("answered before the material was read")
+                .to_string();
+            assert!(error.contains("still loading"), "{error}");
+        }
+
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if !panel.read_with(cx, |panel, _| panel.file_loading) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        call(cx, &material, "material_graph_add_node", add()).unwrap();
+        let nodes = panel.read_with(cx, |panel, cx| panel.graph_snapshot(cx).nodes.len());
+        assert_eq!(nodes, 1);
+
+        let broken = root.join("Broken.material");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("shader_graph_save.json"), "not a graph").unwrap();
+        let _broken_panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(broken.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let error = call(cx, &broken, "material_graph_add_node", add())
+            .expect_err("edited a material that was never read");
+        assert!(error.contains("could not be loaded"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
