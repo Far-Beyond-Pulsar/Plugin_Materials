@@ -187,6 +187,8 @@ pub struct ShaderEditorPanel {
 
     /// Refuses the AI tools until the material is on the canvas.
     ai_loading: Option<crate::ai_tools::PendingLoad>,
+    /// The AI tools reach this material while the editor lives.
+    _ai_editor: Option<crate::ai_tools::LiveEditor>,
 }
 
 impl ShaderEditorPanel {
@@ -249,7 +251,8 @@ impl ShaderEditorPanel {
 
     /// Answer the AI tools' reads and edits of this material on its canvas.
     fn serve_tool_edits(&mut self, key: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let requests = crate::ai_tools::register_live_editor(key);
+        let (editor, requests) = crate::ai_tools::register_live_editor(key);
+        self._ai_editor = Some(editor);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 let answered = this.update(cx, |panel, cx| match request {
@@ -412,6 +415,7 @@ impl ShaderEditorPanel {
             reloading: None,
             load_error: None,
             ai_loading: None,
+            _ai_editor: None,
             editing_comment: None,
             comment_input,
             compilation_status: CompilationStatus::default(),

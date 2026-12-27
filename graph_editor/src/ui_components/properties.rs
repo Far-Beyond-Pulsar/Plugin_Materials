@@ -631,13 +631,15 @@ impl PropertiesRenderer {
                 .unwrap_or_else(|_| Box::new(()))
         };
 
-        let editor = cx.entity();
+        // Weak: the panel's own row state keeps this, and must not keep the
+        // panel alive after its tab closes.
+        let editor = cx.entity().downgrade();
         let (node_id, pin_id) = (node.id.clone(), pin.id.clone());
         let write_back = Arc::new(
             move |new_val: Box<dyn Any + Send>, _window: &mut Window, cx: &mut App| {
                 if let Ok(json) = RUNTIME_TYPE_REGISTRY.serialize_json_for_any(new_val.as_ref()) {
                     let value = if json.is_null() { None } else { Some(json) };
-                    editor.update(cx, |editor, cx| {
+                    let _ = editor.update(cx, |editor, cx| {
                         editor.set_node_property(&node_id, &pin_id, value, cx)
                     });
                 }

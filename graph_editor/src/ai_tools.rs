@@ -5,6 +5,7 @@ use graphy::ConnectionType;
 use graphy::{Connection, GraphDescription, NodeInstance, PinInstance, Position};
 use plugin_editor_api::{AiToolDefinition, PluginError};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +30,25 @@ struct RuntimeState {
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
+thread_local! {
+    static REQUESTED_FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The file the call running on this thread names.
+struct RequestedFileScope(Option<PathBuf>);
+
+impl RequestedFileScope {
+    fn enter(file_path: &Path) -> Self {
+        let requested = session_key(file_path);
+        Self(REQUESTED_FILE.with(|slot| slot.replace(Some(requested))))
+    }
+}
+
+impl Drop for RequestedFileScope {
+    fn drop(&mut self) {
+        REQUESTED_FILE.with(|slot| slot.replace(self.0.take()));
+    }
+}
 
 /// A request to the editor showing a material, answered on the UI thread.
 pub(crate) enum LiveRequest {
@@ -42,7 +62,8 @@ pub(crate) enum LiveRequest {
     SetSidedness(usize),
 }
 
-type LiveEditors = HashMap<PathBuf, smol::channel::Sender<LiveRequest>>;
+/// The editors showing each material, by registration; the last one answers.
+type LiveEditors = HashMap<PathBuf, Vec<(u64, smol::channel::Sender<LiveRequest>)>>;
 
 fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
     static LIVE: OnceLock<Mutex<LiveEditors>> = OnceLock::new();
@@ -51,18 +72,61 @@ fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The editor that answers for the material `key`, if it is still there.
+fn editor_of(key: &Path) -> Option<smol::channel::Sender<LiveRequest>> {
+    let editors = live_editors();
+    let (_, route) = editors.get(key)?.last()?;
+    (!route.is_closed()).then(|| route.clone())
+}
+
+/// Held by the editor the tools reach a material through. Dropped with it: the
+/// material's session goes too, so a closed tab is not edited and then lost.
+pub(crate) struct LiveEditor {
+    key: PathBuf,
+    id: u64,
+}
+
+impl Drop for LiveEditor {
+    fn drop(&mut self) {
+        {
+            let mut editors = live_editors();
+            let Some(routes) = editors.get_mut(&self.key) else {
+                return;
+            };
+            routes.retain(|(id, _)| *id != self.id);
+            if !routes.is_empty() {
+                return;
+            }
+            editors.remove(&self.key);
+        }
+        if let Ok(mut guard) = state().lock() {
+            guard.sessions.remove(&self.key);
+            if guard.active_file.as_ref() == Some(&self.key) {
+                guard.active_file = None;
+            }
+        }
+    }
+}
+
 /// Route the tools' reads and edits of the material `key` ([`session_key`]) to
 /// the editor showing it. Never touches the disk, so the UI thread may call it.
-pub(crate) fn register_live_editor(key: PathBuf) -> smol::channel::Receiver<LiveRequest> {
+pub(crate) fn register_live_editor(
+    key: PathBuf,
+) -> (LiveEditor, smol::channel::Receiver<LiveRequest>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (sender, receiver) = smol::channel::unbounded();
-    live_editors().insert(key, sender);
-    receiver
+    live_editors()
+        .entry(key.clone())
+        .or_default()
+        .push((id, sender));
+    (LiveEditor { key, id }, receiver)
 }
 
 /// Tell the editor showing the material in `folder`, if one is, that its
 /// saved sidedness is now `state`.
 pub(crate) fn set_live_sidedness(folder: &Path, state: usize) {
-    if let Some(editor) = live_editors().get(&session_key(folder)) {
+    if let Some(editor) = editor_of(&session_key(folder)) {
         // Unbounded, so this never waits for the UI thread; a closed editor
         // is not an error.
         let _ = editor.try_send(LiveRequest::SetSidedness(state));
@@ -119,25 +183,15 @@ impl Drop for PendingLoad {
 /// Refuse a call for a material that is not on a canvas yet. A call that
 /// names no material would go to whichever one is open, which need not be the
 /// one being opened, so any load in progress refuses it.
-fn refuse_while_loading() -> Result<()> {
-    let requested = state()
-        .lock()
-        .map_err(|_| anyhow!("AI session state lock poisoned"))?
-        .active_file
-        .clone();
-    let Some(requested) = requested else {
-        return Ok(());
-    };
+fn refuse_while_loading(requested: &Path) -> Result<()> {
     // Copied out: the UI thread takes this lock, and the keys ask the disk.
     let pending: Vec<(PathBuf, Option<String>)> = pending_reads()
         .iter()
         .map(|read| (read.folder.clone(), read.failed.clone()))
         .collect();
-    let named = requested
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("material"));
+    let named = names_a_material(requested);
     for (folder, failed) in pending {
-        if named && session_key(&folder) != requested {
+        if named && comparable(&session_key(&folder)) != comparable(requested) {
             continue;
         }
         match failed {
@@ -148,16 +202,17 @@ fn refuse_while_loading() -> Result<()> {
                 ))
             }
             // Another editor of the same material may have read it.
-            Some(error)
-                if named
-                    && !live_editors()
-                        .get(&requested)
-                        .is_some_and(|route| !route.is_closed()) =>
-            {
-                return Err(anyhow!(
-                    "The material {} could not be loaded: {error}. Nothing was read or changed; fix the file, then close and reopen its editor.",
-                    folder.display()
-                ))
+            Some(error) if named => {
+                let key = state()
+                    .lock()
+                    .map_err(|_| anyhow!("AI session state lock poisoned"))
+                    .map(|guard| resolve_session_key(&guard, requested))?;
+                if key.and_then(|key| editor_of(&key)).is_none() {
+                    return Err(anyhow!(
+                        "The material {} could not be loaded: {error}. Nothing was read or changed; fix the file, then close and reopen its editor.",
+                        folder.display()
+                    ));
+                }
             }
             Some(_) => {}
         }
@@ -165,23 +220,31 @@ fn refuse_while_loading() -> Result<()> {
     Ok(())
 }
 
-/// The editor showing the active material, if one is open.
-fn live_route() -> Option<(PathBuf, smol::channel::Sender<LiveRequest>)> {
-    let key = {
-        let guard = state().lock().ok()?;
-        let requested = guard.active_file.clone()?;
-        resolve_session_key(&guard, &requested)?
-    };
-    let route = live_editors().get(&key).cloned()?;
-    (!route.is_closed()).then_some((key, route))
-}
-
 /// Copy the canvas into the session, so a call sees what the editor shows.
-/// Neither lock is held while the UI thread answers.
-fn refresh_session() -> Result<()> {
-    refuse_while_loading()?;
-    let Some((key, route)) = live_route() else {
-        return Ok(());
+/// Neither lock is held while the UI thread answers. Returns the material the
+/// call is for, so it stays that one for the rest of the call.
+fn refresh_session() -> Result<PathBuf> {
+    let requested = {
+        let guard = state()
+            .lock()
+            .map_err(|_| anyhow!("AI session state lock poisoned"))?;
+        requested_file(&guard)?
+    };
+    refuse_while_loading(&requested)?;
+    // Without an editor there is nothing to read, and an edit would be lost.
+    let (key, route) = {
+        let guard = state()
+            .lock()
+            .map_err(|_| anyhow!("AI session state lock poisoned"))?;
+        let key =
+            resolve_session_key(&guard, &requested).ok_or_else(|| not_open(&guard, &requested))?;
+        let route = editor_of(&key).ok_or_else(|| {
+            anyhow!(
+                "No material editor is showing {}. Open it with editor_open_file first.",
+                key.display()
+            )
+        })?;
+        (key, route)
     };
     let (response, answer) = smol::channel::bounded(1);
     route
@@ -198,30 +261,37 @@ fn refresh_session() -> Result<()> {
     {
         session.graph = graph;
     }
-    Ok(())
+    Ok(key)
 }
 
-/// Put the session's graph, just edited by a tool, on the canvas.
-fn publish_session() -> Result<()> {
-    let Some((key, route)) = live_route() else {
-        return Ok(());
-    };
-    let Some(graph) = state()
+/// Put the session's graph, just edited by a tool, on the canvas. `Ok` means
+/// the editor applied it.
+fn publish_session(key: &Path) -> Result<()> {
+    let route = editor_of(key).ok_or_else(|| {
+        anyhow!(
+            "The editor of {} closed: the edit was not applied.",
+            key.display()
+        )
+    })?;
+    let graph = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?
         .sessions
-        .get(&key)
+        .get(key)
         .map(|session| session.graph.clone())
-    else {
-        return Ok(());
-    };
+        .ok_or_else(|| {
+            anyhow!(
+                "The editor of {} closed: the edit was not applied.",
+                key.display()
+            )
+        })?;
     let (response, answer) = smol::channel::bounded(1);
     route
         .send_blocking(LiveRequest::Apply(graph, response))
         .map_err(|_| anyhow!("The material editor is no longer available"))?;
     answer
         .recv_blocking()
-        .map_err(|_| anyhow!("The material editor did not answer"))?
+        .map_err(|_| anyhow!("The material editor did not answer: the edit was not applied"))?
         .map_err(|error| anyhow!("Could not apply the edit: {error}"))?;
     Ok(())
 }
@@ -264,7 +334,11 @@ pub(crate) fn upsert_session(key: PathBuf, graph: GraphDescription) {
 
 fn set_active_file(file_path: &Path) {
     if let Ok(mut guard) = state().lock() {
-        guard.active_file = Some(session_key(file_path));
+        // A call that names no open material (the MCP server's placeholder
+        // path) must not replace the editor the user last worked in.
+        if let Some(key) = resolve_session_key(&guard, file_path) {
+            guard.active_file = Some(key);
+        }
     }
 }
 
@@ -273,7 +347,17 @@ fn resolve_session_key(guard: &RuntimeState, requested: &Path) -> Option<PathBuf
     if guard.sessions.contains_key(&requested) {
         return Some(requested);
     }
+    // The same folder spelled differently (verbatim prefix, separators, case).
+    let wanted = comparable(&requested);
+    if let Some(key) = guard.sessions.keys().find(|key| comparable(key) == wanted) {
+        return Some(key.clone());
+    }
+    // Another material must not stand in for the one the call names.
+    if names_a_material(&requested) {
+        return None;
+    }
 
+    // No material named: the last one opened or used, or the only one.
     if let Some(active) = guard.active_file.as_ref() {
         if guard.sessions.contains_key(active) {
             return Some(active.clone());
@@ -287,50 +371,68 @@ fn resolve_session_key(guard: &RuntimeState, requested: &Path) -> Option<PathBuf
     None
 }
 
+fn comparable(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = text.trim_end_matches('/');
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Whether `path` (a [`session_key`]) is a material, not a placeholder.
+fn names_a_material(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("material"))
+}
+
+fn not_open(guard: &RuntimeState, requested: &Path) -> anyhow::Error {
+    let open = guard
+        .sessions
+        .keys()
+        .map(|key| key.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow!(
+        "Material graph is not open in editor: {}. Open materials: [{}]. Open it with editor_open_file first.",
+        requested.display(),
+        open
+    )
+}
+
+fn requested_file(guard: &RuntimeState) -> Result<PathBuf> {
+    REQUESTED_FILE
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| guard.active_file.clone())
+        .ok_or_else(|| anyhow!("No material is open. Open one with editor_open_file first."))
+}
+
 fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
-    refresh_session()?;
+    let key = refresh_session()?;
     let guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
-    let requested = guard
-        .active_file
-        .clone()
-        .ok_or_else(|| anyhow!("No active blueprint file in AI session"))?;
-    let key = resolve_session_key(&guard, &requested).ok_or_else(|| {
-        anyhow!(
-            "Material graph is not open in editor: {}. Open it with editor_open_file first.",
-            requested.display()
-        )
-    })?;
     let session = guard
         .sessions
         .get(&key)
-        .ok_or_else(|| anyhow!("Blueprint is not open in editor: {}", key.display()))?;
+        .ok_or_else(|| anyhow!("Material graph is not open in editor: {}", key.display()))?;
     f(session)
 }
 
 fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
-    refresh_session()?;
+    let key = refresh_session()?;
     let mut guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
-    let requested = guard
-        .active_file
-        .clone()
-        .ok_or_else(|| anyhow!("No active blueprint file in AI session"))?;
-    let key = resolve_session_key(&guard, &requested).ok_or_else(|| {
-        anyhow!(
-            "Material graph is not open in editor: {}. Open it with editor_open_file first.",
-            requested.display()
-        )
-    })?;
     let session = guard
         .sessions
         .get_mut(&key)
-        .ok_or_else(|| anyhow!("Blueprint is not open in editor: {}", key.display()))?;
+        .ok_or_else(|| anyhow!("Material graph is not open in editor: {}", key.display()))?;
     let result = f(session)?;
     drop(guard);
-    publish_session()?;
+    publish_session(&key)?;
     Ok(result)
 }
 
@@ -946,6 +1048,7 @@ pub fn execute_compiled_tool(
 ) -> Result<Value, PluginError> {
     let started_at = Instant::now();
     debug!(tool = tool_name, file = %file_path.display(), "blueprint execute_compiled_tool start");
+    let _requested = RequestedFileScope::enter(file_path);
     set_active_file(file_path);
     let ctx = ToolContext::new()
         .with_current_file(file_path)
@@ -974,7 +1077,7 @@ mod tests {
 
         let _loading = PendingLoad::begin(key.clone());
         upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
-        let _requests = register_live_editor(key);
+        let _editor = register_live_editor(key);
 
         let blocked = editor_task_queue::blocking_snapshots()
             .into_iter()
@@ -1054,6 +1157,30 @@ mod tests {
         call(cx, &material, "material_graph_add_node", add()).unwrap();
         let nodes = panel.read_with(cx, |panel, cx| panel.graph_snapshot(cx).nodes.len());
         assert_eq!(nodes, 1);
+
+        // A material that is not open is not answered by the one that is.
+        let other = root.join("Other.material");
+        for tool in ["material_graph_add_node", "material_graph_query_graph"] {
+            let args = if tool == "material_graph_add_node" {
+                add()
+            } else {
+                json!({})
+            };
+            let error = call(cx, &other, tool, args).expect_err("another material answered");
+            assert!(error.contains("not open"), "{error}");
+        }
+        let nodes = panel.read_with(cx, |panel, cx| panel.graph_snapshot(cx).nodes.len());
+        assert_eq!(nodes, 1);
+
+        // Its tab closed: nothing is left to edit, so every call says so.
+        drop(panel);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        for _ in 0..2 {
+            let error = call(cx, &material, "material_graph_add_node", add())
+                .expect_err("edited a material whose editor closed");
+            assert!(error.contains("not open"), "{error}");
+        }
 
         let broken = root.join("Broken.material");
         std::fs::create_dir_all(&broken).unwrap();
