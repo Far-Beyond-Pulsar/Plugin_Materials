@@ -543,11 +543,13 @@ impl Render for ShaderEditorPanel {
                     el.child(div().child(t!("ShaderEditor.Initializing").to_string()))
                 }
             }))
-            .when(self.file_loading, |this| {
+            .when(self.is_reading(), |this| {
                 this.child(
                     div()
                         .absolute()
                         .inset_0()
+                        // Nothing under it takes a click while the file is read.
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()

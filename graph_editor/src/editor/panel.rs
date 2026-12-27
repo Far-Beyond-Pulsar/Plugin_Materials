@@ -134,6 +134,9 @@ pub struct ShaderEditorPanel {
     pub tab_title: Option<String>,
     /// Initial graph data is being read on the background executor.
     pub file_loading: bool,
+    /// The file being read again, on request. Separate from the first load:
+    /// the material stays in its shared session.
+    pub(crate) reloading: Option<Task<()>>,
     /// Error from opening the requested material, if loading failed.
     pub load_error: Option<String>,
 
@@ -202,33 +205,29 @@ impl ShaderEditorPanel {
         panel.file_loading = true;
         panel.set_path(file_path.clone());
         let graph_file = file_path.join(crate::io::save_load::GRAPH_SAVE_FILE_NAME);
-        let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let parsed = cx
-                .background_executor()
-                .spawn(async move { Self::parse_asset_from_path(&graph_file) })
-                .await;
-            let _ = cx.update_window(window_handle, |_, window, cx| {
-                let _ = this.update(cx, |panel, cx| {
-                    let result = parsed.and_then(|(path, asset)| {
-                        panel.apply_loaded_asset(path, asset, window, cx)
-                    });
-                    panel.file_loading = false;
-                    match result {
-                        Ok(()) => {
-                            panel.load_error = None;
-                            crate::upsert_ai_session(file_path.clone(), panel.graph_snapshot(cx));
-                            panel.serve_tool_edits(&file_path, window, cx);
-                        }
-                        Err(error) => {
-                            tracing::error!("Failed to load shader: {error}");
-                            panel.load_error = Some(error);
-                        }
+        ui_common::document_io::read_in(
+            window,
+            cx,
+            &graph_file,
+            Self::parse_asset_from_path,
+            move |panel, parsed, window, cx| {
+                let result = parsed
+                    .and_then(|(path, asset)| panel.apply_loaded_asset(path, asset, window, cx));
+                panel.file_loading = false;
+                match result {
+                    Ok(()) => {
+                        panel.load_error = None;
+                        crate::upsert_ai_session(file_path.clone(), panel.graph_snapshot(cx));
+                        panel.serve_tool_edits(&file_path, window, cx);
                     }
-                    cx.notify();
-                });
-            });
-        })
+                    Err(error) => {
+                        tracing::error!("Failed to load shader: {error}");
+                        panel.load_error = Some(error);
+                    }
+                }
+                cx.notify();
+            },
+        )
         .detach();
 
         Ok(panel)
@@ -252,6 +251,10 @@ impl ShaderEditorPanel {
                         panel.set_sidedness(state, cx);
                     }
                     crate::ai_tools::LiveRequest::Apply(after, reply) => {
+                        if panel.is_reading() {
+                            let _ = reply.try_send(Err("the material is being reloaded".into()));
+                            return;
+                        }
                         let result = panel.canvas.update(cx, |canvas, cx| {
                             let commands = graphy::diff_commands(canvas.graph(), &after);
                             if !commands.is_empty() {
@@ -397,6 +400,7 @@ impl ShaderEditorPanel {
             current_material_path: None,
             tab_title: None,
             file_loading: false,
+            reloading: None,
             load_error: None,
             editing_comment: None,
             comment_input,
@@ -675,6 +679,9 @@ impl ShaderEditorPanel {
 
     /// Adds a comment at the centre of the view, around the selected nodes if any.
     pub fn add_comment(&mut self, cx: &mut Context<Self>) {
+        if self.is_reading() {
+            return;
+        }
         let canvas = self.canvas.clone();
         let canvas_ref = canvas.read(cx);
         let (pan, zoom) = canvas_ref.view();
