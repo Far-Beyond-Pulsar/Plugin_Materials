@@ -24,6 +24,12 @@ fn normal_map_roughness(roughness: f32, mean_length: f32, strength: f32) -> f32 
 override SPECULAR_AA_VARIANCE: f32 = 0.15;
 override SPECULAR_AA_CLAMP: f32 = 0.2;
 
+// The GGX alpha squared a normal's turn across a pixel stands for (`turn`:
+// the squared change of the normal over one pixel, both axes).
+fn specular_aa_kernel(turn: f32) -> f32 {
+    return min(2.0 * SPECULAR_AA_VARIANCE * turn, SPECULAR_AA_CLAMP);
+}
+
 // Perceptual `roughness` widened by how far the geometric normal `n` turns
 // across a pixel (Kaplanyan et al. 2016, with Filament's variance and
 // clamp): curved and finely tessellated surfaces stop sparkling. Screen
@@ -31,7 +37,7 @@ override SPECULAR_AA_CLAMP: f32 = 0.2;
 fn geometric_roughness(roughness: f32, n: vec3<f32>) -> f32 {
     let du = dpdx(n);
     let dv = dpdy(n);
-    let kernel = min(2.0 * SPECULAR_AA_VARIANCE * (dot(du, du) + dot(dv, dv)), SPECULAR_AA_CLAMP);
+    let kernel = specular_aa_kernel(dot(du, du) + dot(dv, dv));
     let a = roughness * roughness;
     return sqrt(sqrt(min(a * a + kernel, 1.0)));
 }

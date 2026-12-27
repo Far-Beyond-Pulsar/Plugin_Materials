@@ -20,15 +20,19 @@
 //! material, and without the plugin a kind's drawer binds the stand-in
 //! (`helio_mats::MaterialStandIn`: default grey PBR).
 //!
+//! It also owns the screen pass of specular anti-aliasing (`screen`, off
+//! unless the project turns it on).
+//!
 //! The same feature owns the shading-cost view ([`cost`]): the one place
 //! that knows the materials' light loop, drawn for the frame's
 //! shader-complexity overlay mode and as a debug view.
 
 pub mod cost;
+mod screen;
 mod settings;
 pub use settings::{
-    specular_aa, texture_feedback_config, texture_feedback_layout, texture_feedback_ring_depth,
-    SPECULAR_AA_SETTINGS, TEXTURE_FEEDBACK_SETTINGS,
+    screen_specular_aa, specular_aa, texture_feedback_config, texture_feedback_layout,
+    texture_feedback_ring_depth, ScreenSpecularAa, SPECULAR_AA_SETTINGS, TEXTURE_FEEDBACK_SETTINGS,
 };
 
 use std::sync::{Arc, RwLock};
@@ -37,7 +41,7 @@ use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Value};
 use helio_core::{FrameInputContext, FrameInputPublisher, PassIo};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, NodeDescriptor};
 use helio_frame_api::diagnostics::PerfOverlayMode;
-use helio_frame_api::{FrameNode, Slot};
+use helio_frame_api::{FrameNode, Phase, Slot};
 use helio_mats::{
     MaterialSampler, MaterialTable, MaterialTextureTable, TextureDemandPort, MATERIAL_TABLE,
     MATERIAL_TEXTURES,
@@ -91,6 +95,27 @@ impl Feature for MaterialsFeature {
             .with_ports::<cost::CostPorts>()
             .main_only()
             .in_slot(Slot::Display, 19),
+        );
+        // Over the G-buffer once every surface and decal is in it.
+        registrar.swappable::<screen::ScreenSpecularAaPass>();
+        registrar.node(
+            pass_node(
+                "screen_specular_aa",
+                "Geometry: Specular Anti-Aliasing",
+                "Passes: Lighting",
+                "Widens roughness where the surface turns within a pixel. Off unless the \
+                 project's Sub-Pixel Edge Anti-Aliasing is on.",
+                |build| {
+                    let asked = build.env.setting::<ScreenSpecularAa>().copied();
+                    if let Some(aa) = asked.unwrap_or_default().0 {
+                        let pass = screen::ScreenSpecularAaPass::new(build.env.device, aa);
+                        build.graph.add_pass(Box::new(pass));
+                    }
+                    Ok(())
+                },
+            )
+            .with_ports::<screen::ScreenSpecularAaPorts>()
+            .drawer(Phase::GBuffer, 200),
         );
         // The table's publisher: not a pass, the graph runs it before any.
         registrar.node(
