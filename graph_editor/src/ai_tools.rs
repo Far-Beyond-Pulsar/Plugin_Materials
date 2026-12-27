@@ -264,27 +264,15 @@ fn refresh_session() -> Result<PathBuf> {
     Ok(key)
 }
 
-/// Put the session's graph, just edited by a tool, on the canvas. `Ok` means
-/// the editor applied it.
-fn publish_session(key: &Path) -> Result<()> {
+/// Put `graph`, the session's as a tool just edited it, on the canvas. `Ok`
+/// means the editor applied it.
+fn publish_session(key: &Path, graph: GraphDescription) -> Result<()> {
     let route = editor_of(key).ok_or_else(|| {
         anyhow!(
             "The editor of {} closed: the edit was not applied.",
             key.display()
         )
     })?;
-    let graph = state()
-        .lock()
-        .map_err(|_| anyhow!("AI session state lock poisoned"))?
-        .sessions
-        .get(key)
-        .map(|session| session.graph.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "The editor of {} closed: the edit was not applied.",
-                key.display()
-            )
-        })?;
     let (response, answer) = smol::channel::bounded(1);
     route
         .send_blocking(LiveRequest::Apply(graph, response))
@@ -421,7 +409,15 @@ fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
     f(session)
 }
 
+/// One editing call at a time, from its read of the canvas to the editor's
+/// answer: two at once would start from the same graph. The UI thread never
+/// takes this, so waiting for it under this lock cannot stop both.
+static EDITS: Mutex<()> = Mutex::new(());
+
 fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
+    let _edit = EDITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = refresh_session()?;
     let mut guard = state()
         .lock()
@@ -431,8 +427,10 @@ fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R>
         .get_mut(&key)
         .ok_or_else(|| anyhow!("Material graph is not open in editor: {}", key.display()))?;
     let result = f(session)?;
+    // Taken here: a reading call may replace the session's graph at any time.
+    let graph = session.graph.clone();
     drop(guard);
-    publish_session(&key)?;
+    publish_session(&key, graph)?;
     Ok(result)
 }
 
