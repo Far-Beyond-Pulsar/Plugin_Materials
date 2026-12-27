@@ -133,6 +133,9 @@ fn configure_renderer(config: helio::RendererConfig) -> helio::RendererConfig {
         .with_feature(materials_component::specular_aa(
             &project_settings::resolved(&materials_component::SPECULAR_AA_SETTINGS),
         ))
+        .with_feature(materials_component::screen_specular_aa(
+            &project_settings::resolved(&materials_component::SPECULAR_AA_SETTINGS),
+        ))
         // Whether the kinds register their feedback pass and at what resolution.
         .with_feature(materials_component::texture_feedback_layout(
             &project_settings::resolved(&materials_component::TEXTURE_FEEDBACK_SETTINGS),

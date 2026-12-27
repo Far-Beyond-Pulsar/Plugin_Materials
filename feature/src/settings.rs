@@ -21,6 +21,16 @@ pub static SPECULAR_AA_SETTINGS: Group = Group {
             "Widen roughness where curved or finely tessellated surfaces would sparkle. Normal \
              map detail is anti-aliased either way",
         ),
+        toggle(
+            "screen_space",
+            "Sub-Pixel Edge Anti-Aliasing",
+            "Materials",
+            false,
+            "Also widen roughness where the surface turns within a pixel but the triangle drawn \
+             there is flat, such as a bevel thinner than a pixel, which otherwise breaks into \
+             white dots at a distance. Deferred pipelines only. Costs a screen pass and dims \
+             highlights on such edges. Uses the strength and limit below",
+        ),
         number(
             "variance",
             "Widening Strength",
@@ -54,6 +64,20 @@ pub fn specular_aa(settings: &Resolved) -> SpecularAa {
     }
 }
 
+/// The widening over the G-buffer `settings` (of [`SPECULAR_AA_SETTINGS`]) ask
+/// for (`screen_space`): a renderer config's feature setting, none unless the
+/// project turns it on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenSpecularAa(pub Option<SpecularAa>);
+
+pub fn screen_specular_aa(settings: &Resolved) -> ScreenSpecularAa {
+    debug_assert!(std::ptr::eq(settings.group(), &SPECULAR_AA_SETTINGS));
+    ScreenSpecularAa(settings.bool("screen_space").then(|| SpecularAa {
+        variance: settings.number("variance") as f32,
+        clamp: settings.number("clamp") as f32,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,17 +97,19 @@ mod tests {
 
     #[test]
     fn every_setting_reaches_the_overrides() {
+        let defaults = SPECULAR_AA_SETTINGS.defaults();
+        assert_eq!(screen_specular_aa(&defaults), ScreenSpecularAa(None));
         for setting in SPECULAR_AA_SETTINGS.settings {
             let other = match setting.kind {
-                Kind::Toggle => Value::Bool(false),
+                Kind::Toggle => Value::Bool(!defaults.bool(setting.key)),
                 Kind::Number { max, .. } => Value::Number(max),
                 _ => panic!("`{}`: a kind this test does not vary", setting.key),
             };
             let changed =
                 SPECULAR_AA_SETTINGS.resolve(|key| (key == setting.key).then(|| other.clone()));
-            assert_ne!(
-                specular_aa(&changed),
-                SpecularAa::default(),
+            assert!(
+                specular_aa(&changed) != SpecularAa::default()
+                    || screen_specular_aa(&changed) != ScreenSpecularAa(None),
                 "`{}` reaches nothing",
                 setting.key
             );
