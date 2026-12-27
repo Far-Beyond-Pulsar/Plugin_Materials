@@ -198,13 +198,19 @@ impl RenderPass for ScreenSpecularAaPass {
             ("ScreenSpecularAaApply", &self.apply, &self.apply_group),
         ] {
             let mut cmds = ctx.graphics_cmds();
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group.get().expect("made above"), &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, 1);
+            // The graph times the whole pass; the two dispatches get a row
+            // each under it.
+            ctx.begin_gpu_scope(&mut cmds, label);
+            {
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group.get().expect("made above"), &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            }
+            ctx.end_gpu_scope(&mut cmds, label);
         }
         Ok(())
     }

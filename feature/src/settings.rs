@@ -28,8 +28,10 @@ pub static SPECULAR_AA_SETTINGS: Group = Group {
             false,
             "Also widen roughness where the surface turns within a pixel but the triangle drawn \
              there is flat, such as a bevel thinner than a pixel, which otherwise breaks into \
-             white dots at a distance. Deferred pipelines only. Costs a screen pass and dims \
-             highlights on such edges. Uses the strength and limit below",
+             white dots at a distance. Fine normal map detail, foliage and voxel sides one pixel \
+             wide get smoother, dimmer highlights too. Costs two compute passes over the screen \
+             and 4 bytes of video memory per rendered pixel. Deferred pipelines only. Uses the \
+             strength and limit below",
         ),
         number(
             "variance",
