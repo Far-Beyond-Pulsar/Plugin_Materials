@@ -205,20 +205,28 @@ impl ShaderEditorPanel {
         panel.file_loading = true;
         panel.set_path(file_path.clone());
         let graph_file = file_path.join(crate::io::save_load::GRAPH_SAVE_FILE_NAME);
+        let folder = file_path;
+        let empty = panel.graph_snapshot(cx);
         ui_common::document_io::read_in(
             window,
             cx,
             &graph_file,
-            Self::parse_asset_from_path,
-            move |panel, parsed, window, cx| {
+            move |graph_file: &std::path::Path| {
+                // The AI tools' key asks the disk, so it is found here. The
+                // empty session makes this the active material while it loads.
+                let key = crate::ai_tools::session_key(&folder);
+                crate::ai_tools::upsert_session(key.clone(), empty);
+                (key, Self::parse_asset_from_path(graph_file))
+            },
+            move |panel, (key, parsed), window, cx| {
                 let result = parsed
                     .and_then(|(path, asset)| panel.apply_loaded_asset(path, asset, window, cx));
                 panel.file_loading = false;
                 match result {
                     Ok(()) => {
                         panel.load_error = None;
-                        crate::upsert_ai_session(file_path.clone(), panel.graph_snapshot(cx));
-                        panel.serve_tool_edits(&file_path, window, cx);
+                        crate::ai_tools::upsert_session(key.clone(), panel.graph_snapshot(cx));
+                        panel.serve_tool_edits(key, window, cx);
                     }
                     Err(error) => {
                         tracing::error!("Failed to load shader: {error}");
@@ -234,13 +242,8 @@ impl ShaderEditorPanel {
     }
 
     /// Answer the AI tools' reads and edits of this material on its canvas.
-    fn serve_tool_edits(
-        &mut self,
-        file: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let requests = crate::ai_tools::register_live_editor(file);
+    fn serve_tool_edits(&mut self, key: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = crate::ai_tools::register_live_editor(key);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 let answered = this.update(cx, |panel, cx| match request {

@@ -51,17 +51,18 @@ fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Route the tools' reads and edits of `file_path` to the editor showing it.
-pub(crate) fn register_live_editor(file_path: &Path) -> smol::channel::Receiver<LiveRequest> {
+/// Route the tools' reads and edits of the material `key` ([`session_key`]) to
+/// the editor showing it. Never touches the disk, so the UI thread may call it.
+pub(crate) fn register_live_editor(key: PathBuf) -> smol::channel::Receiver<LiveRequest> {
     let (sender, receiver) = smol::channel::unbounded();
-    live_editors().insert(normalize_file_key(file_path), sender);
+    live_editors().insert(key, sender);
     receiver
 }
 
 /// Tell the editor showing the material in `folder`, if one is, that its
 /// saved sidedness is now `state`.
 pub(crate) fn set_live_sidedness(folder: &Path, state: usize) {
-    if let Some(editor) = live_editors().get(&normalize_file_key(folder)) {
+    if let Some(editor) = live_editors().get(&session_key(folder)) {
         // Unbounded, so this never waits for the UI thread; a closed editor
         // is not an error.
         let _ = editor.try_send(LiveRequest::SetSidedness(state));
@@ -132,7 +133,9 @@ fn state() -> &'static Mutex<RuntimeState> {
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
 
-fn normalize_file_key(file_path: &Path) -> PathBuf {
+/// The key a material's session and editor are known by: its folder, as the
+/// file system spells it. Asks the disk, so never on the UI thread.
+pub(crate) fn session_key(file_path: &Path) -> PathBuf {
     let candidate = if file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -146,8 +149,9 @@ fn normalize_file_key(file_path: &Path) -> PathBuf {
     engine_fs::virtual_fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.to_path_buf())
 }
 
-pub fn upsert_session(file_path: PathBuf, graph: GraphDescription) {
-    let key = normalize_file_key(&file_path);
+/// Make `graph` the session of the material `key` ([`session_key`]) and the
+/// active one. Never touches the disk.
+pub(crate) fn upsert_session(key: PathBuf, graph: GraphDescription) {
     if let Ok(mut guard) = state().lock() {
         guard.active_file = Some(key.clone());
         guard.sessions.insert(
@@ -163,12 +167,12 @@ pub fn upsert_session(file_path: PathBuf, graph: GraphDescription) {
 
 fn set_active_file(file_path: &Path) {
     if let Ok(mut guard) = state().lock() {
-        guard.active_file = Some(normalize_file_key(file_path));
+        guard.active_file = Some(session_key(file_path));
     }
 }
 
 fn resolve_session_key(guard: &RuntimeState, requested: &Path) -> Option<PathBuf> {
-    let requested = normalize_file_key(requested);
+    let requested = session_key(requested);
     if guard.sessions.contains_key(&requested) {
         return Some(requested);
     }
@@ -859,4 +863,26 @@ pub fn execute_compiled_tool(
             debug!(tool = tool_name, file = %file_path.display(), elapsed_ms = started_at.elapsed().as_millis() as u64, "blueprint execute_compiled_tool end");
             value
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_task_queue::threads::{register_current_thread, ThreadRole, ThreadSpec};
+
+    #[test]
+    fn opening_an_editor_asks_nothing_of_the_disk_on_the_ui_thread() {
+        let _ui = register_current_thread(ThreadSpec::new("test-ui", ThreadRole::Main));
+        let key = PathBuf::from("materials/test.material");
+
+        upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
+        let _requests = register_live_editor(key);
+
+        let blocked = editor_task_queue::blocking_snapshots()
+            .into_iter()
+            .filter(|site| site.location.file().ends_with("ai_tools.rs"))
+            .map(|site| site.what)
+            .collect::<Vec<_>>();
+        assert!(blocked.is_empty(), "{blocked:?}");
+    }
 }

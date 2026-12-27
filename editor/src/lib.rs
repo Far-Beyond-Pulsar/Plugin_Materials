@@ -81,9 +81,6 @@ impl plugin_manager::BuiltinEditorProvider for MaterialGraphEditorProvider {
         });
         let undo = editor_context.services.undo.clone();
         panel.update(cx, |panel, cx| panel.set_undo_service(undo, cx));
-        // Keep the AI tools aligned with the opened material's graph.
-        let graph = panel.read(cx).graph_snapshot(cx);
-        materials_graph_editor::upsert_ai_session(file_path, graph);
         Ok(std::sync::Arc::new(panel))
     }
 }
