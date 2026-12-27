@@ -1545,8 +1545,14 @@ mod usage_tests {
         node(&mut graph, "tint", "color_multiply", None);
         node(&mut graph, "scale", "multiply", None);
         let prepared = super::prepare(&graph);
-        assert_eq!(prepared.nodes["tint"].properties["factor"], serde_json::json!(1.0));
-        assert_eq!(prepared.nodes["scale"].properties["b"], serde_json::json!(1.0));
+        assert_eq!(
+            prepared.nodes["tint"].properties["factor"],
+            serde_json::json!(1.0)
+        );
+        assert_eq!(
+            prepared.nodes["scale"].properties["b"],
+            serde_json::json!(1.0)
+        );
     }
 
     /// A parallax node's height map is a texture the graph needs, read as data
