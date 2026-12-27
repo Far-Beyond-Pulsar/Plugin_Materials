@@ -329,7 +329,8 @@ fn a_connected_input_ignores_the_default() {
     graph.add_node(node("m", "multiply"));
     connect(&mut graph, "m", "n", "b");
     let snippet = assert_validates("divide by a node", &graph);
-    assert!(!snippet.contains("f32(1"), "{snippet}");
+    // The multiply's own unset factor is a 1.
+    assert!(snippet.contains("/ (node_m_result)"), "{snippet}");
 }
 
 #[test]
