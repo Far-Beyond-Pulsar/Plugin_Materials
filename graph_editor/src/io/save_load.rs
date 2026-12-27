@@ -16,6 +16,7 @@ use graphy_render::Vec2;
 use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use ui::confirm::Confirmation;
+use ui_common::document_io;
 
 pub const GRAPH_SAVE_FILE_NAME: &str = "shader_graph_save.json";
 
@@ -45,6 +46,12 @@ pub fn encode(asset: &ShaderAsset) -> Result<String, String> {
     formats::serialize_shader_with_header(asset)
 }
 
+/// What of `asset` is the material itself: the view (pan, zoom) is left out,
+/// so looking around during a save does not leave it unsaved.
+fn document_of(asset: &ShaderAsset) -> Option<serde_json::Value> {
+    serde_json::to_value((&asset.main_graph, &asset.shader_metadata)).ok()
+}
+
 /// Where the graph file of a material is: the material folder holds
 /// `shader_graph_save.json`.
 pub fn resolve_shader_path(path: &Path) -> PathBuf {
@@ -64,8 +71,19 @@ pub fn resolve_shader_path(path: &Path) -> PathBuf {
 }
 
 impl ShaderEditorPanel {
-    /// Save the material to its file path
+    /// Whether the canvas is not the file's yet, so it must not be saved over
+    /// it, and an edit made now would be replaced.
+    pub(crate) fn is_reading(&self) -> bool {
+        self.file_loading || self.reloading.is_some()
+    }
+
+    /// Save the material to its file path, off the UI thread. It stays unsaved
+    /// until the file has it.
     pub fn plugin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What the canvas holds now is not the file's.
+        if self.is_reading() {
+            return;
+        }
         let Some(path) = self.get_graph_file_path() else {
             tracing::warn!("plugin_save: no save path set - cannot save shader");
             self.compilation_status.state = CompilationState::Error;
@@ -80,25 +98,52 @@ impl ShaderEditorPanel {
             cx.notify();
             return;
         }
-        match self.save_to_path(&path, window, cx) {
-            Ok(()) => {
-                plugin_editor_api::undo::lock(&self.history).mark_saved();
-                self.remote_dirty = false;
-                cx.notify();
+        let asset = self.to_shader_asset(cx);
+        let written = document_of(&asset);
+        let content = match encode(&asset) {
+            Ok(content) => content,
+            Err(error) => {
+                self.save_failed(error, cx);
+                return;
             }
-            Err(e) => {
-                tracing::error!("plugin_save: failed to save shader: {}", e);
-                self.compilation_status.state = CompilationState::Error;
-                self.compilation_status.message =
-                    t!("ShaderEditor.Save.Failed", error = e).to_string();
-                cx.notify();
-            }
-        }
+        };
+        document_io::write_in(
+            window,
+            cx,
+            resolve_shader_path(&path),
+            move |path| {
+                engine_fs::virtual_fs::write_file(path, content.as_bytes())
+                    .map_err(|error| format!("Failed to write file: {error}"))
+            },
+            move |panel, result, _window, cx| match result {
+                Ok(()) => {
+                    // An edit or undo made meanwhile is not in the file.
+                    if document_of(&panel.to_shader_asset(cx)) == written {
+                        plugin_editor_api::undo::lock(&panel.history).mark_saved();
+                        panel.remote_dirty = false;
+                    } else {
+                        panel.remote_dirty = true;
+                    }
+                    cx.notify();
+                }
+                Err(error) => panel.save_failed(error, cx),
+            },
+        );
+    }
+
+    fn save_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        tracing::error!("plugin_save: failed to save shader: {error}");
+        self.compilation_status.state = CompilationState::Error;
+        self.compilation_status.message = t!("ShaderEditor.Save.Failed", error = error).to_string();
+        cx.notify();
     }
 
     /// [`Self::plugin_reload`], asking first when there are unsaved edits
     /// to lose.
     pub fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_reading() {
+            return;
+        }
         let path = self.current_material_path.clone();
         let Some(path) = path.filter(|_| self.is_dirty()) else {
             self.plugin_reload(window, cx);
@@ -118,15 +163,27 @@ impl ShaderEditorPanel {
             tracing::warn!("plugin_reload: no file path set");
             return;
         };
-        match self.load_from_path(&path, window, cx) {
-            Ok(()) => cx.notify(),
-            Err(e) => {
-                tracing::error!("plugin_reload: failed: {}", e);
-                self.compilation_status.state = CompilationState::Error;
-                self.compilation_status.message = format!("Reload failed: {}", e);
-                cx.notify();
-            }
+        if self.is_reading() {
+            return;
         }
+        self.reloading = Some(document_io::read_in(
+            window,
+            cx,
+            &path,
+            Self::parse_asset_from_path,
+            |panel, parsed, window, cx| {
+                panel.reloading = None;
+                let applied = parsed
+                    .and_then(|(path, asset)| panel.apply_loaded_asset(path, asset, window, cx));
+                if let Err(e) = applied {
+                    tracing::error!("plugin_reload: failed: {}", e);
+                    panel.compilation_status.state = CompilationState::Error;
+                    panel.compilation_status.message = format!("Reload failed: {}", e);
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
     }
 
     /// The asset the session would save now: the canvas's graph with the file's
