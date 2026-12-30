@@ -161,7 +161,7 @@ fn write_material(
     let text = serialize_shader_with_header(&asset)?;
     engine_fs::virtual_fs::create_dir_all(material)
         .and_then(|()| {
-            engine_fs::virtual_fs::write_file(&material.join(GRAPH_FILE), text.as_bytes())
+            engine_fs::virtual_fs::save_file(&material.join(GRAPH_FILE), text.as_bytes())
         })
         .map_err(|error| format!("write {}: {error}", material.display()))
 }

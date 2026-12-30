@@ -112,7 +112,7 @@ impl ShaderEditorPanel {
             cx,
             resolve_shader_path(&path),
             move |path| {
-                engine_fs::virtual_fs::write_file(path, content.as_bytes())
+                engine_fs::virtual_fs::save_file(path, content.as_bytes())
                     .map_err(|error| format!("Failed to write file: {error}"))
             },
             move |panel, result, _window, cx| match result {
@@ -231,8 +231,8 @@ impl ShaderEditorPanel {
         let target_path = resolve_shader_path(path);
         let content = encode(&self.to_shader_asset(cx))?;
 
-        // `write_file` creates the parent folders.
-        engine_fs::virtual_fs::write_file(&target_path, content.as_bytes())
+        // `save_file` creates the parent folders.
+        engine_fs::virtual_fs::save_file(&target_path, content.as_bytes())
             .map_err(|e| format!("Failed to write file: {}", e))?;
         tracing::info!("saved {} bytes to {:?}", content.len(), target_path);
         Ok(())
@@ -370,7 +370,7 @@ impl ShaderEditorPanel {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let content = encode(&self.to_shader_asset(cx))?;
-        engine_fs::virtual_fs::write_file(export_path, content.as_bytes())
+        engine_fs::virtual_fs::save_file(export_path, content.as_bytes())
             .map_err(|e| format!("Failed to export shader: {}", e))
     }
 
