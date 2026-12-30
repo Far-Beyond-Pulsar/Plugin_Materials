@@ -1,8 +1,7 @@
 //! Blueprint Editor Toolbar
 //!
-//! Top toolbar rendered above all workspace panels. Follows the exact same
-//! 48-px, separator-grouped, icon-button language used by the Level Editor
-//! toolbar so the two feel visually continuous.
+//! Top toolbar rendered above all workspace panels. It is the shared
+//! `chrome::toolbar`, so it lines up with the other panels.
 //!
 //! # Group layout (left → right)
 //!
@@ -23,6 +22,7 @@ use ui::{
     button::{Button, ButtonVariants as _},
     h_flex, ActiveTheme, Disableable, Icon, IconName,
 };
+use ui_common::{chrome, tokens};
 
 use crate::actions::{AddGraphComment, CompileShader, ReloadShaderFromDisk};
 use crate::editor::panel::{MeshType, ShaderEditorPanel};
@@ -102,19 +102,9 @@ impl ToolbarRenderer {
         menus = menus.action_context(panel.canvas.read(cx).focus_handle(cx));
 
         // ── Assemble toolbar ─────────────────────────────────────────────────
-        h_flex()
-            .w_full()
-            .h(px(48.0))
-            .px_4()
-            .gap_3()
-            .items_center()
-            // Same surface treatment as the level-editor toolbar
-            .bg(cx.theme().sidebar.opacity(0.98))
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(0.8))
-            .shadow_sm()
+        chrome::toolbar(cx)
             .child(menus)
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 1 · File ───────────────────────────────────────────────
             .child(
                 h_flex().gap_1p5().items_center().child(
@@ -131,7 +121,7 @@ impl ToolbarRenderer {
                         })),
                 ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 2 · Compile ────────────────────────────────────────────
             .child(
                 h_flex()
@@ -162,7 +152,7 @@ impl ToolbarRenderer {
                         }
                     }),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 3 · Blueprint Graph Editing ────────────────────────────
             .child(
                 h_flex()
@@ -187,7 +177,7 @@ impl ToolbarRenderer {
                             })),
                     ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 4 · Find & Navigate ────────────────────────────────────
             .child(
                 h_flex().gap_1p5().items_center().child(
@@ -201,7 +191,7 @@ impl ToolbarRenderer {
                         })),
                 ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 5 · View Toggles ───────────────────────────────────────
             // Matches the level-editor toggle pattern:
             //   inactive → secondary (default), active → primary
@@ -296,7 +286,7 @@ impl ToolbarRenderer {
                         }))
                     }),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Flex spacer pushes right-side content to the edge ────────────
             .child(div().flex_1())
             // ── Right side · Compile status + Blueprint name pill ────────────
@@ -326,7 +316,7 @@ impl ToolbarRenderer {
                             .bg(cx.theme().muted.opacity(0.3))
                             .border_1()
                             .border_color(cx.theme().border.opacity(0.5))
-                            .child(Icon::new(IconName::Component).size(px(14.0)))
+                            .child(Icon::new(IconName::Component).size(tokens::ICON_BUTTON))
                             .child(
                                 div()
                                     .text_sm()
@@ -348,17 +338,4 @@ impl ToolbarRenderer {
                     ),
             )
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Thin vertical separator – identical to the level-editor toolbar separator.
-fn toolbar_separator(cx: &mut Context<ShaderEditorPanel>) -> impl IntoElement {
-    div()
-        .h_6()
-        .w_px()
-        .bg(cx.theme().border.opacity(0.4))
-        .flex_shrink_0()
 }

@@ -578,8 +578,8 @@ impl Render for PinPreview {
             .flex()
             .justify_end()
             .items_center()
-            .pr(px(6.0))
-            .py(px(3.0))
+            .pr_1p5()
+            .py_0p5()
             .child(
                 div()
                     .relative()

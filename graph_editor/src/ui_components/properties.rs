@@ -26,6 +26,7 @@ use ui::{
 use ui_common::inspector::{Inspector, InspectorRow};
 use ui_common::inspector_model::{CardDesc, PropDesc};
 use ui_common::reflected_properties_panel::rgba_to_hsla;
+use ui_common::{chrome, tokens};
 
 use crate::definitions::NodeDefinitions;
 use crate::editor::panel::ShaderEditorPanel;
@@ -61,39 +62,21 @@ impl PropertiesRenderer {
             .size_full()
             .bg(cx.theme().sidebar)
             .child(
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .bg(cx.theme().secondary)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ui::Icon::new(IconName::Settings)
-                            .size(px(16.0))
-                            .text_color(cx.theme().info),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(t!("ShaderEditor.Details.Title").to_string()),
-                    )
-                    .child(
-                        div().flex_1().text_right().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(match count {
-                                    0 => t!("ShaderEditor.Details.None").to_string(),
-                                    1 => t!("ShaderEditor.Details.OneItem").to_string(),
-                                    n => t!("ShaderEditor.Details.Items", count = n).to_string(),
-                                }),
-                        ),
-                    ),
+                chrome::titled_header(
+                    IconName::Settings,
+                    t!("ShaderEditor.Details.Title").to_string(),
+                    cx,
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match count {
+                            0 => t!("ShaderEditor.Details.None").to_string(),
+                            1 => t!("ShaderEditor.Details.OneItem").to_string(),
+                            n => t!("ShaderEditor.Details.Items", count = n).to_string(),
+                        }),
+                ),
             )
             .child(
                 v_flex()
@@ -406,13 +389,13 @@ impl PropertiesRenderer {
                     .gap_3()
                     .child(
                         ui::Icon::new(IconName::Info)
-                            .size(px(18.0))
+                            .size(tokens::ICON_BAR)
                             .text_color(cx.theme().info),
                     )
                     .child(
                         div()
-                            .text_lg()
-                            .font_bold()
+                            .text_base()
+                            .font_semibold()
                             .text_color(cx.theme().foreground)
                             .child(comment.text.clone()),
                     ),
@@ -452,7 +435,7 @@ impl PropertiesRenderer {
                                 div()
                                     .w(px(24.0))
                                     .h(px(24.0))
-                                    .rounded(px(4.0))
+                                    .rounded(cx.theme().radius)
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .bg(gpui::Hsla::from(swatch)),
@@ -501,30 +484,14 @@ impl PropertiesRenderer {
             (0, c) => t!("ShaderEditor.Details.CommentsSelected", count = c).to_string(),
             (n, c) => t!("ShaderEditor.Details.BothSelected", nodes = n, comments = c).to_string(),
         };
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(
-                ui::Icon::new(IconName::Copy)
-                    .size(px(20.0))
-                    .text_color(cx.theme().muted_foreground.opacity(0.5)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(summary),
-            )
-            .into_any_element()
+        chrome::empty_state(IconName::Copy, summary, "", cx).into_any_element()
     }
 
     fn render_section_header(title: &str, cx: &mut Context<ShaderEditorPanel>) -> impl IntoElement {
         h_flex().items_center().gap_2().child(
             div()
                 .text_xs()
-                .font_bold()
+                .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child(title.to_uppercase()),
         )
@@ -536,23 +503,13 @@ impl PropertiesRenderer {
 
     /// Compact, centered placeholder shown when there's nothing to inspect.
     fn render_empty_state(cx: &mut Context<ShaderEditorPanel>) -> AnyElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(
-                ui::Icon::new(IconName::Component)
-                    .size(px(20.0))
-                    .text_color(cx.theme().muted_foreground.opacity(0.5)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("ShaderEditor.Details.SelectNode").to_string()),
-            )
-            .into_any_element()
+        chrome::empty_state(
+            IconName::Component,
+            t!("ShaderEditor.Details.SelectNode").to_string(),
+            "",
+            cx,
+        )
+        .into_any_element()
     }
 
     /// An input pin with the control that edits its default value, unless a wire
