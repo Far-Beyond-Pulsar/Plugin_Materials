@@ -5,6 +5,7 @@
 
 use helio_mats::SpecularAa;
 use helio_settings::{choice, integer, live, number, pick, toggle, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 /// The specular anti-aliasing settings. A host lists it with its other
 /// settings groups.
@@ -146,7 +147,7 @@ pub static TEXTURE_FEEDBACK_SETTINGS: Group = Group {
              texture is read at. Off: nothing is measured, and every texture stays at the level \
              the video memory budget gives it",
         ),
-        pick(
+        following(quality_preset!(Text: "8", "4", "4", "2"), pick(
             "resolution_divisor",
             "Feedback Resolution",
             "Feedback",
@@ -161,7 +162,7 @@ pub static TEXTURE_FEEDBACK_SETTINGS: Group = Group {
             "How much smaller than the frame the feedback passes draw. Each pixel stands for one \
              texel of its block, and the texel moves from run to run, so a smaller pass costs \
              less and takes longer to see a surface a pixel wide",
-        ),
+        )),
         live(integer(
             "period_frames",
             "Feedback Interval (Renders)",
