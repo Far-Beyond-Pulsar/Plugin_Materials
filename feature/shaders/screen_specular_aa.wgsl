@@ -19,7 +19,7 @@
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
-@group(0) @binding(2) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(2) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(3) var gbuf_orm: texture_2d<f32>;
 @group(0) @binding(4) var out_orm: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(5) var widened_orm: texture_2d<f32>;
@@ -38,9 +38,9 @@ fn turn_to(q: vec2<i32>, n: vec3<f32>, z: f32, reach: f32) -> f32 {
     if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(textureDimensions(scene_depth))) { return 0.0; }
     let depth = textureLoad(scene_depth, q, 0).x;
     if helio_is_sky(depth) || abs(helio_view_depth(cameras[0].proj, depth) - z) > reach { return APART; }
-    let m = textureLoad(gbuf_normal, q, 0).xyz;
-    if dot(m, m) == 0.0 { return APART; }
-    let d = normalize(m) - n;
+    let m = textureLoad(gbuf_normal, q, 0);
+    if !helio_gbuffer_has_normal(m) { return APART; }
+    let d = helio_gbuffer_normal(m) - n;
     return dot(d, d);
 }
 
@@ -58,9 +58,9 @@ fn widen(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
     var orm = textureLoad(gbuf_orm, p, 0);
     let depth = textureLoad(scene_depth, p, 0).x;
-    let normal = textureLoad(gbuf_normal, p, 0).xyz;
-    if !helio_is_sky(depth) && dot(normal, normal) != 0.0 {
-        let n = normalize(normal);
+    let normal = textureLoad(gbuf_normal, p, 0);
+    if !helio_is_sky(depth) && helio_gbuffer_has_normal(normal) {
+        let n = helio_gbuffer_normal(normal);
         let proj = cameras[0].proj;
         let z = helio_view_depth(proj, depth);
         // A pixel's height at that depth (an orthographic view's: at any).

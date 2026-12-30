@@ -59,11 +59,12 @@ impl ScreenSpecularAaPass {
             ty,
             count: None,
         };
-        let sampled = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+        let texture = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let sampled = texture(wgpu::TextureSampleType::Float { filterable: false });
         let storage = wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
             format: gbuffer::ORM_FORMAT,
@@ -83,7 +84,7 @@ impl ScreenSpecularAaPass {
         let widen_layout = layout(&[
             entry(0, camera),
             entry(1, sampled),
-            entry(2, sampled),
+            entry(2, texture(wgpu::TextureSampleType::Uint)),
             entry(3, sampled),
             entry(4, storage),
         ]);
@@ -269,7 +270,7 @@ mod tests {
         };
         let input = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let depth = texture(wgpu::TextureFormat::R32Float, input);
-        let normal = texture(wgpu::TextureFormat::Rgba32Float, input);
+        let normal = texture(gbuffer::NORMAL_FORMAT, input);
         let orm = texture(
             gbuffer::ORM_FORMAT,
             input | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
@@ -294,10 +295,10 @@ mod tests {
         // A reversed infinite projection: depth = near / view depth.
         let z: Vec<f32> = pixels().map(|x| NEAR / depths[x]).collect();
         write(&depth, bytemuck::cast_slice(&z), 4);
-        let n: Vec<[f32; 4]> = pixels()
-            .map(|x| [normals[x][0], normals[x][1], normals[x][2], 0.0])
+        let n: Vec<u32> = pixels()
+            .map(|x| helio_frame_api::rays::stream::pack_unit(normals[x]))
             .collect();
-        write(&normal, bytemuck::cast_slice(&n), 16);
+        write(&normal, bytemuck::cast_slice(&n), 4);
         let material: Vec<[u8; 4]> = pixels().map(|_| [200, 51, 128, 255]).collect();
         write(&orm, bytemuck::cast_slice(&material), 4);
 
