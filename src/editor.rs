@@ -22,6 +22,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         companion: &materials_editor::MATERIAL_IMPORT_COMPANION,
     });
 
+    // Packaging makes each texture ready for the use its materials make of it.
+    p.add(helio_component::shipped_textures::TextureUseReader {
+        origin: p.origin(),
+        id: "materials.graphs",
+        uses: materials_component::assets::texture_uses_of_file,
+    });
+
     // Double-sided, over a selection of materials in the file manager.
     p.add(plugin_editor_api::AssetSwitchRegistration {
         origin: p.origin(),
