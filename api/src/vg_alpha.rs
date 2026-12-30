@@ -19,6 +19,12 @@
 //! | `first + 1` | `vga_material_textures`: `MaterialTextureData` rows (88 words) |
 //! | `first + 2 ..` | the texture table (`MaterialBindingConfig::append_layout_entries`): `scene_sampler`, then the textures |
 //! | after them | `texture_demand` (`MaterialBindingConfig::append_demand_layout_entry`): the mip each slot is read at |
+//!
+//! A pass that draws has none of the last: a storage write in a fragment stage
+//! switches off early depth rejection, so hidden leaves would be shaded too. It
+//! uses [`drawing_bindings_wgsl`], [`drawing_layout_entries`] and
+//! [`drawing_bind_entries`]. What shades the visible points notes what they
+//! read, as for every other kind (`texture_demand.wgsl`).
 
 use crate::{
     material::{MaterialBindingConfig, MaterialTextureBindings},
@@ -58,7 +64,18 @@ pub fn module_header(binding: MaterialBindingConfig) -> &'static str {
 /// declared and lowered for `binding`'s device by the one generator
 /// ([`MaterialBindingConfig::lower_scene_texture_table`]).
 pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> String {
-    binding.lower_scene_texture_table(&format!(
+    binding.lower_scene_texture_table(&crate::inline_texture_demand(&table_wgsl(group, first)))
+}
+
+/// [`bindings_wgsl`] for a pass that draws: its reads note nothing, and no
+/// demand buffer is declared.
+pub fn drawing_bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> String {
+    binding.lower_scene_texture_table(&crate::without_texture_demand(&table_wgsl(group, first)))
+}
+
+/// The declarations, with the texture table's and the demand's as directives.
+fn table_wgsl(group: u32, first: u32) -> String {
+    format!(
         "@group({group}) @binding({first}) var<storage, read> vga_materials: array<u32>;\n\
          @group({group}) @binding({}) var<storage, read> vga_material_textures: array<u32>;\n\
          //!declare scene_texture_table({group}, {})\n\
@@ -67,9 +84,9 @@ pub fn bindings_wgsl(binding: MaterialBindingConfig, group: u32, first: u32) -> 
         first + 1,
         first + 2,
         first + 2,
-        crate::TEXTURE_DEMAND_SNIPPET.source,
+        crate::TEXTURE_DEMAND_SNIPPET.marker,
         crate::SCENE_TEXTURE_TABLE_SNIPPET.source,
-    ))
+    )
 }
 
 fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -91,17 +108,39 @@ pub fn layout_entries(
     first: u32,
     visibility: wgpu::ShaderStages,
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = drawing_layout_entries(binding, first, visibility);
+    binding.append_demand_layout_entry(&mut entries, first + 2, visibility);
+    entries
+}
+
+/// Bind group layout entries matching [`drawing_bindings_wgsl`].
+pub fn drawing_layout_entries(
+    binding: MaterialBindingConfig,
+    first: u32,
+    visibility: wgpu::ShaderStages,
+) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![
         storage_entry(first, visibility),
         storage_entry(first + 1, visibility),
     ];
     binding.append_layout_entries(&mut entries, first + 2, visibility);
-    binding.append_demand_layout_entry(&mut entries, first + 2, visibility);
     entries
 }
 
 /// Bind group entries matching [`layout_entries`].
 pub fn bind_entries<'a>(
+    binding: MaterialBindingConfig,
+    first: u32,
+    materials: &'a wgpu::Buffer,
+    textures: MaterialTextureBindings<'a>,
+) -> Vec<wgpu::BindGroupEntry<'a>> {
+    let mut entries = drawing_bind_entries(binding, first, materials, textures);
+    binding.append_demand_bind_group_entry(&mut entries, first + 2, textures.demand);
+    entries
+}
+
+/// Bind group entries matching [`drawing_layout_entries`].
+pub fn drawing_bind_entries<'a>(
     binding: MaterialBindingConfig,
     first: u32,
     materials: &'a wgpu::Buffer,
@@ -125,7 +164,6 @@ pub fn bind_entries<'a>(
         textures.entries,
         textures.graph_textures,
     );
-    binding.append_demand_bind_group_entry(&mut entries, first + 2, textures.demand);
     entries
 }
 
