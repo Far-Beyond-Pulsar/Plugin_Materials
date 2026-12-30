@@ -1353,6 +1353,11 @@ fn adapt_graph_wgsl(
     // PSGC's entry binds the second UV set to the first (`let uv1 = uv;`, the standalone
     // shader has one); the drawer has the mesh's own (`MaterialInput::tex_coords1`).
     source = source.replace("let uv1 = uv;", "let uv1 = input.tex_coords1;");
+    // And the vertex colour to white: the drawer sets its mesh's.
+    source = source.replace(
+        "let vertex_color = vec4<f32>(1.0);",
+        "let vertex_color = material_vertex_color;",
+    );
 
     source = use_mesh_normal_frame(&source);
 

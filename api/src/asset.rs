@@ -56,6 +56,16 @@ pub struct SurfaceValues {
     // Not written when true: saved assets and derived-data keys stay as they were.
     #[serde(default = "lights", skip_serializing_if = "is_true")]
     pub emissive_lights_scene: bool,
+    /// The base colour is multiplied by the mesh's vertex colours
+    /// ([`crate::FLAG_VERTEX_COLOR`]): the source's colours are its look, not
+    /// numbers for a material graph.
+    // Not written when false, for the same reason.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vertex_colors: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn lights() -> bool {
@@ -78,6 +88,7 @@ impl Default for SurfaceValues {
             double_sided: false,
             alpha_cutoff: None,
             emissive_lights_scene: true,
+            vertex_colors: false,
         }
     }
 }
