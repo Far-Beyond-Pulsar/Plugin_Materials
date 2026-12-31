@@ -194,10 +194,8 @@ impl ToolbarRenderer {
                     Button::new("toolbar-find")
                         .icon(IconName::Search)
                         .tooltip(t!("ShaderEditor.Toolbar.Find").to_string())
-                        .on_click(cx.listener(|_panel, _, _window, _cx| {
-                            // TODO: focus the Find Results panel in the
-                            // workspace dock when the workspace API supports
-                            // programmatic panel activation.
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            panel.show_find(window, cx);
                         })),
                 ),
             )
