@@ -81,8 +81,8 @@ impl ShaderEditorPanel {
     /// Start compilation (called from toolbar)
     pub fn start_compilation(&mut self, cx: &mut Context<Self>) {
         let panel_entity = cx.weak_entity();
-        cx.spawn(async move |_entity, mut cx| {
-            Self::compile_async(panel_entity, &mut cx).await;
+        cx.spawn(async move |_entity, cx| {
+            Self::compile_async(panel_entity, cx).await;
         })
         .detach();
     }

@@ -168,12 +168,11 @@ fn raise_id_quarantine(mirror: &GpuMirrorHandle, values: FeedbackValues) {
         .max(1)
         .saturating_add(values.ring_depth as u32)
         .saturating_add(MARGIN);
-    if let Some(store) = mirror.texture_store() {
-        if let Ok(mut store) = store.write() {
-            if store.id_quarantine() < wanted {
-                store.set_id_quarantine(wanted);
-            }
-        }
+    if let Some(store) = mirror.texture_store()
+        && let Ok(mut store) = store.write()
+        && store.id_quarantine() < wanted
+    {
+        store.set_id_quarantine(wanted);
     }
 }
 
@@ -259,7 +258,7 @@ impl SceneDerivation for TextureDemand {
         let tiles = tile_region(
             &demand,
             self.live.port.tile_words(),
-            helio_component::texture_tiles::table_words_in_use(&self.mirror),
+            helio_textures::texture_tiles::table_words_in_use(&self.mirror),
         );
         let recorded = self
             .live

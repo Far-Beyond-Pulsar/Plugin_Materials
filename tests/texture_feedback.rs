@@ -1205,7 +1205,7 @@ mod frame_path {
     //! frame does: the materials' table (its port, its feedback clock, its
     //! parameters), the feedback pass over a depth prepass, the engine's
     //! readback ring and decode (`TextureDemandFeedback`), SceneDB's slot
-    //! states, and `helio_component::texture_demand::submit`, which trims the
+    //! states, and `helio_textures::texture_demand::submit`, which trims the
     //! far texture in its own slot after the delay and leaves the near one at
     //! full detail. The pass here is the test's own shader over the real
     //! material program (`sample_texture`), not a kind's drawer: the drawers'
@@ -1217,8 +1217,8 @@ mod frame_path {
     use engine_backend::scene::texture_demand_feedback::{
         DemandEncoding, TextureDemandFeedback, live_ids,
     };
-    use helio_component::cooked_texture::TextureUse;
-    use helio_component::texture_assets::{
+    use helio_textures::cooked_texture::TextureUse;
+    use helio_textures::texture_assets::{
         TEXTURE_ASSET_KIND, decode_image_file, reconcile_detail, resident_slot_staged,
     };
     use pulsar_scenedb::AssetId;
@@ -1410,12 +1410,12 @@ mod frame_path {
                 }
                 let entries: Vec<_> = entries
                     .iter()
-                    .map(|(id, mip)| helio_component::texture_demand::DemandEntry {
+                    .map(|(id, mip)| helio_textures::texture_demand::DemandEntry {
                         id: *id,
                         needed_mip: *mip,
                     })
                     .collect();
-                helio_component::texture_demand::submit(&mirror, &entries);
+                helio_textures::texture_demand::submit(&mirror, &entries);
             }
             // A render: the table counts it and points the pass at a texel.
             table.begin_feedback(&queue);

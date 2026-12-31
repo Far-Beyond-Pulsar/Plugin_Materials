@@ -48,7 +48,7 @@
 //! dispatch no workgroups), each kernel over its own points only, the bins
 //! running concurrently.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 

@@ -768,8 +768,8 @@ pub fn texture_path(asset: &str, project_root: Option<&std::path::Path>) -> std:
     let Some(root) = project_root else {
         return std::path::PathBuf::from(asset);
     };
-    if let Some(reference) = pulsar_reflection::TextureRef::parse(asset) {
-        if let Some(path) = engine_fs::open_project_file_index(root)
+    if let Some(reference) = pulsar_reflection::TextureRef::parse(asset)
+        && let Some(path) = engine_fs::open_project_file_index(root)
             .ok()
             .flatten()
             .and_then(|index| {
@@ -778,13 +778,12 @@ pub fn texture_path(asset: &str, project_root: Option<&std::path::Path>) -> std:
                     .ok()
                     .flatten()
             })
-        {
-            return if path.is_relative() {
-                root.join(path)
-            } else {
-                path
-            };
-        }
+    {
+        return if path.is_relative() {
+            root.join(path)
+        } else {
+            path
+        };
     }
     let path = std::path::Path::new(asset);
     if path.is_relative() {
@@ -883,13 +882,13 @@ fn rebuilds_colour(graph: &psgc::GraphDescription, source: &str) -> bool {
 /// `normal` is a normal map; one feeding `roughness`, `metallic`,
 /// `ambient_occlusion`, `opacity` or `opacity_mask` is data, numbers that must
 /// not be gamma-decoded. A texture that reaches several pins takes the
-/// strongest use ([`helio_component::cooked_texture::TextureUse::strongest`]: colour
+/// strongest use ([`helio_textures::cooked_texture::TextureUse::strongest`]: colour
 /// wins, which is how every texture was treated before uses existed). Only
 /// samples the output depends on are listed, as in [`texture_assets`].
 pub fn texture_uses(
     graph: &psgc::GraphDescription,
-) -> std::collections::HashMap<String, helio_component::cooked_texture::TextureUse> {
-    use helio_component::cooked_texture::TextureUse;
+) -> std::collections::HashMap<String, helio_textures::cooked_texture::TextureUse> {
+    use helio_textures::cooked_texture::TextureUse;
 
     fn pin_use(pin: &str) -> TextureUse {
         match pin {
@@ -1089,7 +1088,7 @@ pub fn compile_material_graph(
 }
 
 /// A texture sample wired straight into the output's `normal` pin is a normal
-/// map (the pin's texture use is [`helio_component::cooked_texture::TextureUse::Normal`],
+/// map (the pin's texture use is [`helio_textures::cooked_texture::TextureUse::Normal`],
 /// [`texture_uses`]), but the sample is a `vec4` texel and the pin a `vec3`
 /// direction: put the `normal_map` decode between them.
 fn decode_raw_normal_samples(graph: &mut psgc::GraphDescription) {
@@ -1482,7 +1481,7 @@ mod property_conversion_tests {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
-    use helio_component::cooked_texture::TextureUse;
+    use helio_textures::cooked_texture::TextureUse;
     use psgc::{Connection, ConnectionType, GraphDescription, NodeInstance, Position};
 
     fn node(graph: &mut GraphDescription, id: &str, kind: &str, texture: Option<&str>) {
@@ -2266,7 +2265,7 @@ mod transmission_tests {
         let uses = texture_uses(&graph);
         assert_eq!(
             uses["glow.png"],
-            helio_component::cooked_texture::TextureUse::Color
+            helio_textures::cooked_texture::TextureUse::Color
         );
         assert_eq!(
             role_textures(&graph)[0]

@@ -20,7 +20,7 @@ tracing = { workspace = true }
 # preview textures.
 image = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 engine_state = { workspace = true }
 # Texture references in graphs resolve through the project's file index.
 engine_fs = { workspace = true }
@@ -41,13 +41,14 @@ helio-pass-materials = { workspace = true }
 # The material assets: asset sources, texture residency and cooking (images
 # are core).
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 pulsar_scenedb = { workspace = true }
 # The material graph compiler, and the nodes the materials add to its
 # catalogue (`graph_nodes`: `wgsl_std::SHADER_REGISTRY`, a `linkme` slice of
 # `graphy` node metadata).
 psgc = { workspace = true }
 graphy = { workspace = true }
-wgsl_std = { path = "../../../../crates/third-party/psgc/crates/wgsl_std" }
+wgsl_std = { workspace = true }
 linkme = { workspace = true }
 serde_json = { workspace = true }
 

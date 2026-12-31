@@ -551,7 +551,7 @@ fn comment_holds(comment: &GraphComment, node: &NodeInstance) -> bool {
 fn update_comment_containment(graph: &mut GraphDescription) {
     let positions: Vec<(String, Position)> = sorted_nodes(graph)
         .into_iter()
-        .map(|n| (n.id.clone(), n.position.clone()))
+        .map(|n| (n.id.clone(), n.position))
         .collect();
     for comment in &mut graph.comments {
         comment.contained_node_ids = positions
@@ -1083,9 +1083,8 @@ pub fn execute_compiled_tool(
         .map_err(|error| PluginError::Other {
             message: format!("{}", error),
         })
-        .map(|value| {
+        .inspect(|_value| {
             debug!(tool = tool_name, file = %file_path.display(), elapsed_ms = started_at.elapsed().as_millis() as u64, "blueprint execute_compiled_tool end");
-            value
         })
 }
 

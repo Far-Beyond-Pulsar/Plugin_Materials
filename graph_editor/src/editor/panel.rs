@@ -22,11 +22,13 @@ use ui::confirm::ConfirmHost;
 use ui::input::{InputEvent, InputState};
 use ui::scroll::ScrollbarState;
 use ui::workspace::Workspace;
+
+use crate::editor::workspace_panels::FindPanel;
 use ui::VirtualListScrollHandle;
 use ui_common::reflected_properties_panel::PropertyStateManager;
 use uuid::Uuid;
 
-use crate::actions::CompileShader;
+use crate::actions::{CompileShader, FindInGraph};
 use crate::features::compilation::{CompilationState, CompilationStatus};
 use crate::io::formats::{ShaderEditorState, ShaderMetadata};
 use crate::previews::PinPreviews;
@@ -128,6 +130,7 @@ pub struct ShaderEditorPanel {
 
     // Workspace with full docking support
     pub(super) workspace: Option<Entity<Workspace>>,
+    pub(super) find_panel: Option<Entity<FindPanel>>,
 
     // File I/O
     pub current_material_path: Option<PathBuf>,
@@ -366,7 +369,10 @@ impl ShaderEditorPanel {
     }
 
     fn new_internal(graph: GraphDescription, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.bind_keys([KeyBinding::new("f7", CompileShader, Some("ShaderEditor"))]);
+        cx.bind_keys([
+            KeyBinding::new("f7", CompileShader, Some("ShaderEditor")),
+            KeyBinding::new("secondary-f", FindInGraph, Some("ShaderEditor")),
+        ]);
 
         let previews = Arc::new(PinPreviews::new());
         let profile = Arc::new(ShaderProfile::new(previews.clone()));
@@ -427,6 +433,7 @@ impl ShaderEditorPanel {
             shader_model: meta.shader_metadata.shader_model.clone(),
             meta,
             workspace: None,
+            find_panel: None,
             current_material_path: None,
             tab_title: None,
             file_loading: false,

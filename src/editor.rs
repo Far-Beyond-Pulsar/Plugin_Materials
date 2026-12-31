@@ -23,7 +23,7 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     });
 
     // Packaging makes each texture ready for the use its materials make of it.
-    p.add(helio_component::shipped_textures::TextureUseReader {
+    p.add(helio_textures::shipped_textures::TextureUseReader {
         origin: p.origin(),
         id: "materials.graphs",
         uses: materials_component::assets::texture_uses_of_file,
