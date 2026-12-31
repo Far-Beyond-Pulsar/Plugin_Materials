@@ -77,7 +77,7 @@ impl NodeDefinitions {
         // Add reroute node to Utility category
         categories_map
             .entry("Utility".to_string())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(NodeDefinition {
                 id: "reroute".to_string(),
                 name: "Reroute".to_string(),
@@ -116,7 +116,7 @@ impl NodeDefinitions {
             };
             categories_map
                 .entry("Input".to_string())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(NodeDefinition {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -214,10 +214,7 @@ impl NodeDefinitions {
                 is_event,
             };
 
-            categories_map
-                .entry(category)
-                .or_insert_with(Vec::new)
-                .push(static_def);
+            categories_map.entry(category).or_default().push(static_def);
         }
 
         Self::categories_to_definitions(categories_map)

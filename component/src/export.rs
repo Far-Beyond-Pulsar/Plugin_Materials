@@ -409,20 +409,20 @@ fn read_graph(
     let mut roughness = constant("roughness")
         .and_then(|v| v.first().copied())
         .unwrap_or(0.5);
-    if let Some(feed) = follow(&graph, &output_id, "roughness", &mut lost) {
-        if image_of(&feed, SourceImageRole::Roughness, &mut lost) {
-            roughness = feed.factor[0];
-            roughness_channel = feed.channel.unwrap_or(0);
-        }
+    if let Some(feed) = follow(&graph, &output_id, "roughness", &mut lost)
+        && image_of(&feed, SourceImageRole::Roughness, &mut lost)
+    {
+        roughness = feed.factor[0];
+        roughness_channel = feed.channel.unwrap_or(0);
     }
     let mut metallic = constant("metallic")
         .and_then(|v| v.first().copied())
         .unwrap_or(0.0);
-    if let Some(feed) = follow(&graph, &output_id, "metallic", &mut lost) {
-        if image_of(&feed, SourceImageRole::Metallic, &mut lost) {
-            metallic = feed.factor[0];
-            metallic_channel = feed.channel.unwrap_or(0);
-        }
+    if let Some(feed) = follow(&graph, &output_id, "metallic", &mut lost)
+        && image_of(&feed, SourceImageRole::Metallic, &mut lost)
+    {
+        metallic = feed.factor[0];
+        metallic_channel = feed.channel.unwrap_or(0);
     }
 
     let mut emissive = constant("emissive_color")

@@ -67,7 +67,10 @@ impl RadiantTemplate {
         let joined = format!("{program}\n{}\n", self.wgsl_source);
         let mut all = crate::MATERIAL_SNIPPETS.to_vec();
         all.extend_from_slice(snippets);
-        #[allow(unused_mut)]
+        #[cfg_attr(
+            not(target_arch = "wasm32"),
+            expect(unused_mut, reason = "only the browser build edits it")
+        )]
         let mut src = helio_core::shader::resolve_with(&joined, &all).into_owned();
 
         // wgpu's Naga requires `enable wgpu_binding_array;` for binding_array
@@ -183,6 +186,12 @@ impl Clone for RadiantTemplateRegistry {
 /// multiple renderer passes. Template clones themselves only copy static
 /// references and do not allocate.
 pub type SharedTemplateRegistry = std::sync::Arc<std::sync::RwLock<RadiantTemplateRegistry>>;
+
+impl Default for RadiantTemplateRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl RadiantTemplateRegistry {
     /// Create an empty registry (no built-in templates).
