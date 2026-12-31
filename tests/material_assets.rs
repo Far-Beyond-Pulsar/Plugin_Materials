@@ -277,7 +277,7 @@ fn materials_load_rebind_reload_and_survive_bad_input() {
     // ── A texture a graph samples is an asset the graph needs: its change
     // reaches the graph; a graph save reloads its folder's material ──────
     let glow_version = world.asset_version(glow);
-    let texture = helio_component::texture_assets::texture_source_for_file(&textures.join("t.png"));
+    let texture = helio_textures::texture_assets::texture_source_for_file(&textures.join("t.png"));
     assert_eq!(
         world.asset_source_changed(&texture),
         1,

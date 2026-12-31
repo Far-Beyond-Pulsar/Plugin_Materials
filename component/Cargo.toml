@@ -41,6 +41,7 @@ helio-pass-materials = { workspace = true }
 # The material assets: asset sources, texture residency and cooking (images
 # are core).
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 pulsar_scenedb = { workspace = true }
 # The material graph compiler, and the nodes the materials add to its
 # catalogue (`graph_nodes`: `wgsl_std::SHADER_REGISTRY`, a `linkme` slice of

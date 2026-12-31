@@ -408,7 +408,7 @@ impl Gpu {
 
     /// The fixture's texture in `form`, every level.
     fn normal_fixture(&self, form: NormalForm) -> wgpu::Texture {
-        use helio_component::cooked_texture::{CookFormat, TextureUse, cook_as};
+        use helio_textures::cooked_texture::{CookFormat, TextureUse, cook_as};
         use wgpu::util::DeviceExt;
         let format = match form {
             NormalForm::Rgba8 => CookFormat::Rgba8,
@@ -1039,7 +1039,7 @@ fn a_normal_map_graph_compiles_with_its_helper_and_feeds_the_normal_pin() {
     let uses = material_graph::texture_uses(&graph);
     assert_eq!(
         uses["test.png"],
-        helio_component::cooked_texture::TextureUse::Normal
+        helio_textures::cooked_texture::TextureUse::Normal
     );
 }
 

@@ -260,7 +260,7 @@ fn load_texture(
     path: &std::path::Path,
 ) -> Result<wgpu::TextureView, String> {
     let rgba = fit_preview_texture(
-        helio_component::image_files::open(path)
+        helio_textures::image_files::open(path)
             .map_err(|error| format!("texture {}: {error}", path.display()))?,
     )
     .to_rgba8();
