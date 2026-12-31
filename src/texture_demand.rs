@@ -168,12 +168,11 @@ fn raise_id_quarantine(mirror: &GpuMirrorHandle, values: FeedbackValues) {
         .max(1)
         .saturating_add(values.ring_depth as u32)
         .saturating_add(MARGIN);
-    if let Some(store) = mirror.texture_store() {
-        if let Ok(mut store) = store.write() {
-            if store.id_quarantine() < wanted {
-                store.set_id_quarantine(wanted);
-            }
-        }
+    if let Some(store) = mirror.texture_store()
+        && let Ok(mut store) = store.write()
+        && store.id_quarantine() < wanted
+    {
+        store.set_id_quarantine(wanted);
     }
 }
 

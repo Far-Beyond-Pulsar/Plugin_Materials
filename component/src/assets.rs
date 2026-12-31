@@ -420,7 +420,7 @@ pub fn compose_material(
         .downcast_ref::<MaterialSource>()
         .ok_or("not a material")?;
     let material = match source {
-        MaterialSource::Surface(surface) => LoadedMaterial::Surface(surface.clone()),
+        MaterialSource::Surface(surface) => LoadedMaterial::Surface(*surface),
         MaterialSource::Graph {
             material,
             needs: named,
@@ -631,10 +631,9 @@ pub fn material_sources_for_file(path: &Path) -> Vec<String> {
     if path
         .file_name()
         .is_some_and(|name| name == SHADER_GRAPH_FILE)
+        && let Some(folder) = path.parent().and_then(|folder| folder.to_str())
     {
-        if let Some(folder) = path.parent().and_then(|folder| folder.to_str()) {
-            sources.extend(asset_source(folder));
-        }
+        sources.extend(asset_source(folder));
     }
     sources.extend(asset_source(&file));
     sources.sort();
@@ -718,10 +717,11 @@ fn compiled_graph(
         .map_err(|_| "compiled graph cache poisoned".to_string())?;
     compiled
         .retain(|(cached_id, cached_version), _| *cached_id != id || *cached_version == version);
-    if compiled.len() >= MAX_COMPILED_GRAPHS && !compiled.contains_key(&(id, version)) {
-        if let Some(victim) = compiled.keys().next().copied() {
-            compiled.remove(&victim);
-        }
+    if compiled.len() >= MAX_COMPILED_GRAPHS
+        && !compiled.contains_key(&(id, version))
+        && let Some(victim) = compiled.keys().next().copied()
+    {
+        compiled.remove(&victim);
     }
     let result = compiled.entry((id, version)).or_insert_with(|| {
         use std::hash::{Hash, Hasher};
