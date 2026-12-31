@@ -138,7 +138,7 @@ impl PropertiesRenderer {
             panel.share.caret(existing, &key, window, cx);
             let existing = existing.clone();
             let focused = existing.read(cx).focus_handle(cx).is_focused(window);
-            if !focused && existing.read(cx).text().to_string() != current {
+            if !focused && existing.read(cx).text() != current {
                 existing.update(cx, |input, cx| {
                     input.set_value(current.to_string(), window, cx)
                 });
@@ -422,7 +422,7 @@ impl PropertiesRenderer {
                 v_flex()
                     .gap_3()
                     .child(Self::render_section_header(
-                        &t!("ShaderEditor.Details.CommentProperties").to_string(),
+                        t!("ShaderEditor.Details.CommentProperties").as_ref(),
                         cx,
                     ))
                     .child(
@@ -464,26 +464,26 @@ impl PropertiesRenderer {
                 v_flex()
                     .gap_3()
                     .child(Self::render_section_header(
-                        &t!("ShaderEditor.Details.CommentInfo").to_string(),
+                        t!("ShaderEditor.Details.CommentInfo").as_ref(),
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        &t!("ShaderEditor.Details.CommentId").to_string(),
+                        t!("ShaderEditor.Details.CommentId").as_ref(),
                         &comment.id,
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        &t!("ShaderEditor.Details.Position").to_string(),
+                        t!("ShaderEditor.Details.Position").as_ref(),
                         &format!("({:.0}, {:.0})", comment.position.x, comment.position.y),
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        &t!("ShaderEditor.Details.Size").to_string(),
+                        t!("ShaderEditor.Details.Size").as_ref(),
                         &format!("{:.0} × {:.0} px", comment.size.0, comment.size.1),
                         cx,
                     ))
                     .child(Self::render_info_row(
-                        &t!("ShaderEditor.Details.ContainedNodes").to_string(),
+                        t!("ShaderEditor.Details.ContainedNodes").as_ref(),
                         &comment.contained_node_ids.len().to_string(),
                         cx,
                     )),
@@ -671,7 +671,7 @@ impl PropertiesRenderer {
         let ty = pin.data_type();
         let badge_color: gpui::Hsla = {
             let [r, g, b, a] = crate::types::pin_color(ty);
-            rgba_to_hsla([r, g, b, a]).into()
+            rgba_to_hsla([r, g, b, a])
         };
         let type_label = if ty.is_execution() {
             t!("ShaderEditor.Details.Execution").to_string()
@@ -687,7 +687,6 @@ impl PropertiesRenderer {
         };
 
         use pulsar_reflection::prims::style;
-        let name = name;
         style::property_row(
             &name,
             h_flex()

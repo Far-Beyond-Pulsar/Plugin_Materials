@@ -378,7 +378,7 @@ impl FeedbackClock {
             return (INACTIVE, 0);
         }
         let period = u64::from(config.period.clamp(1, MAX_PERIOD));
-        if (render % (8 * period + 1)) % period != 0 {
+        if !(render % (8 * period + 1)).is_multiple_of(period) {
             return (INACTIVE, 0);
         }
         let run = self.runs;
@@ -419,7 +419,8 @@ impl FeedbackClock {
     /// `(divisor^2 + 1) * eyes` runs.
     pub fn slice_cycle(layout: FeedbackLayout, share: u32, eyes: u32) -> u32 {
         let sweep = (layout.block_texels() + 1) * eyes.max(1);
-        let shares_a_factor = |cycle: u32| (2..=cycle).any(|f| cycle % f == 0 && sweep % f == 0);
+        let shares_a_factor =
+            |cycle: u32| (2..=cycle).any(|f| cycle.is_multiple_of(f) && sweep.is_multiple_of(f));
         (share.max(1)..)
             .find(|&cycle| cycle % 2 == 1 && !shares_a_factor(cycle))
             .expect("an odd number without the sweep's factors")

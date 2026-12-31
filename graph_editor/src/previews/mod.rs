@@ -122,7 +122,7 @@ impl PreviewDebounce {
             None => self.signature = Some(signature),
         }
         self.changed_at
-            .map_or(true, |at| now.saturating_duration_since(at) >= delay)
+            .is_none_or(|at| now.saturating_duration_since(at) >= delay)
     }
 }
 
@@ -282,7 +282,7 @@ impl PinPreviews {
                 return;
             };
             let image = Arc::new(RenderImage::new([image::Frame::new((*rgba).clone())]));
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 if let Some(entry) = cache.borrow_mut().images.get_mut(&value) {
                     *entry = Some(image);
                 }
@@ -517,10 +517,7 @@ impl PinPreview {
                 self.pending = None;
             }
         }
-        let stale = self
-            .built
-            .as_ref()
-            .map_or(true, |b| b.signature != signature);
+        let stale = self.built.as_ref().is_none_or(|b| b.signature != signature);
         // A build for this exact state is running, or already failed: do not
         // start another one every frame.
         let attempted = self

@@ -166,10 +166,7 @@ fn sampled_reads(sampling: &SceneSampling, text: &mut String, missing: &mut Vec<
             ));
         }
     }
-    text.push_str(
-        "
-",
-    );
+    text.push('\n');
     text.push_str(&sampling.constants());
     text.push_str(source);
 }

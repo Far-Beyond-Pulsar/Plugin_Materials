@@ -168,7 +168,6 @@ fn write_material(
 
 /// How the material covers what is behind it: as the source says where it
 /// does, else cut out where its base colour has holes.
-
 fn add_coverage(graph: &mut GraphDescription, surface: &SourceSurface) -> Result<(), String> {
     let base_color = surface
         .images

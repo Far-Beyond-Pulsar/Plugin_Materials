@@ -41,10 +41,6 @@ pub struct ScreenSpecularAaPass {
     widened: Option<((u32, u32), wgpu::TextureView)>,
 }
 
-fn shader_source() -> &'static str {
-    include_str!("../shaders/screen_specular_aa.wgsl")
-}
-
 impl ScreenSpecularAaPass {
     pub fn new(device: &wgpu::Device, aa: SpecularAa) -> Self {
         let module = helio_core::shader::module_with(
@@ -225,8 +221,10 @@ mod tests {
     /// anti-aliasing before them) are a valid module.
     #[test]
     fn the_shader_validates_with_its_snippets() {
-        let source =
-            helio_core::shader::resolve_with(shader_source(), &[helio_mats::SPECULAR_AA_SNIPPET]);
+        let source = helio_core::shader::resolve_with(
+            include_str!("../shaders/screen_specular_aa.wgsl"),
+            &[helio_mats::SPECULAR_AA_SNIPPET],
+        );
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
         naga::valid::Validator::new(
