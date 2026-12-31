@@ -115,7 +115,8 @@ impl Feature for MaterialsFeature {
                 },
             )
             .with_ports::<screen::ScreenSpecularAaPorts>()
-            .drawer(Phase::GBuffer, 200),
+            .drawer(Phase::GBuffer, 200)
+            .over_the_gbuffer(),
         );
         // The table's publisher: not a pass, the graph runs it before any.
         registrar.node(
