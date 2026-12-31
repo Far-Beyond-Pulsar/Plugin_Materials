@@ -256,8 +256,10 @@ impl ShaderEditorPanel {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(request) = requests.recv().await {
                 let answered = this.update(cx, |panel, cx| match request {
-                    crate::ai_tools::LiveRequest::Read(reply) => {
-                        let _ = reply.try_send(panel.graph_snapshot(cx));
+                    crate::ai_tools::LiveRequest::Read(request) => {
+                        if let Some(reply) = request.take() {
+                            reply.send(panel.graph_snapshot(cx));
+                        }
                     }
                     crate::ai_tools::LiveRequest::SetSidedness(state) => {
                         panel.set_sidedness(state, cx);
@@ -265,10 +267,15 @@ impl ShaderEditorPanel {
                     crate::ai_tools::LiveRequest::Apply {
                         before,
                         after,
-                        reply,
+                        request,
                     } => {
+                        // Its caller gave up while this thread was busy, and was
+                        // told that nothing changed.
+                        let Some(reply) = request.take() else {
+                            return;
+                        };
                         if panel.is_reading() {
-                            let _ = reply.try_send(Err("the material is being reloaded".into()));
+                            reply.send(Err("the material is being reloaded".into()));
                             return;
                         }
                         let result = panel.canvas.update(cx, |canvas, cx| {
@@ -287,7 +294,7 @@ impl ShaderEditorPanel {
                             }
                             Ok(canvas.graph().clone())
                         });
-                        let _ = reply.try_send(result);
+                        reply.send(result);
                     }
                 });
                 if answered.is_err() {

@@ -3,18 +3,25 @@ use anyhow::{anyhow, Result};
 use graphy::core::GraphComment;
 use graphy::ConnectionType;
 use graphy::{Connection, GraphDescription, NodeInstance, PinInstance, Position};
+use plugin_editor_api::live_call;
 use plugin_editor_api::{AiToolDefinition, PluginError};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tool_registry::{PluginToolRegistry, ToolContext, ToolRegistry};
 use tool_registry_macros::tool;
 use tracing::debug;
 
 use crate::definitions::NodeDefinitions;
+
+/// How long one call waits for the editor in all: for its turn to edit, for the
+/// canvas and for the answer. Shorter in tests, which wait it out.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+/// The editor, as an error names it.
+const EDITOR: &str = "The material editor";
 
 #[derive(Clone)]
 struct AiSession {
@@ -50,15 +57,16 @@ impl Drop for RequestedFileScope {
     }
 }
 
-/// A request to the editor showing a material, answered on the UI thread.
+/// A request to the editor showing a material, answered on the UI thread. The
+/// editor takes a call before it does anything: the caller may have given up.
 pub(crate) enum LiveRequest {
-    Read(smol::channel::Sender<GraphDescription>),
+    Read(live_call::Request<GraphDescription>),
     /// Make the canvas's graph `after`, as one undo step, if the canvas still
     /// shows `before`, the graph the edit was made on.
     Apply {
         before: Box<GraphDescription>,
         after: GraphDescription,
-        reply: smol::channel::Sender<Result<GraphDescription, String>>,
+        request: live_call::Request<Result<GraphDescription, String>>,
     },
     /// Take a sidedness saved outside the editor (`features::sidedness`).
     SetSidedness(usize),
@@ -225,7 +233,7 @@ fn refuse_while_loading(requested: &Path) -> Result<()> {
 /// Copy the canvas into the session, so a call sees what the editor shows.
 /// Neither lock is held while the UI thread answers. Returns the material the
 /// call is for, so it stays that one for the rest of the call.
-fn refresh_session() -> Result<PathBuf> {
+fn refresh_session(deadline: Instant) -> Result<PathBuf> {
     let requested = {
         let guard = state()
             .lock()
@@ -248,13 +256,13 @@ fn refresh_session() -> Result<PathBuf> {
         })?;
         (key, route)
     };
-    let (response, answer) = smol::channel::bounded(1);
+    let (request, answer) = live_call::call();
     route
-        .send_blocking(LiveRequest::Read(response))
+        .send_blocking(LiveRequest::Read(request))
         .map_err(|_| anyhow!("The material editor is no longer available"))?;
     let graph = answer
-        .recv_blocking()
-        .map_err(|_| anyhow!("The material editor did not answer"))?;
+        .wait_until(deadline)
+        .map_err(|why| anyhow!(why.explain(EDITOR)))?;
     if let Some(session) = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?
@@ -268,24 +276,29 @@ fn refresh_session() -> Result<PathBuf> {
 
 /// Put `after`, the session's graph as a tool just edited it from `before`, on
 /// the canvas. `Ok` means the editor applied it.
-fn publish_session(key: &Path, before: GraphDescription, after: GraphDescription) -> Result<()> {
+fn publish_session(
+    key: &Path,
+    before: GraphDescription,
+    after: GraphDescription,
+    deadline: Instant,
+) -> Result<()> {
     let route = editor_of(key).ok_or_else(|| {
         anyhow!(
             "The editor of {} closed: the edit was not applied.",
             key.display()
         )
     })?;
-    let (response, answer) = smol::channel::bounded(1);
+    let (request, answer) = live_call::call();
     route
         .send_blocking(LiveRequest::Apply {
             before: Box::new(before),
             after,
-            reply: response,
+            request,
         })
         .map_err(|_| anyhow!("The material editor is no longer available"))?;
     answer
-        .recv_blocking()
-        .map_err(|_| anyhow!("The material editor did not answer: the edit was not applied"))?
+        .wait_until(deadline)
+        .map_err(|why| anyhow!(why.explain(EDITOR)))?
         .map_err(|error| anyhow!("Could not apply the edit: {error}"))?;
     Ok(())
 }
@@ -404,7 +417,7 @@ fn requested_file(guard: &RuntimeState) -> Result<PathBuf> {
 }
 
 fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
-    let key = refresh_session()?;
+    let key = refresh_session(Instant::now() + REPLY_TIMEOUT)?;
     let guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
@@ -418,13 +431,29 @@ fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
 /// One editing call at a time, from its read of the canvas to the editor's
 /// answer: two at once would start from the same graph. The UI thread never
 /// takes this, so waiting for it under this lock cannot stop both.
-static EDITS: Mutex<()> = Mutex::new(());
+static EDITS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// One test that edits at a time: [`EDITS`] is the process's, and a test that
+/// waits out [`REPLY_TIMEOUT`] would use up another's.
+#[cfg(test)]
+pub(crate) fn lock_tests() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    LOCK.lock()
+}
+
+/// Wait until `deadline` for the turn to edit.
+fn turn_to_edit(deadline: Instant) -> Result<parking_lot::MutexGuard<'static, ()>> {
+    EDITS.try_lock_until(deadline).ok_or_else(|| {
+        anyhow!(
+            "Another call is still waiting for the material editor to apply its edit. This call changed nothing; retry it."
+        )
+    })
+}
 
 fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
-    let _edit = EDITS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = refresh_session()?;
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    let _edit = turn_to_edit(deadline)?;
+    let key = refresh_session(deadline)?;
     let mut guard = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?;
@@ -437,7 +466,7 @@ fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R>
     // Taken here: a reading call may replace the session's graph at any time.
     let after = session.graph.clone();
     drop(guard);
-    publish_session(&key, before, after)?;
+    publish_session(&key, before, after, deadline)?;
     Ok(result)
 }
 
@@ -795,7 +824,7 @@ pub fn material_graph_list_comments() -> Result<Value> {
 }
 
 /// List node details contained by a comment box.
-#[tool(category = "material_graph")]
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_nodes_in_comment(comment_id: String) -> Result<Value> {
     with_session(|session| {
         let comment = session
@@ -1020,17 +1049,7 @@ pub fn ai_tools() -> Vec<AiToolDefinition> {
     tool_registry()
         .definitions()
         .into_iter()
-        .map(|definition| {
-            let mut out = AiToolDefinition::new(
-                definition.name,
-                definition.description,
-                definition.parameters_schema,
-            );
-            if let Some(category) = definition.category {
-                out = out.with_category(category);
-            }
-            out
-        })
+        .map(AiToolDefinition::from)
         .collect()
 }
 
@@ -1091,6 +1110,83 @@ mod tests {
         assert!(blocked.is_empty(), "{blocked:?}");
     }
 
+    /// The next request. A call that failed sends none, so the wait has a limit.
+    fn next(requests: &smol::channel::Receiver<LiveRequest>) -> LiveRequest {
+        let give_up = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(request) = requests.try_recv() {
+                return request;
+            }
+            assert!(
+                Instant::now() < give_up,
+                "the call asked nothing of the editor"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_editor_that_does_not_answer_ends_the_call_and_is_not_called_undone() {
+        let _one_at_a_time = lock_tests();
+        let key = |name: &str| {
+            let name = format!("{name}_{}.material", std::process::id());
+            std::env::temp_dir().join(name)
+        };
+        let add = |file: &Path| {
+            let file = file.to_path_buf();
+            let args = json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
+            std::thread::spawn(move || {
+                execute_compiled_tool(&file, "material_graph_add_node", args)
+                    .map_err(|error| error.to_string())
+            })
+        };
+
+        let silent = key("mat_silent");
+        upsert_session(silent.clone(), GraphDescription::new("ShaderGraph"));
+        let (_editor, requests) = register_live_editor(silent.clone());
+        let error = add(&silent).join().unwrap().expect_err("nobody answered");
+        assert!(error.contains("nothing was changed"), "{error}");
+        let LiveRequest::Read(read) = next(&requests) else {
+            panic!("a call reads the canvas first");
+        };
+        assert!(read.take().is_none(), "answered after its caller gave up");
+
+        // The canvas is read, and the edit is started on but never finished, or
+        // never started on.
+        for starts in [true, false] {
+            let edit = add(&silent);
+            let LiveRequest::Read(read) = next(&requests) else {
+                panic!("a call reads the canvas first");
+            };
+            let read = read.take().expect("not withdrawn");
+            read.send(GraphDescription::new("ShaderGraph"));
+            let LiveRequest::Apply { request, .. } = next(&requests) else {
+                panic!("then it edits");
+            };
+            if starts {
+                let _started = request.take().expect("not withdrawn");
+                let error = edit.join().unwrap().expect_err("nobody answered");
+                assert!(error.contains("may or may not"), "{error}");
+                assert!(!error.contains("nothing was changed"), "{error}");
+            } else {
+                let error = edit.join().unwrap().expect_err("nobody answered");
+                assert!(error.contains("nothing was changed"), "{error}");
+                assert!(request.take().is_none(), "applied too late");
+            }
+        }
+    }
+
+    #[test]
+    fn tools_declare_what_their_names_do_not_say() {
+        let tools = ai_tools();
+        let effect = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap().effect;
+        assert_eq!(
+            effect("material_graph_nodes_in_comment"),
+            Some(plugin_editor_api::AiToolEffect::ReadOnly)
+        );
+        assert_eq!(effect("material_graph_add_node"), None);
+    }
+
     /// Call a tool from a worker thread, as the chat does, while the test
     /// thread answers for the editor.
     fn call(
@@ -1116,6 +1212,7 @@ mod tests {
     ) {
         use gpui::AppContext as _;
 
+        let _one_at_a_time = lock_tests();
         cx.executor().allow_parking();
         cx.update(ui::init);
         let root = std::env::temp_dir().join(format!("material_loading_{}", std::process::id()));
@@ -1207,6 +1304,7 @@ mod tests {
     fn an_edit_made_on_the_canvas_during_a_call_is_not_reverted(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
 
+        let _one_at_a_time = lock_tests();
         cx.executor().allow_parking();
         cx.update(ui::init);
         let root = std::env::temp_dir().join(format!("material_canvas_{}", std::process::id()));
