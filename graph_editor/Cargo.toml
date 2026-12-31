@@ -42,21 +42,17 @@ helio_component = { workspace = true }
 # A texture slot's UV transform (`TextureTransform`), which the import
 # companion writes into the graphs it builds.
 helio-mats = { workspace = true }
-wgsl_std = { workspace = true }
 
 uuid = { workspace = true }
 smol = { workspace = true }
-log = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true, features = ["tiff"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-futures = { workspace = true }
 anyhow = { workspace = true }
 wgpu = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }
-parking_lot = { workspace = true }
 bytemuck = { workspace = true }
 tool_registry = { workspace = true }
 tool_registry_macros = { workspace = true }
