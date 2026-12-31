@@ -6,7 +6,7 @@
 //! converted, so node and connection ids, comments and property values survive a
 //! round trip unchanged.
 
-use super::formats::{self, ShaderAsset, ShaderEditorState};
+use super::formats::{self, ShaderAsset};
 use crate::editor::panel::{DocMeta, ShaderEditorPanel};
 use crate::features::compilation::CompilationState;
 use gpui::*;
@@ -197,11 +197,7 @@ impl ShaderEditorPanel {
             comment.contained_node_ids = nodes;
         }
         let (pan, zoom) = canvas.view();
-        let mut editor_state = self
-            .meta
-            .editor_state
-            .clone()
-            .unwrap_or_else(ShaderEditorState::new);
+        let mut editor_state = self.meta.editor_state.clone().unwrap_or_default();
         editor_state.graph_view_states.insert(
             "main".to_string(),
             GraphViewState {
@@ -452,7 +448,7 @@ fn contained_nodes(canvas: &graphy_gpui::canvas::GraphCanvas) -> Vec<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::{
-        decode, encode, formats, resolve_shader_path, ShaderAsset, ShaderEditorState,
+        decode, encode, formats, formats::ShaderEditorState, resolve_shader_path, ShaderAsset,
         GRAPH_SAVE_FILE_NAME,
     };
     use graphy::core::GraphComment;

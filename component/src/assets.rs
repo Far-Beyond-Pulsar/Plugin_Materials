@@ -420,7 +420,7 @@ pub fn compose_material(
         .downcast_ref::<MaterialSource>()
         .ok_or("not a material")?;
     let material = match source {
-        MaterialSource::Surface(surface) => LoadedMaterial::Surface(surface.clone()),
+        MaterialSource::Surface(surface) => LoadedMaterial::Surface(*surface),
         MaterialSource::Graph {
             material,
             needs: named,
@@ -532,6 +532,30 @@ pub(crate) fn graph_of_document(bytes: &[u8]) -> Result<psgc::GraphDescription, 
         .map_err(|error| format!("invalid main_graph: {error}"))
 }
 
+/// The textures the material at `file` (a graph's save, or its folder) samples,
+/// as the graph names them, each with its use: for packaging. None for any
+/// other file, and for a graph that cannot be read, which its loader reports.
+pub fn texture_uses_of_file(file: &Path) -> Vec<(String, TextureUse)> {
+    let is_save = file
+        .file_name()
+        .is_some_and(|name| name == SHADER_GRAPH_FILE);
+    let save = if is_save {
+        file.to_path_buf()
+    } else {
+        file.join(SHADER_GRAPH_FILE)
+    };
+    if !is_save && !engine_fs::virtual_fs::is_file(&save) {
+        return Vec::new();
+    }
+    let graph = engine_fs::virtual_fs::read_file(&save)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| graph_of_document(&bytes));
+    match graph {
+        Ok(graph) => crate::graph::texture_uses(&graph).into_iter().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
     let graph = graph_of_document(bytes)?;
     let root = engine_state::get_project_path().map(PathBuf::from);
@@ -607,10 +631,9 @@ pub fn material_sources_for_file(path: &Path) -> Vec<String> {
     if path
         .file_name()
         .is_some_and(|name| name == SHADER_GRAPH_FILE)
+        && let Some(folder) = path.parent().and_then(|folder| folder.to_str())
     {
-        if let Some(folder) = path.parent().and_then(|folder| folder.to_str()) {
-            sources.extend(asset_source(folder));
-        }
+        sources.extend(asset_source(folder));
     }
     sources.extend(asset_source(&file));
     sources.sort();
@@ -694,10 +717,11 @@ fn compiled_graph(
         .map_err(|_| "compiled graph cache poisoned".to_string())?;
     compiled
         .retain(|(cached_id, cached_version), _| *cached_id != id || *cached_version == version);
-    if compiled.len() >= MAX_COMPILED_GRAPHS && !compiled.contains_key(&(id, version)) {
-        if let Some(victim) = compiled.keys().next().copied() {
-            compiled.remove(&victim);
-        }
+    if compiled.len() >= MAX_COMPILED_GRAPHS
+        && !compiled.contains_key(&(id, version))
+        && let Some(victim) = compiled.keys().next().copied()
+    {
+        compiled.remove(&victim);
     }
     let result = compiled.entry((id, version)).or_insert_with(|| {
         use std::hash::{Hash, Hasher};

@@ -24,11 +24,9 @@ impl RadiantGraphRegistry {
     /// Register a compiled graph snippet. `graph_hash` should be a content-hash
     /// of the graph's serialized form (provided by the external compiler).
     pub fn register(&mut self, graph_hash: u64, wgsl_snippet: String) {
-        if self.snippets.contains_key(&graph_hash) {
-            self.snippets.insert(graph_hash, wgsl_snippet);
+        if self.snippets.insert(graph_hash, wgsl_snippet).is_some() {
             return;
         }
-        self.snippets.insert(graph_hash, wgsl_snippet);
         self.insertion_order.push_back(graph_hash);
         while self.snippets.len() > MAX_GRAPH_SNIPPETS {
             if let Some(oldest) = self.insertion_order.pop_front() {

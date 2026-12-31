@@ -81,6 +81,7 @@ fn texture_demand_record_tile(word: u32) {}
 var<private> texture_demand_live: bool = true;";
     const NO_GUARD: &str =
         "fn texture_feedback_visible(position: vec4<f32>) -> bool { return true; }
+fn texture_feedback_texel(position: vec4<f32>) -> vec2<i32> { return vec2<i32>(position.xy); }
 fn texture_feedback_begin(position: vec4<f32>) {}";
     // The directives a shading pass drops: the declarations of what only a recording
     // pass binds.

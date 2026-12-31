@@ -3,11 +3,12 @@
 use gpui::prelude::*;
 use gpui::*;
 use rust_i18n::t;
+use ui::input::{InputState, TextInput};
 use ui::{
     dock::{Panel, PanelEvent, PanelState},
     h_flex,
     scroll::Scrollbar,
-    v_flex, v_virtual_list, ActiveTheme,
+    v_flex, v_virtual_list, ActiveTheme, Sizable as _,
 };
 
 use super::panel::ShaderEditorPanel;
@@ -320,9 +321,14 @@ impl ShaderEditorPanel {
             )
     }
 
-    /// The graph index: every node, in id order. A click selects the node and
-    /// brings it into view.
-    pub fn render_find_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The graph index: the nodes whose titles contain the text of `search`,
+    /// by title. A click selects the node and brings it into view.
+    pub fn render_find_panel(
+        &self,
+        search: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let wanted = search.read(cx).value().trim().to_lowercase();
         let (node_count, comment_count, nodes, selected_nodes) = {
             let canvas = self.canvas.read(cx);
             let graph = canvas.graph();
@@ -336,6 +342,7 @@ impl ShaderEditorPanel {
                         (n.position.x, n.position.y),
                     )
                 })
+                .filter(|(_, title, _)| title.to_lowercase().contains(&wanted))
                 .collect();
             nodes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             (
@@ -385,6 +392,7 @@ impl ShaderEditorPanel {
                             ),
                     ),
             )
+            .child(TextInput::new(search).small().cleanable())
             .child(
                 div()
                     .text_xs()
@@ -406,7 +414,11 @@ impl ShaderEditorPanel {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t!("ShaderEditor.Find.Empty").to_string()),
+                                .child(if node_count == 0 {
+                                    t!("ShaderEditor.Find.Empty").to_string()
+                                } else {
+                                    t!("ShaderEditor.Find.NoMatch").to_string()
+                                }),
                         )
                     })
                     .when(!nodes.is_empty(), |this| {
@@ -531,6 +543,9 @@ impl Render for ShaderEditorPanel {
             }))
             .on_action(cx.listener(|panel, _: &ReloadShaderFromDisk, window, cx| {
                 panel.request_reload(window, cx);
+            }))
+            .on_action(cx.listener(|panel, _: &FindInGraph, window, cx| {
+                panel.show_find(window, cx);
             }))
             .on_action(cx.listener(|panel, _: &AddGraphComment, _window, cx| {
                 panel.add_comment(cx);

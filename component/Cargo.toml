@@ -20,7 +20,7 @@ tracing = { workspace = true }
 # preview textures.
 image = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 engine_state = { workspace = true }
 # Texture references in graphs resolve through the project's file index.
 engine_fs = { workspace = true }
@@ -47,7 +47,7 @@ pulsar_scenedb = { workspace = true }
 # `graphy` node metadata).
 psgc = { workspace = true }
 graphy = { workspace = true }
-wgsl_std = { path = "../../../../crates/third-party/psgc/crates/wgsl_std" }
+wgsl_std = { workspace = true }
 linkme = { workspace = true }
 serde_json = { workspace = true }
 
