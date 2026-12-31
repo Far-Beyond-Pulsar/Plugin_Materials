@@ -17,8 +17,8 @@ rust-i18n = { workspace = true }
 editor_task_queue = { workspace = true }
 graphy-blueprint = { workspace = true }
 # The shared graph canvas: layout, drawing, hit-testing, input and the profile API.
-graphy-render = { path = "../../../../crates/third-party/graphy/crates/graphy-render" }
-graphy-gpui = { path = "../../../../crates/third-party/graphy/crates/graphy-gpui", features = ["gpui"] }
+graphy-render = { workspace = true }
+graphy-gpui = { workspace = true, features = ["gpui"] }
 graphy = { workspace = true }
 profiling = { workspace = true }
 gpui-ce = { workspace = true }
@@ -42,21 +42,17 @@ helio_component = { workspace = true }
 # A texture slot's UV transform (`TextureTransform`), which the import
 # companion writes into the graphs it builds.
 helio-mats = { workspace = true }
-wgsl_std = { path = "../../../../crates/third-party/psgc/crates/wgsl_std" }
 
 uuid = { workspace = true }
 smol = { workspace = true }
-log = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true, features = ["tiff"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-futures = { workspace = true }
 anyhow = { workspace = true }
 wgpu = { workspace = true }
-naga = { version = "31", features = ["wgsl-in"] }
-parking_lot = { workspace = true }
+naga = { workspace = true, features = ["wgsl-in"] }
 bytemuck = { workspace = true }
 tool_registry = { workspace = true }
 tool_registry_macros = { workspace = true }
