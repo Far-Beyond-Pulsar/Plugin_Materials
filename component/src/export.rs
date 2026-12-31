@@ -67,7 +67,7 @@ impl Exporter for PngExporter {
             image::load_from_memory_with_format(&bytes, image::ImageFormat::Tga)
                 .map_err(|error| error.to_string())?
         } else {
-            helio_component::image_files::decode(&bytes)?
+            helio_textures::image_files::decode(&bytes)?
         };
         Ok(Exported {
             bytes: encode_png(&image)?,
