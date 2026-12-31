@@ -60,7 +60,7 @@ meshes_plugin = { workspace = true }
 asset_import = { workspace = true }
 pulsar_world_registry = { workspace = true }
 psgc = { workspace = true }
-pollster = "=0.4.0"
+pollster = { workspace = true }
 bytemuck = { workspace = true }
 image = { workspace = true }
 serde_json = { workspace = true }
