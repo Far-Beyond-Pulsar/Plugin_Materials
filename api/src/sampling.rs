@@ -130,7 +130,7 @@ impl SceneSampling {
         let defaults = Self::default();
         let trilinear = filter
             .and_then(Filter::parse)
-            .map_or(true, |filter| filter == Filter::Trilinear);
+            .is_none_or(|filter| filter == Filter::Trilinear);
         let clamp = |value: i64| value.clamp(1, i64::from(MAX_ANISOTROPY)) as u32;
         Self {
             method: if trilinear {
@@ -151,7 +151,7 @@ impl SceneSampling {
         self.anisotropic_demand = enabled
             && filter
                 .and_then(Filter::parse)
-                .map_or(true, |filter| filter == Filter::Trilinear);
+                .is_none_or(|filter| filter == Filter::Trilinear);
         self
     }
 
