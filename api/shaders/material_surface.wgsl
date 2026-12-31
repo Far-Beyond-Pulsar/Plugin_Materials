@@ -176,6 +176,23 @@ var<private> material_graph_normal_spread: f32 = 1.0;
 // weight by it after the surface is evaluated.
 var<private> material_graph_transmission: f32 = 1.0;
 var<private> material_instance_key: u32 = 0u;
+// The mesh's vertex colour at the point (linear, with alpha), which a drawer
+// whose meshes have one sets before it evaluates the material; white anywhere
+// else. A graph's `vertex_color` node reads it, and so does a material with
+// `MATERIAL_FLAG_VERTEX_COLOR`.
+var<private> material_vertex_color: vec4<f32> = vec4<f32>(1.0);
+
+// What the vertex colour multiplies `material`'s base colour by. Its alpha
+// counts only where the surface is blended: an opaque one has no use for it,
+// and a cut-out is cut by its texture alone, as every pass that cuts it out
+// without its vertices (shadows, rays) does.
+fn material_vertex_tint(material: GpuMaterial) -> vec4<f32> {
+    if (material.flags & MATERIAL_FLAG_VERTEX_COLOR) == 0u {
+        return vec4<f32>(1.0);
+    }
+    let blended = (material.flags & MATERIAL_FLAG_ALPHA_BLEND) != 0u;
+    return vec4<f32>(material_vertex_color.rgb, select(1.0, material_vertex_color.a, blended));
+}
 
 // A graph `normal_map` node's decode (PSGC's `pn_normal_map` is replaced by
 // this one when the graph is adapted: that one built its frame from screen
@@ -304,7 +321,7 @@ override MATERIAL_SURFACE_DIFFUSE: bool = false;
 fn default_pbr_surface(material: GpuMaterial, material_tex: MaterialTextureData, input: MaterialInput) -> SurfaceData {
     let uv = input.tex_coords;
     let base_sample = sample_texture(material_tex.base_color, uv, vec4<f32>(1.0));
-    let albedo = material.base_color * base_sample;
+    let albedo = material.base_color * base_sample * material_vertex_tint(material);
     let alpha = albedo.a;
 
     let N_geom = normalize(input.world_normal);

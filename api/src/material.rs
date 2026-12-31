@@ -462,6 +462,12 @@ pub const FLAG_EMITS: u32 = 1 << 11;
 /// hits still show the glow. WGSL: `material_emission_lights`.
 pub const FLAG_GLOW_ONLY: u32 = 1 << 14;
 
+/// The base colour is multiplied by the vertex colour of the mesh it is drawn
+/// on (glTF's `COLOR_0`), and by its alpha where the surface is blended. A
+/// graph material reads the colour itself (its `vertex_color` node) and does
+/// not look at this.
+pub const FLAG_VERTEX_COLOR: u32 = 1 << 15;
+
 /// The emission flags of a material row: `glows` whether it may emit,
 /// `lights_scene` whether that emission lights other surfaces.
 pub const fn emission_flags(glows: bool, lights_scene: bool) -> u32 {
