@@ -51,6 +51,8 @@ pub mod templates;
 #[cfg(feature = "gpu")]
 pub mod texture;
 #[cfg(feature = "gpu")]
+pub mod texture_group;
+#[cfg(feature = "gpu")]
 pub mod vg_alpha;
 
 #[cfg(feature = "gpu")]
@@ -103,6 +105,8 @@ pub use texture::{
     MaterialTextureData, MaterialTextureSlot, TextureSamplerDesc, TextureTransform, TextureUpload,
     MATERIAL_GRAPH_TEXTURES, MATERIAL_TEXTURE_DATA,
 };
+#[cfg(feature = "gpu")]
+pub use texture_group::SceneTextureGroup;
 
 /// The material templates surfaces compile from (a renderer config's
 /// `features`): the one registry every drawer shades a material with (the
