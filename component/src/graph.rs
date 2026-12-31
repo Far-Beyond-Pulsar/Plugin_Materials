@@ -768,8 +768,8 @@ pub fn texture_path(asset: &str, project_root: Option<&std::path::Path>) -> std:
     let Some(root) = project_root else {
         return std::path::PathBuf::from(asset);
     };
-    if let Some(reference) = pulsar_reflection::TextureRef::parse(asset) {
-        if let Some(path) = engine_fs::open_project_file_index(root)
+    if let Some(reference) = pulsar_reflection::TextureRef::parse(asset)
+        && let Some(path) = engine_fs::open_project_file_index(root)
             .ok()
             .flatten()
             .and_then(|index| {
@@ -778,13 +778,12 @@ pub fn texture_path(asset: &str, project_root: Option<&std::path::Path>) -> std:
                     .ok()
                     .flatten()
             })
-        {
-            return if path.is_relative() {
-                root.join(path)
-            } else {
-                path
-            };
-        }
+    {
+        return if path.is_relative() {
+            root.join(path)
+        } else {
+            path
+        };
     }
     let path = std::path::Path::new(asset);
     if path.is_relative() {

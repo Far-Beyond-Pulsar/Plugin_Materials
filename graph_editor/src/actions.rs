@@ -11,5 +11,7 @@ actions!(
         ReloadShaderFromDisk,
         /// Add a comment box at the centre of the graph.
         AddGraphComment,
+        /// Search the nodes of the graph (Ctrl+F).
+        FindInGraph,
     ]
 );

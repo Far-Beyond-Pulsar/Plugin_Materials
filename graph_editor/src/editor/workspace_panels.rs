@@ -7,6 +7,7 @@ use gpui::*;
 use rust_i18n::t;
 use ui::{
     dock::{Panel, PanelEvent},
+    input::InputState,
     ActiveTheme,
 };
 
@@ -77,16 +78,36 @@ dock_panel_boilerplate!(CompilerPanel, "compiler", "ShaderEditor.Panel.Compiler"
 /// Find Panel: the index of the graph's nodes.
 pub struct FindPanel {
     editor: WeakEntity<ShaderEditorPanel>,
+    search: Entity<InputState>,
     focus_handle: FocusHandle,
 }
 
 impl FindPanel {
-    pub fn new(editor: WeakEntity<ShaderEditorPanel>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        editor: WeakEntity<ShaderEditorPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         follow(&editor, cx);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("ShaderEditor.Find.Search").to_string())
+        });
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         Self {
             editor,
+            search,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.focus(window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn search(&self) -> &Entity<InputState> {
+        &self.search
     }
 }
 
@@ -95,7 +116,7 @@ impl Render for FindPanel {
         if let Some(editor) = self.editor.upgrade() {
             div()
                 .size_full()
-                .child(editor.update(cx, |editor, cx| editor.render_find_panel(cx)))
+                .child(editor.update(cx, |editor, cx| editor.render_find_panel(&self.search, cx)))
         } else {
             div().child(t!("ShaderEditor.EditorUnavailable").to_string())
         }
