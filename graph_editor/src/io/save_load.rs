@@ -16,7 +16,6 @@ use graphy_blueprint::GraphViewState;
 use graphy_render::Vec2;
 use rust_i18n::t;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use ui::confirm::Confirmation;
 use ui_common::document_io;
 
@@ -54,14 +53,6 @@ fn document_of(asset: &ShaderAsset) -> Option<serde_json::Value> {
     serde_json::to_value((&asset.main_graph, &asset.shader_metadata)).ok()
 }
 
-/// Tell whoever waits for a save, if anyone does, how it ended.
-fn tell(report: Option<Sender<SaveOutcome>>, outcome: SaveOutcome) {
-    if let Some(report) = report {
-        // One who stopped waiting is not an error.
-        let _ = report.send(outcome);
-    }
-}
-
 /// Where the graph file of a material is: the material folder holds
 /// `shader_graph_save.json`.
 pub fn resolve_shader_path(path: &Path) -> PathBuf {
@@ -89,67 +80,80 @@ impl ShaderEditorPanel {
 
     /// Save the material to its file path, off the UI thread. It stays unsaved
     /// until the file has it.
-    pub fn plugin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_then(window, cx, None);
+    pub fn plugin_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // How it went is in the compiler's status line.
+        drop(self.save_then(false, cx));
     }
 
-    /// [`Self::plugin_save`] for a caller that wants to know how it ends.
-    pub(crate) fn save_and_report(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> SaveWait {
+    /// [`Self::plugin_save`] for a caller outside the UI thread that wants to
+    /// know how it ends.
+    pub(crate) fn save_and_report(&mut self, cx: &mut Context<Self>) -> SaveWait {
         let (report, outcome) = std::sync::mpsc::channel();
-        self.save_then(window, cx, Some(report));
+        let saving = self.save_then(false, cx);
+        cx.spawn(async move |panel, cx| {
+            let ended: SaveOutcome = match saving.await {
+                Ok(()) => panel
+                    .read_with(cx, |panel, _| Saved {
+                        unsaved_changes: panel.is_dirty(),
+                    })
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            // One who stopped waiting is not an error.
+            let _ = report.send(ended);
+        })
+        .detach();
         outcome
     }
 
-    fn save_then(
+    /// With `keep_theirs`, a file someone else wrote since it was read is not
+    /// replaced.
+    pub(crate) fn save_then(
         &mut self,
-        window: &mut Window,
+        keep_theirs: bool,
         cx: &mut Context<Self>,
-        report: Option<Sender<SaveOutcome>>,
-    ) {
+    ) -> Task<Result<(), String>> {
         // What the canvas holds now is not the file's.
         if self.is_reading() {
-            tell(report, Err("the material is still being read".to_string()));
-            return;
+            return Task::ready(Err("the material is still being read".to_owned()));
         }
         let Some(path) = self.get_graph_file_path() else {
             tracing::warn!("plugin_save: no save path set - cannot save shader");
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message = t!("ShaderEditor.Save.NoPath").to_string();
             cx.notify();
-            tell(report, Err(self.compilation_status.message.clone()));
-            return;
+            return Task::ready(Err(self.compilation_status.message.clone()));
         };
         if let Some(error) = &self.load_error {
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message =
                 t!("ShaderEditor.Save.Blocked", error = error).to_string();
             cx.notify();
-            tell(report, Err(self.compilation_status.message.clone()));
-            return;
+            return Task::ready(Err(self.compilation_status.message.clone()));
         }
         let asset = self.to_shader_asset(cx);
         let written = document_of(&asset);
         let content = match encode(&asset) {
             Ok(content) => content,
             Err(error) => {
-                tell(report, Err(error.clone()));
-                self.save_failed(error, cx);
-                return;
+                self.save_failed(error.clone(), cx);
+                return Task::ready(Err(error));
             }
         };
-        document_io::write_in(
-            window,
+        let seen = self.seen.clone();
+        document_io::write_then(
             cx,
             resolve_shader_path(&path),
             move |path| {
+                if keep_theirs {
+                    seen.check(path, content.as_bytes())?;
+                }
                 engine_fs::virtual_fs::save_file(path, content.as_bytes())
-                    .map_err(|error| format!("Failed to write file: {error}"))
+                    .map_err(|error| format!("Failed to write file: {error}"))?;
+                seen.note(content.as_bytes());
+                Ok(())
             },
-            move |panel, result, _window, cx| match result {
+            move |panel, result, cx| match result {
                 Ok(()) => {
                     // An edit or undo made meanwhile is not in the file.
                     if document_of(&panel.to_shader_asset(cx)) == written {
@@ -159,19 +163,10 @@ impl ShaderEditorPanel {
                         panel.remote_dirty = true;
                     }
                     cx.notify();
-                    tell(
-                        report,
-                        Ok(Saved {
-                            unsaved_changes: panel.is_dirty(),
-                        }),
-                    );
                 }
-                Err(error) => {
-                    tell(report, Err(error.clone()));
-                    panel.save_failed(error, cx);
-                }
+                Err(error) => panel.save_failed(error.clone(), cx),
             },
-        );
+        )
     }
 
     fn save_failed(&mut self, error: String, cx: &mut Context<Self>) {
@@ -209,11 +204,15 @@ impl ShaderEditorPanel {
         if self.is_reading() {
             return;
         }
+        let seen = self.seen.clone();
         self.reloading = Some(document_io::read_in(
             window,
             cx,
             &path,
-            Self::parse_asset_from_path,
+            move |path| {
+                seen.note_file(path);
+                Self::parse_asset_from_path(path)
+            },
             |panel, parsed, window, cx| {
                 panel.reloading = None;
                 let applied = parsed

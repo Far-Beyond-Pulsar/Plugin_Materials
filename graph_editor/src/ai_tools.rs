@@ -1592,9 +1592,9 @@ mod tests {
 
         // An edit made while the file is being written is not in it.
         let saving = window
-            .update(cx, |_, window, cx| {
+            .update(cx, |_, _, cx| {
                 panel.update(cx, |panel, cx| {
-                    let saving = panel.save_and_report(window, cx);
+                    let saving = panel.save_and_report(cx);
                     panel.canvas.update(cx, |canvas, cx| {
                         let mut after = canvas.graph().clone();
                         for node in after.nodes.values_mut() {
