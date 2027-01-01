@@ -25,12 +25,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use helio_component::asset_component::asset_source;
-use helio_component::cooked_texture::TextureUse;
-use helio_component::texture_assets::LoadedTexture;
 use helio_mats::asset::{
     MaterialAsset, MaterialInputs, MaterialPayload, ResolvedMaterial, SHADER_GRAPH_FILE,
     StillSurface, SurfaceMaterialDocument, SurfaceValues,
 };
+use helio_textures::cooked_texture::TextureUse;
+use helio_textures::texture_assets::LoadedTexture;
 use pulsar_scenedb::{AssetDependency, AssetId, AssetPayload};
 
 /// A loaded material.
@@ -575,16 +575,16 @@ fn load_graph(source: &str, bytes: &[u8]) -> Result<MaterialSource, String> {
         .into_iter()
         // A live texture (`live:<name>`) is no file: it needs no asset, only
         // its slot when the material is resolved in a scene.
-        .filter(|asset| helio_component::live_textures::name_of(asset).is_none())
+        .filter(|asset| helio_textures::live_textures::name_of(asset).is_none())
         .map(|asset| {
             let path = crate::graph::texture_path(&asset, root.as_deref());
-            let texture_source = helio_component::texture_assets::texture_source_for_file(&path);
-            let id = helio_component::texture_assets::needed_texture(
+            let texture_source = helio_textures::texture_assets::texture_source_for_file(&path);
+            let id = helio_textures::texture_assets::needed_texture(
                 &texture_source,
                 texture_use(&uses, &asset),
             );
             // Named in the Problems entry should the file not read.
-            helio_component::texture_failures::note_user(&texture_source, source);
+            helio_textures::texture_failures::note_user(&texture_source, source);
             (asset, id)
         })
         .collect();
@@ -669,7 +669,7 @@ fn compiled_graph(
     let uses = crate::graph::texture_uses(&graph.graph);
     // A material with several images the store does not hold yet cooks them
     // side by side on the loader threads, not one after another here.
-    helio_component::texture_assets::prefetch_missing(
+    helio_textures::texture_assets::prefetch_missing(
         graph.textures.iter().map(|texture| {
             (
                 texture.id,
@@ -682,7 +682,7 @@ fn compiled_graph(
     );
     for texture in &graph.textures {
         let asset = &texture.asset;
-        let slot = helio_component::texture_assets::resident_slot_staged(
+        let slot = helio_textures::texture_assets::resident_slot_staged(
             texture.id,
             texture.version,
             &texture.image,
@@ -698,8 +698,8 @@ fn compiled_graph(
     }
     // What something renders while the game runs.
     for (asset, slot) in &mut bound {
-        if let Some(name) = helio_component::live_textures::name_of(asset) {
-            *slot = helio_component::live_textures::request(mirror, name)
+        if let Some(name) = helio_textures::live_textures::name_of(asset) {
+            *slot = helio_textures::live_textures::request(mirror, name)
                 .ok_or_else(|| format!("texture '{asset}' has no slot in the scene"))?
                 .handle;
         }

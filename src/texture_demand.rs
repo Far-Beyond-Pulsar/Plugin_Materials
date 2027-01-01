@@ -258,7 +258,7 @@ impl SceneDerivation for TextureDemand {
         let tiles = tile_region(
             &demand,
             self.live.port.tile_words(),
-            helio_component::texture_tiles::table_words_in_use(&self.mirror),
+            helio_textures::texture_tiles::table_words_in_use(&self.mirror),
         );
         let recorded = self
             .live

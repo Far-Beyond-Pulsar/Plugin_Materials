@@ -42,6 +42,7 @@ engine_state = { workspace = true }
 # The scene derivation's buffers (`texture_demand`) and the demand test's device.
 wgpu = { workspace = true }
 helio_component = { workspace = true }
+helio_textures = { workspace = true }
 plugin_editor_api = { workspace = true }
 # The exporter and surface reader registrations.
 asset_export = { workspace = true }

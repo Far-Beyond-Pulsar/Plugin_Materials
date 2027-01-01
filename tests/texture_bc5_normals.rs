@@ -17,7 +17,7 @@
 
 use std::sync::Mutex;
 
-use helio_component::cooked_texture::{CookFormat, TextureUse, cook_as};
+use helio_textures::cooked_texture::{CookFormat, TextureUse, cook_as};
 use materials_plugin as _;
 use pulsar_scenedb::gpu::TextureStore;
 use pulsar_scenedb::gpu::texture_entry::{MODE_NORMAL_RG, MODE_PLAIN};

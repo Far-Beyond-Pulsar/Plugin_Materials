@@ -24,8 +24,8 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use helio_component::cooked_texture::{CookFormat, CookedTexture, TextureUse, cook_as};
-use helio_component::texture_tiles::{MemorySource, TileDevice, TiledId, TiledKey};
+use helio_textures::cooked_texture::{CookFormat, CookedTexture, TextureUse, cook_as};
+use helio_textures::texture_tiles::{MemorySource, TileDevice, TiledId, TiledKey};
 use materials_plugin as _;
 use pulsar_scenedb::AssetId;
 use pulsar_scenedb::gpu::texture_entry::MODE_TILED;
