@@ -672,22 +672,22 @@ mod material_binding_tests {
 
     #[test]
     fn expanded_binding_count_is_bounded_by_the_bind_group() {
-        // 22 bindings: two of the reader's, the sampler, the entry buffer, the graph lists
-        // and 17 textures; the device's two samplers do not bound it.
+        // 20 bindings: two of the reader's, the sampler, the entry buffer, the graph lists
+        // and 15 textures; the device's two samplers do not bound it.
         let config =
-            MaterialBindingConfig::from_capabilities(wgpu::Features::empty(), limits(64, 2, 22));
+            MaterialBindingConfig::from_capabilities(wgpu::Features::empty(), limits(64, 2, 20));
         assert_eq!(config.mode, MaterialBindingMode::Expanded);
-        assert_eq!(config.max_textures, 17);
+        assert_eq!(config.max_textures, 15);
 
         let mut entries = Vec::new();
         config.append_layout_entries(&mut entries, 2, wgpu::ShaderStages::FRAGMENT);
-        assert_eq!(entries.len(), 20);
+        assert_eq!(entries.len(), 18);
         assert_eq!(entries.len() as u32, config.binding_count());
         assert_eq!(entries.first().map(|entry| entry.binding), Some(2));
         assert!(matches!(entries[0].ty, wgpu::BindingType::Sampler(_)));
         // The entry buffer and the graph lists are the last of the table's bindings.
-        assert_eq!(config.entries_binding(2), 20);
-        assert_eq!(entries.last().map(|entry| entry.binding), Some(21));
+        assert_eq!(config.entries_binding(2), 18);
+        assert_eq!(entries.last().map(|entry| entry.binding), Some(19));
         assert_eq!(
             entries.last().map(|entry| entry.binding),
             Some(config.graph_textures_binding(2))
