@@ -638,7 +638,7 @@ fn counts(graph: &GraphDescription) -> Value {
 /// Save the open material to its folder, like the editor's Save button, and
 /// wait for the result. `saved` is true only if the file holds what the editor
 /// holds; otherwise `message` says why, or the call fails with the reason.
-#[tool(category = "material_graph")]
+#[tool(category = "material_graph", effect = "destructive")]
 pub fn material_graph_save() -> Result<Value> {
     let (key, route) = open_editor()?;
     let saving = ask(&route, |canvas| canvas.save())?;
@@ -677,7 +677,7 @@ pub fn material_graph_save() -> Result<Value> {
 }
 
 /// Summarize graph-wide structure and counts.
-#[tool(category = "material_graph")]
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_query_graph() -> Result<Value> {
     with_session(|session| {
         Ok(json!({
@@ -691,7 +691,13 @@ pub fn material_graph_query_graph() -> Result<Value> {
 }
 
 /// List nodes with optional filtering and pagination.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `query` - Text to look for in a node's id, title, definition id or properties. Omit for all.
+/// * `definition_id` - Only nodes with this definition id.
+/// * `offset` - Matches to skip, for paging (default 0).
+/// * `limit` - Most nodes to return (default 200, at most 1000).
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_list_nodes(
     query: Option<String>,
     definition_id: Option<String>,
@@ -750,7 +756,10 @@ pub fn material_graph_list_nodes(
 }
 
 /// Get one node by id.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `id` - Id of the node.
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_get_node(id: String) -> Result<Value> {
     with_session(|session| {
         let node = session.graph.nodes.get(&id);
@@ -763,7 +772,13 @@ pub fn material_graph_get_node(id: String) -> Result<Value> {
 }
 
 /// Add a node from node definitions to the current graph.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `definition_id` - Definition id of the node to add.
+/// * `x` - Horizontal position on the graph.
+/// * `y` - Vertical position on the graph.
+/// * `properties` - JSON object of property names and values to set on the new node.
+#[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_node(
     definition_id: String,
     x: f64,
@@ -796,7 +811,14 @@ pub fn material_graph_add_node(
 }
 
 /// Update node position/properties.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `id` - Id of the node.
+/// * `x` - New horizontal position. Omit to keep it.
+/// * `y` - New vertical position. Omit to keep it.
+/// * `properties_merge` - JSON object of property names and values to set on the node.
+/// * `replace_properties` - True to drop the node's other properties when `properties_merge` is given (default false).
+#[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_update_node(
     id: String,
     x: Option<f64>,
@@ -844,7 +866,10 @@ pub fn material_graph_update_node(
 }
 
 /// Remove a node and all attached connections.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `id` - Id of the node.
+#[tool(category = "material_graph", effect = "destructive")]
 pub fn material_graph_remove_node(id: String) -> Result<Value> {
     with_session_mut(|session| {
         let before_connections = session.graph.connections.len();
@@ -869,7 +894,7 @@ pub fn material_graph_remove_node(id: String) -> Result<Value> {
 }
 
 /// List comments and their contained node counts.
-#[tool(category = "material_graph")]
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_list_comments() -> Result<Value> {
     with_session(|session| {
         let items = session
@@ -893,7 +918,10 @@ pub fn material_graph_list_comments() -> Result<Value> {
 }
 
 /// List node details contained by a comment box.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `comment_id` - Id of the comment box.
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_nodes_in_comment(comment_id: String) -> Result<Value> {
     with_session(|session| {
         let comment = session
@@ -919,7 +947,14 @@ pub fn material_graph_nodes_in_comment(comment_id: String) -> Result<Value> {
 }
 
 /// Add a new comment box.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `text` - Text of the comment.
+/// * `x` - Horizontal position on the graph.
+/// * `y` - Vertical position on the graph.
+/// * `width` - Width of the box (default 300).
+/// * `height` - Height of the box (default 200).
+#[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_comment(
     text: String,
     x: f64,
@@ -947,7 +982,10 @@ pub fn material_graph_add_comment(
 }
 
 /// Remove a comment box.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `comment_id` - Id of the comment box.
+#[tool(category = "material_graph", effect = "destructive")]
 pub fn material_graph_remove_comment(comment_id: String) -> Result<Value> {
     with_session_mut(|session| {
         let before = session.graph.comments.len();
@@ -966,7 +1004,10 @@ pub fn material_graph_remove_comment(comment_id: String) -> Result<Value> {
 }
 
 /// List connections with optional node filter.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `node_id` - Only the connections of this node. Omit for all.
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_list_connections(node_id: Option<String>) -> Result<Value> {
     with_session(|session| {
         let items = session
@@ -988,7 +1029,14 @@ pub fn material_graph_list_connections(node_id: Option<String>) -> Result<Value>
 }
 
 /// Add a connection between two node pins.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `source_node` - Id of the node the connection starts at.
+/// * `source_pin` - Id of the output pin on the source node.
+/// * `target_node` - Id of the node the connection ends at.
+/// * `target_pin` - Id of the input pin on the target node.
+/// * `connection_type` - `data` (the default) or `execution`.
+#[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_connection(
     source_node: String,
     source_pin: String,
@@ -1041,7 +1089,10 @@ pub fn material_graph_add_connection(
 }
 
 /// Remove a connection by id.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `connection_id` - Id of the connection.
+#[tool(category = "material_graph", effect = "destructive")]
 pub fn material_graph_remove_connection(connection_id: String) -> Result<Value> {
     with_session_mut(|session| {
         let before = session.graph.connections.len();
@@ -1063,7 +1114,11 @@ pub fn material_graph_remove_connection(connection_id: String) -> Result<Value> 
 }
 
 /// Extract a partial subgraph view by node ids.
-#[tool(category = "material_graph")]
+///
+/// # Arguments
+/// * `node_ids` - Ids of the nodes to include.
+/// * `include_comments` - Whether to include comment boxes that hold any of the nodes (default true).
+#[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_get_subgraph(
     node_ids: Vec<String>,
     include_comments: Option<bool>,
@@ -1126,6 +1181,9 @@ pub fn ai_tools() -> Vec<AiToolDefinition> {
             );
             if let Some(category) = definition.category {
                 out = out.with_category(category);
+            }
+            if let Some(effect) = definition.effect {
+                out = out.with_effect(effect);
             }
             out
         })
