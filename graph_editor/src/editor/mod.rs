@@ -7,6 +7,7 @@ pub mod canvas_view;
 pub mod panel;
 pub mod panel_render;
 mod sharing;
+mod undo_ops;
 pub mod toolbar;
 pub mod workspace;
 pub mod workspace_panels;

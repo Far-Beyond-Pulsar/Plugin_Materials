@@ -74,6 +74,7 @@ impl SharedModel for ShaderEditorPanel {
             self.replace_graph_from_peer(&old, new, window, cx);
         }
         self.remote_dirty = true;
+        self.peer_changes += 1;
         cx.notify();
     }
 }
@@ -99,10 +100,47 @@ impl ShaderEditorPanel {
             (selection.nodes.clone(), ids)
         };
 
-        // Inputs showing a value someone else changed. A focused one too, so
-        // that leaving it does not write the old text back.
+        self.follow_graph_change(old, &new, window, cx);
+
+        let comments: Vec<usize> = new
+            .comments
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| comment_ids.contains(&c.id))
+            .map(|(i, _)| i)
+            .collect();
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.merge_graph(new, cx);
+            let nodes: Vec<String> = nodes
+                .into_iter()
+                .filter(|id| canvas.graph().nodes.contains_key(id))
+                .collect();
+            let selection = &mut canvas.controller_mut().selection;
+            selection.nodes.extend(nodes);
+            selection.comments.extend(comments);
+        });
+        if self
+            .inline_pin
+            .as_ref()
+            .is_some_and(|(node, _)| !self.canvas.read(cx).graph().nodes.contains_key(node))
+        {
+            self.inline_pin = None;
+        }
+    }
+
+    /// Brings what is typed into in step with a graph that changed under it,
+    /// from `old` to `new`, so that leaving a field does not write its old text
+    /// back: for others' edits, and for a step made by a tool.
+    pub(super) fn follow_graph_change(
+        &mut self,
+        old: &GraphDescription,
+        new: &GraphDescription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Inputs showing a value that changed, a focused one too.
         for (key, input) in &self.detail_inputs {
-            let (before, after) = (input_text(old, key), input_text(&new, key));
+            let (before, after) = (input_text(old, key), input_text(new, key));
             if let Some(after) = after.filter(|after| Some(after) != before.as_ref()) {
                 input.update(cx, |input, cx| input.set_value_silent(after, window, cx));
             }
@@ -130,31 +168,6 @@ impl ShaderEditorPanel {
                 }
                 None => self.editing_comment = None,
             }
-        }
-
-        let comments: Vec<usize> = new
-            .comments
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| comment_ids.contains(&c.id))
-            .map(|(i, _)| i)
-            .collect();
-        self.canvas.update(cx, |canvas, cx| {
-            canvas.merge_graph(new, cx);
-            let nodes: Vec<String> = nodes
-                .into_iter()
-                .filter(|id| canvas.graph().nodes.contains_key(id))
-                .collect();
-            let selection = &mut canvas.controller_mut().selection;
-            selection.nodes.extend(nodes);
-            selection.comments.extend(comments);
-        });
-        if self
-            .inline_pin
-            .as_ref()
-            .is_some_and(|(node, _)| !self.canvas.read(cx).graph().nodes.contains_key(node))
-        {
-            self.inline_pin = None;
         }
     }
 }

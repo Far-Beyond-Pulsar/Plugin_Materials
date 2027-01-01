@@ -241,6 +241,11 @@ impl MaterialGlass {
     /// The largest absorption coefficient kept (per metre); anything denser is
     /// opaque at a millimetre either way, and the row stores half floats.
     pub const MAX_ABSORPTION: f32 = 60_000.0;
+    /// The indices of refraction kept.
+    pub const MIN_IOR: f32 = 1.0;
+    pub const MAX_IOR: f32 = 4.0;
+    /// The thickest volume kept, in metres.
+    pub const MAX_THICKNESS: f32 = 60_000.0;
 
     /// The absorption of a volume that leaves `colour` of the light after
     /// `distance` metres (`KHR_materials_volume`'s attenuation colour and
@@ -276,8 +281,8 @@ impl MaterialGlass {
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
         Self {
             weight: finite(self.weight, 0.0).clamp(0.0, 1.0),
-            ior: finite(self.ior, 1.5).clamp(1.0, 4.0),
-            thickness: finite(self.thickness, 0.0).clamp(0.0, 60_000.0),
+            ior: finite(self.ior, 1.5).clamp(Self::MIN_IOR, Self::MAX_IOR),
+            thickness: finite(self.thickness, 0.0).clamp(0.0, Self::MAX_THICKNESS),
             absorption: self
                 .absorption
                 .map(|a| finite(a, 0.0).clamp(0.0, Self::MAX_ABSORPTION)),

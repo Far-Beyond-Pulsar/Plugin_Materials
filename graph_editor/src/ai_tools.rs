@@ -1,27 +1,35 @@
 use anyhow::{anyhow, Result};
 
 use graphy::core::GraphComment;
-use graphy::ConnectionType;
-use graphy::{Connection, GraphDescription, NodeInstance, PinInstance, Position};
+use graphy::{
+    Connection, GraphCommand, GraphDescription, NodeInstance, PinInstance, PinRef, Position,
+};
+use graphy_gpui::{apply_transaction, connect_commands, reroute_commands, GraphProfile as _};
 use plugin_editor_api::{AiToolDefinition, PluginError};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tool_registry::{PluginToolRegistry, ToolContext, ToolRegistry};
 use tool_registry_macros::tool;
 use tracing::debug;
 use ui_common::ui_call::Job;
 
-use crate::definitions::NodeDefinitions;
+use crate::definitions::{NodeCategory, NodeDefinition, NodeDefinitions};
+use crate::features::compilation::compiler::CompileWait;
+use crate::previews::PinPreviews;
+use crate::profile::ShaderProfile;
+use materials_component::graph::{OutputSettingKind, OUTPUT_SETTINGS};
 
 #[derive(Clone)]
 struct AiSession {
     file_key: PathBuf,
     graph: GraphDescription,
     dirty: bool,
+    /// The history's revision when the graph was read.
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -66,19 +74,23 @@ pub(crate) type SaveWait = mpsc::Receiver<SaveOutcome>;
 
 /// What is asked of the editor showing a material. Called on the UI thread.
 pub(crate) trait LiveCanvas {
-    /// The graph the canvas shows.
-    fn read(&mut self) -> Result<GraphDescription, String>;
+    /// The graph the canvas shows, whether the editor has unsaved changes, and
+    /// the revision of its history.
+    fn read(&mut self) -> Result<(GraphDescription, bool, u64), String>;
     /// Make the canvas's graph `after`, as one undo step, if the canvas still
-    /// shows `before`, the graph the edit was made on.
+    /// shows `before`, the graph the edit was made on. Answers the history's
+    /// revision after it, if it could still be read.
     fn apply(
         &mut self,
         before: &GraphDescription,
         after: GraphDescription,
-    ) -> Result<GraphDescription, String>;
+    ) -> Result<Option<u64>, String>;
     /// Take a sidedness saved outside the editor (`features::sidedness`).
     fn set_sidedness(&mut self, state: usize);
     /// Start the editor's own Save.
     fn save(&mut self) -> Result<SaveWait, String>;
+    /// Do what the editor's Compile button does.
+    fn compile(&mut self) -> Result<CompileWait, String>;
 }
 
 /// A request in the editor's queue. A call that gives up takes it back, so
@@ -86,11 +98,12 @@ pub(crate) trait LiveCanvas {
 pub(crate) type LiveJob = Job<Box<dyn LiveCanvas>>;
 
 /// How long a tool waits: for the editor to take and answer a request (or for
-/// the edit before it), and for a save to end.
+/// the edit before it), for a save to end and for a compile to end.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub editor: Duration,
     pub save: Duration,
+    pub compile: Duration,
 }
 
 thread_local! {
@@ -98,6 +111,7 @@ thread_local! {
         Cell::new(Limits {
             editor: Duration::from_secs(10),
             save: Duration::from_secs(60),
+            compile: Duration::from_secs(60),
         })
     };
 }
@@ -318,7 +332,7 @@ fn open_editor() -> Result<(PathBuf, smol::channel::Sender<LiveJob>)> {
 /// call is for, so it stays that one for the rest of the call.
 fn refresh_session() -> Result<PathBuf> {
     let (key, route) = open_editor()?;
-    let graph = ask(&route, |canvas| canvas.read())?;
+    let (graph, dirty, revision) = ask(&route, |canvas| canvas.read())?;
     if let Some(session) = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?
@@ -326,13 +340,19 @@ fn refresh_session() -> Result<PathBuf> {
         .get_mut(&key)
     {
         session.graph = graph;
+        session.dirty = dirty;
+        session.revision = revision;
     }
     Ok(key)
 }
 
 /// Put `after`, the session's graph as a tool just edited it from `before`, on
-/// the canvas. `Ok` means the editor applied it.
-fn publish_session(key: &Path, before: GraphDescription, after: GraphDescription) -> Result<()> {
+/// the canvas. `Ok` means the editor applied it, and holds the revision after.
+fn publish_session(
+    key: &Path,
+    before: GraphDescription,
+    after: GraphDescription,
+) -> Result<Option<u64>> {
     let route = editor_of(key).ok_or_else(|| {
         anyhow!(
             "The editor of {} closed: the edit was not applied.",
@@ -343,8 +363,7 @@ fn publish_session(key: &Path, before: GraphDescription, after: GraphDescription
         canvas
             .apply(&before, after)
             .map_err(|error| format!("Could not apply the edit: {error}"))
-    })?;
-    Ok(())
+    })
 }
 
 fn state() -> &'static Mutex<RuntimeState> {
@@ -378,6 +397,7 @@ pub(crate) fn upsert_session(key: PathBuf, graph: GraphDescription) {
                 file_key: key,
                 graph,
                 dirty: false,
+                revision: 0,
             },
         );
     }
@@ -477,7 +497,9 @@ fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
 /// takes this, so waiting for it under this lock cannot stop both.
 static EDITS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
+/// Make one edit of the material with `f`, whose answer gets the `revision`
+/// after it.
+fn with_session_mut(f: impl FnOnce(&mut AiSession) -> Result<Value>) -> Result<Value> {
     let _edit = EDITS.try_lock_for(limits().editor).ok_or_else(|| {
         anyhow!("Another edit of a material is still running. Nothing was changed; retry the call.")
     })?;
@@ -490,11 +512,13 @@ fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R>
         .get_mut(&key)
         .ok_or_else(|| anyhow!("Material graph is not open in editor: {}", key.display()))?;
     let before = session.graph.clone();
-    let result = f(session)?;
+    let mut result = f(session)?;
     // Taken here: a reading call may replace the session's graph at any time.
     let after = session.graph.clone();
     drop(guard);
-    publish_session(&key, before, after)?;
+    if let Some(revision) = publish_session(&key, before, after)? {
+        result["revision"] = json!(revision);
+    }
     Ok(result)
 }
 
@@ -556,9 +580,23 @@ fn comment_to_json(comment: &GraphComment) -> Value {
     })
 }
 
+/// A wire's id: the document's where it carries one, else its two ends (a wire
+/// made on the canvas carries none).
+fn edge_id(connection: &Connection) -> String {
+    connection.id.clone().unwrap_or_else(|| {
+        format!(
+            "{}.{}->{}.{}",
+            connection.source_node,
+            connection.source_pin,
+            connection.target_node,
+            connection.target_pin
+        )
+    })
+}
+
 fn connection_to_json(connection: &Connection) -> Value {
     json!({
-        "id": connection.id,
+        "id": edge_id(connection),
         "source_node": connection.source_node,
         "source_pin": connection.source_pin,
         "target_node": connection.target_node,
@@ -606,16 +644,9 @@ fn parse_properties(value: Option<Value>) -> Result<serde_json::Map<String, Valu
     }
 }
 
-fn parse_connection_type(kind: Option<String>) -> ConnectionType {
-    match kind
-        .unwrap_or_else(|| "data".to_string())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "execution" | "exec" => ConnectionType::Execution,
-        _ => ConnectionType::Data,
-    }
+/// The editor's profile, for the rules the canvas judges and builds edits by.
+fn shader_profile() -> ShaderProfile {
+    ShaderProfile::new(Arc::new(PinPreviews::new()))
 }
 
 fn tool_registry() -> &'static ToolRegistry {
@@ -676,7 +707,47 @@ pub fn material_graph_save() -> Result<Value> {
     }
 }
 
-/// Summarize graph-wide structure and counts.
+/// Compile the open material's graph, as the editor's Compile button (F7)
+/// does: it fills Compiler Output, updates the preview and lists an error in the
+/// Problems panel. Nothing is saved or changed in the graph. `compiled` is true
+/// on success; otherwise `error` is the compiler's whole text. `preview_error`
+/// is the preview's failure as it stood when the compile ended: the preview is
+/// built after this answer. While a compile is already running, this answers
+/// that one's result, which does not hold edits made since it began: call again
+/// for those.
+#[tool(category = "material_graph", effect = "read_only")]
+pub fn material_graph_compile() -> Result<Value> {
+    let (key, route) = open_editor()?;
+    let compiling = ask(&route, |canvas| canvas.compile())?;
+    let file = key.display().to_string();
+    match compiling.recv_timeout(limits().compile) {
+        Ok(compiled) => Ok(json!({
+            "ok": compiled.error.is_none(),
+            "compiled": compiled.error.is_none(),
+            "file": file,
+            "error": compiled.error,
+            "preview_error": compiled.preview_error,
+        })),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(json!({
+            "ok": false,
+            "compiled": false,
+            "still_compiling": true,
+            "file": file,
+            "message": format!(
+                "The compile had not ended after {:?}. It goes on: call material_graph_compile \
+                 again to wait for its result.",
+                limits().compile
+            ),
+        })),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "The material editor closed before the compile ended."
+        )),
+    }
+}
+
+/// Summarize graph-wide structure and counts. `revision` is the number that
+/// editor_undo and editor_redo are given to act on this state; each edit of the
+/// graph answers it too.
 #[tool(category = "material_graph", effect = "read_only")]
 pub fn material_graph_query_graph() -> Result<Value> {
     with_session(|session| {
@@ -685,6 +756,7 @@ pub fn material_graph_query_graph() -> Result<Value> {
             "apply_mode": "editor_state",
             "open_file": session.file_key.display().to_string(),
             "dirty": session.dirty,
+            "revision": session.revision,
             "counts": counts(&session.graph),
         }))
     })
@@ -771,40 +843,175 @@ pub fn material_graph_get_node(id: String) -> Result<Value> {
     })
 }
 
-/// Add a node from node definitions to the current graph.
+/// The values the output setting of `kind` takes.
+fn setting_values(kind: OutputSettingKind) -> Value {
+    match kind {
+        OutputSettingKind::Bool => json!({ "type": "bool" }),
+        OutputSettingKind::Number { min, max } => {
+            json!({ "type": "number", "min": min, "max": max })
+        }
+        OutputSettingKind::Color { max } => {
+            json!({ "type": "color", "format": "[r, g, b] or \"r g b\"", "min": 0.0, "max": max })
+        }
+        OutputSettingKind::Texture => json!({
+            "type": "texture",
+            "format": "a texture's project-relative path or asset id",
+        }),
+    }
+}
+
+/// One node of the catalogue: its pins and starting properties are those of a
+/// node placed from it.
+fn definition_to_json(category: &NodeCategory, definition: &NodeDefinition) -> Value {
+    let node = shader_profile().create_node(&definition.id, "preview", Position::new(0.0, 0.0));
+    let (inputs, outputs, properties) = node
+        .map(|node| (node.inputs, node.outputs, node.properties))
+        .unwrap_or_default();
+    let mut out = json!({
+        "definition_id": definition.id,
+        "name": definition.name,
+        "category": category.name,
+        "description": definition.description,
+        "inputs": inputs.iter().map(pin_to_json).collect::<Vec<_>>(),
+        "outputs": outputs.iter().map(pin_to_json).collect::<Vec<_>>(),
+        "properties": properties,
+    });
+    if definition.id == "fragment_output" {
+        out["settings"] = OUTPUT_SETTINGS
+            .iter()
+            .map(|setting| {
+                let mut value = setting_values(setting.kind);
+                value["property"] = json!(setting.name);
+                value["unset"] = json!(setting.unset);
+                value
+            })
+            .collect();
+    }
+    out
+}
+
+/// Search the material node catalogue for definition ids usable with
+/// material_graph_add_node. Every word of the query must appear in the id, name,
+/// category or description. Each node comes with its pins and starting
+/// properties, and fragment_output also with the settings that are properties
+/// and no pins. Needs no open material.
 ///
 /// # Arguments
-/// * `definition_id` - Definition id of the node to add.
+/// * `query` - Words to search for, e.g. "texture sample". Omit to list all.
+/// * `offset` - Matches to skip, for paging (default 0).
+/// * `limit` - Most results to return (default 40, at most 200).
+#[tool(category = "material_graph", effect = "read_only")]
+pub fn material_graph_search_node_definitions(
+    query: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Value> {
+    let words: Vec<String> = query
+        .unwrap_or_default()
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let offset = offset.unwrap_or(0).max(0) as usize;
+    let limit = limit.unwrap_or(40).clamp(1, 200) as usize;
+    let mut matched: Vec<_> = NodeDefinitions::load()
+        .categories
+        .iter()
+        .flat_map(|category| category.nodes.iter().map(move |node| (category, node)))
+        .filter(|(category, node)| {
+            let haystack = format!(
+                "{} {} {} {}",
+                node.id, node.name, category.name, node.description
+            )
+            .to_lowercase();
+            words.iter().all(|word| haystack.contains(word.as_str()))
+        })
+        .collect();
+    // The catalogue's categories are in no order; pages need one.
+    matched.sort_by(|(a_category, a), (b_category, b)| {
+        (&a_category.name, &a.id).cmp(&(&b_category.name, &b.id))
+    });
+    let items = matched
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(category, node)| definition_to_json(category, node))
+        .collect::<Vec<_>>();
+
+    Ok(json!({
+        "ok": true,
+        "total_matches": matched.len(),
+        "offset": offset,
+        "limit": limit,
+        "items": items,
+    }))
+}
+
+/// Add a node from node definitions to the current graph, as the node picker
+/// does. A `reroute` may be put onto a wire, as **Add reroute** does: the wire
+/// then runs through it, with the wire's type. One undo step.
+///
+/// # Arguments
+/// * `definition_id` - Definition id of the node to add, from material_graph_search_node_definitions.
 /// * `x` - Horizontal position on the graph.
 /// * `y` - Vertical position on the graph.
 /// * `properties` - JSON object of property names and values to set on the new node.
+/// * `connection_id` - Only for `reroute`: the wire to put it on, an id from material_graph_list_connections.
 #[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_node(
     definition_id: String,
     x: f64,
     y: f64,
     properties: Option<Value>,
+    connection_id: Option<String>,
 ) -> Result<Value> {
     with_session_mut(|session| {
-        let definitions = NodeDefinitions::load();
-        let definition = definitions
-            .get_node_definition(&definition_id)
-            .ok_or_else(|| anyhow!("Unknown node definition_id: {}", definition_id))?;
-
+        let profile = shader_profile();
         let id = uuid::Uuid::new_v4().to_string();
-        let mut node = crate::profile::node_from_definition(definition, &id, Position::new(x, y));
-        for (key, value) in parse_properties(properties)? {
+        let position = Position::new(x, y);
+        let node = profile
+            .create_node(&definition_id, &id, position)
+            .ok_or_else(|| anyhow!("Unknown node definition_id: {}", definition_id))?;
+        let commands = match connection_id {
+            None => vec![GraphCommand::AddNode(node)],
+            Some(wire_id) => {
+                if !node.is_reroute() {
+                    return Err(anyhow!(
+                        "Only a reroute can be put on a wire: add {definition_id} without \
+                         connection_id. Nothing was changed."
+                    ));
+                }
+                let wire = session
+                    .graph
+                    .connections
+                    .iter()
+                    .find(|c| edge_id(c) == wire_id)
+                    .ok_or_else(|| {
+                        anyhow!("Connection not found: {wire_id}. Nothing was changed.")
+                    })?;
+                reroute_commands(&profile, &session.graph, wire, &id, position).ok_or_else(
+                    || anyhow!("No reroute can be put on {wire_id}. Nothing was changed."),
+                )?
+            }
+        };
+        let properties = parse_properties(properties)?;
+        apply_transaction(&mut session.graph, &commands)
+            .map_err(|error| anyhow!("{error}. Nothing was changed."))?;
+        let node = session
+            .graph
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("The node was not added"))?;
+        for (key, value) in properties {
             node.properties.insert(key, value);
         }
-
-        session.graph.add_node(node.clone());
+        let node = node_to_json(node);
         update_comment_containment(&mut session.graph);
-        session.dirty = true;
 
         Ok(json!({
             "ok": true,
             "node_id": id,
-            "node": node_to_json(&node),
+            "node": node,
             "counts": counts(&session.graph),
         }))
     })
@@ -816,7 +1023,7 @@ pub fn material_graph_add_node(
 /// * `id` - Id of the node.
 /// * `x` - New horizontal position. Omit to keep it.
 /// * `y` - New vertical position. Omit to keep it.
-/// * `properties_merge` - JSON object of property names and values to set on the node.
+/// * `properties_merge` - JSON object of property names and values to set on the node. A `null` takes the property away.
 /// * `replace_properties` - True to drop the node's other properties when `properties_merge` is given (default false).
 #[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_update_node(
@@ -844,9 +1051,12 @@ pub fn material_graph_update_node(
             if let Some(props) = properties_merge {
                 let parsed = parse_properties(Some(props))?;
                 if replace_properties.unwrap_or(false) {
-                    node.properties = parsed.into_iter().collect();
-                } else {
-                    for (k, v) in parsed {
+                    node.properties.clear();
+                }
+                for (k, v) in parsed {
+                    if v.is_null() {
+                        node.properties.remove(&k);
+                    } else {
                         node.properties.insert(k, v);
                     }
                 }
@@ -856,7 +1066,6 @@ pub fn material_graph_update_node(
         };
 
         update_comment_containment(&mut session.graph);
-        session.dirty = true;
 
         Ok(json!({
             "ok": true,
@@ -879,10 +1088,6 @@ pub fn material_graph_remove_node(id: String) -> Result<Value> {
             .connections
             .retain(|c| c.source_node != id && c.target_node != id);
         update_comment_containment(&mut session.graph);
-
-        if removed {
-            session.dirty = true;
-        }
 
         Ok(json!({
             "ok": true,
@@ -974,7 +1179,6 @@ pub fn material_graph_add_comment(
         let id = comment.id.clone();
         session.graph.comments.push(comment);
         update_comment_containment(&mut session.graph);
-        session.dirty = true;
         let comment = session.graph.comments.last().expect("just pushed");
 
         Ok(json!({ "ok": true, "comment_id": id, "comment": comment_to_json(comment) }))
@@ -991,10 +1195,6 @@ pub fn material_graph_remove_comment(comment_id: String) -> Result<Value> {
         let before = session.graph.comments.len();
         session.graph.comments.retain(|c| c.id != comment_id);
         let removed = before != session.graph.comments.len();
-        if removed {
-            session.dirty = true;
-        }
-
         Ok(json!({
             "ok": true,
             "removed": removed,
@@ -1028,14 +1228,16 @@ pub fn material_graph_list_connections(node_id: Option<String>) -> Result<Value>
     })
 }
 
-/// Add a connection between two node pins.
+/// Connect an output pin to an input pin, as dragging a wire does: pins of
+/// types that do not fit are refused, and a wire that already feeds the input
+/// is replaced, which `replaced` names. One undo step.
 ///
 /// # Arguments
 /// * `source_node` - Id of the node the connection starts at.
 /// * `source_pin` - Id of the output pin on the source node.
 /// * `target_node` - Id of the node the connection ends at.
 /// * `target_pin` - Id of the input pin on the target node.
-/// * `connection_type` - `data` (the default) or `execution`.
+/// * `connection_type` - Ignored: a wire's kind is that of its pins.
 #[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_connection(
     source_node: String,
@@ -1044,6 +1246,8 @@ pub fn material_graph_add_connection(
     target_pin: String,
     connection_type: Option<String>,
 ) -> Result<Value> {
+    // Kept so that calls that give it still work.
+    let _ = connection_type;
     with_session_mut(|session| {
         let source = session
             .graph
@@ -1071,20 +1275,33 @@ pub fn material_graph_add_connection(
             ));
         }
 
-        let conn = Connection::new(
-            &source_node,
-            &source_pin,
-            &target_node,
-            &target_pin,
-            parse_connection_type(connection_type),
-        );
+        let from = PinRef::new(&source_node, &source_pin);
+        let to = PinRef::new(&target_node, &target_pin);
+        shader_profile()
+            .can_connect(&session.graph, &from, &to)
+            .map_err(|why| anyhow!("{why}. Nothing was changed."))?;
+        let commands = connect_commands(&session.graph, &from, &to, None);
+        let replaced = commands
+            .iter()
+            .filter_map(|command| match command {
+                GraphCommand::Disconnect(wire) => Some(connection_to_json(wire)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        apply_transaction(&mut session.graph, &commands)
+            .map_err(|error| anyhow!("{error}. Nothing was changed."))?;
+        let wire = session
+            .graph
+            .connections
+            .last()
+            .ok_or_else(|| anyhow!("The wire was not added"))?;
 
-        let conn_json = connection_to_json(&conn);
-        let conn_id = conn.id.clone();
-        session.graph.add_connection(conn);
-        session.dirty = true;
-
-        Ok(json!({ "ok": true, "connection_id": conn_id, "connection": conn_json }))
+        Ok(json!({
+            "ok": true,
+            "connection_id": edge_id(wire),
+            "connection": connection_to_json(wire),
+            "replaced": replaced,
+        }))
     })
 }
 
@@ -1099,12 +1316,8 @@ pub fn material_graph_remove_connection(connection_id: String) -> Result<Value> 
         session
             .graph
             .connections
-            .retain(|c| c.id.as_deref() != Some(connection_id.as_str()));
+            .retain(|c| edge_id(c) != connection_id);
         let removed = before != session.graph.connections.len();
-        if removed {
-            session.dirty = true;
-        }
-
         Ok(json!({
             "ok": true,
             "removed": removed,
@@ -1230,7 +1443,6 @@ mod tests {
     use super::*;
     use editor_task_queue::threads::{register_current_thread, ThreadRole, ThreadSpec};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     #[test]
     fn opening_an_editor_asks_nothing_of_the_disk_on_the_ui_thread() {
@@ -1408,7 +1620,7 @@ mod tests {
                 node.properties.insert("edited".into(), json!(true));
                 editing.send(()).unwrap();
                 resumed.recv().unwrap();
-                Ok(())
+                Ok(json!({}))
             })
             .map_err(|error| error.to_string())
         });
@@ -1458,21 +1670,22 @@ mod tests {
     struct FakeCanvas {
         asked: Arc<AtomicUsize>,
         saving: Option<SaveWait>,
+        compiling: Option<CompileWait>,
     }
 
     impl LiveCanvas for FakeCanvas {
-        fn read(&mut self) -> Result<GraphDescription, String> {
+        fn read(&mut self) -> Result<(GraphDescription, bool, u64), String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(GraphDescription::new("ShaderGraph"))
+            Ok((GraphDescription::new("ShaderGraph"), false, 0))
         }
 
         fn apply(
             &mut self,
             _before: &GraphDescription,
-            after: GraphDescription,
-        ) -> Result<GraphDescription, String> {
+            _after: GraphDescription,
+        ) -> Result<Option<u64>, String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(after)
+            Ok(None)
         }
 
         fn set_sidedness(&mut self, _state: usize) {
@@ -1485,12 +1698,68 @@ mod tests {
                 .take()
                 .ok_or_else(|| "nothing to save".to_string())
         }
+
+        fn compile(&mut self) -> Result<CompileWait, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.compiling
+                .take()
+                .ok_or_else(|| "nothing to compile".to_string())
+        }
     }
 
     const SHORT: Limits = Limits {
         editor: Duration::from_millis(100),
         save: Duration::from_millis(100),
+        compile: Duration::from_millis(100),
     };
+
+    /// Needs no open material.
+    #[test]
+    fn the_catalogue_is_searched_by_words_and_the_output_lists_its_settings() {
+        let search = |args: Value| {
+            execute_compiled_tool(
+                Path::new("."),
+                "material_graph_search_node_definitions",
+                args,
+            )
+            .unwrap()
+        };
+
+        let found = search(json!({ "query": "OUTPUT fragment" }));
+        let output = found["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["definition_id"] == "fragment_output")
+            .unwrap_or_else(|| panic!("{found}"));
+        assert!(output["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pin| pin["id"] == "base_color"));
+        let settings = output["settings"].as_array().unwrap();
+        assert_eq!(settings.len(), OUTPUT_SETTINGS.len());
+        assert!(settings
+            .iter()
+            .any(|setting| setting["property"] == "double_sided" && setting["type"] == "bool"));
+
+        let none = search(json!({ "query": "fragment no_such_word" }));
+        assert_eq!(none["total_matches"], 0, "{none}");
+
+        // Pages of one list, in one order.
+        let all = search(json!({ "limit": 2 }));
+        assert_eq!(all["items"].as_array().unwrap().len(), 2);
+        assert!(all["total_matches"].as_u64().unwrap() > 2);
+        let second = search(json!({ "limit": 1, "offset": 1 }));
+        assert_eq!(second["items"][0], all["items"][1]);
+
+        let float = search(json!({ "query": "float_constant" }));
+        assert_eq!(
+            float["items"][0]["properties"]["value"],
+            json!(0.0),
+            "{float}"
+        );
+    }
 
     #[test]
     fn a_busy_editor_ends_the_call_and_nothing_happens_later() {
@@ -1512,6 +1781,7 @@ mod tests {
         let mut canvas: Box<dyn LiveCanvas> = Box::new(FakeCanvas {
             asked: asked.clone(),
             saving: None,
+            compiling: None,
         });
         let mut late = 0;
         while let Ok(job) = requests.try_recv() {
@@ -1537,6 +1807,7 @@ mod tests {
             let mut canvas: Box<dyn LiveCanvas> = Box::new(FakeCanvas {
                 asked: Arc::default(),
                 saving: Some(saving),
+                compiling: None,
             });
             while let Ok(job) = requests.recv_blocking() {
                 job(&mut canvas);
@@ -1547,6 +1818,238 @@ mod tests {
         assert_eq!(answer["ok"], false, "{answer}");
         assert_eq!(answer["still_saving"], true, "{answer}");
         drop(report);
+    }
+
+    #[test]
+    fn a_compile_that_has_not_ended_is_reported_as_still_compiling() {
+        set_limits(SHORT);
+        let key = PathBuf::from("materials/long.material");
+        upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
+        let (_editor, requests) = register_live_editor(key.clone());
+        let (report, compiling) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut canvas: Box<dyn LiveCanvas> = Box::new(FakeCanvas {
+                asked: Arc::default(),
+                saving: None,
+                compiling: Some(compiling),
+            });
+            while let Ok(job) = requests.recv_blocking() {
+                job(&mut canvas);
+            }
+        });
+
+        let answer = execute_compiled_tool(&key, "material_graph_compile", json!({})).unwrap();
+        assert_eq!(answer["compiled"], false, "{answer}");
+        assert_eq!(answer["still_compiling"], true, "{answer}");
+        drop(report);
+    }
+
+    #[gpui::test]
+    fn a_compile_says_how_it_ended_and_lists_the_error(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        cx.update(ui::init);
+        let root = tempfile::tempdir().unwrap();
+        let material = root.path().join("Compiled.material");
+        let graph_file = material.join("shader_graph_save.json");
+        std::fs::create_dir_all(&material).unwrap();
+        let empty = crate::file_types()[0].default_content.to_string();
+        std::fs::write(&graph_file, &empty).unwrap();
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(material.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if !panel.read_with(cx, |panel, _| panel.file_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed = || {
+            pulsar_findings::snapshot()
+                .iter()
+                .filter(|(source, _)| {
+                    source.starts_with("Material compile#") && source.ends_with("Compiled.material")
+                })
+                .map(|(_, findings)| findings.len())
+                .sum::<usize>()
+        };
+
+        // A texture read with no texture picked does not compile.
+        let add = |definition: &str| json!({ "definition_id": definition, "x": 0.0, "y": 0.0 });
+        let sample = call(
+            cx,
+            &material,
+            "material_graph_add_node",
+            add("sample_texture"),
+        )
+        .unwrap();
+        let output = call(
+            cx,
+            &material,
+            "material_graph_add_node",
+            add("fragment_output"),
+        )
+        .unwrap();
+        let wire = json!({
+            "source_node": sample["node_id"],
+            "source_pin": "result",
+            "target_node": output["node_id"],
+            "target_pin": "base_color",
+        });
+        call(cx, &material, "material_graph_add_connection", wire).unwrap();
+        let failed = call(cx, &material, "material_graph_compile", json!({})).unwrap();
+        assert_eq!(failed["compiled"], false, "{failed}");
+        let error = failed["error"].as_str().unwrap();
+        assert!(
+            error.contains(sample["node_id"].as_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(listed(), 1);
+
+        let remove = json!({ "id": sample["node_id"] });
+        call(cx, &material, "material_graph_remove_node", remove).unwrap();
+        let compiled = call(cx, &material, "material_graph_compile", json!({})).unwrap();
+        assert_eq!(compiled["compiled"], true, "{compiled}");
+        assert_eq!(listed(), 0, "a success takes the entry off");
+        // Neither compile wrote the file.
+        assert_eq!(std::fs::read_to_string(&graph_file).unwrap(), empty);
+
+        // Two who ask while one compile runs both hear of it, and of the
+        // preview's failure as it stands.
+        let started = |panel: &crate::ShaderEditorPanel| {
+            panel
+                .compilation_history
+                .iter()
+                .filter(|entry| entry.stage == "prepare")
+                .count()
+        };
+        let before = panel.read_with(cx, |panel, _| started(panel));
+        let (first, second) = window
+            .update(cx, |_, _, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.set_material_preview_error(Some("rejected".into()), cx);
+                    (
+                        panel.compile_and_report(cx).unwrap(),
+                        panel.compile_and_report(cx).unwrap(),
+                    )
+                })
+            })
+            .unwrap();
+        for waiting in [first, second] {
+            let compiled = loop {
+                cx.run_until_parked();
+                match waiting.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                    compiled => break compiled.expect("the compile never reported"),
+                }
+            };
+            assert_eq!(compiled.error, None);
+            assert_eq!(compiled.preview_error.as_deref(), Some("rejected"));
+        }
+        assert_eq!(panel.read_with(cx, |panel, _| started(panel)), before + 1);
+    }
+
+    #[gpui::test]
+    fn wires_and_reroutes_are_made_as_the_canvas_makes_them(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        cx.update(ui::init);
+        let root = tempfile::tempdir().unwrap();
+        let material = root.path().join("Wired.material");
+        std::fs::create_dir_all(&material).unwrap();
+        std::fs::write(
+            material.join("shader_graph_save.json"),
+            crate::file_types()[0].default_content.to_string(),
+        )
+        .unwrap();
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(material.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if !panel.read_with(cx, |panel, _| panel.file_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut tool = |name: &'static str, args: Value| call(cx, &material, name, args);
+        let add = |tool: &mut dyn FnMut(&'static str, Value) -> Result<Value, String>,
+                   definition: &str| {
+            let args = json!({ "definition_id": definition, "x": 0.0, "y": 0.0 });
+            tool("material_graph_add_node", args).unwrap()["node_id"].clone()
+        };
+        let query = |tool: &mut dyn FnMut(&'static str, Value) -> Result<Value, String>| {
+            tool("material_graph_query_graph", json!({})).unwrap()
+        };
+        assert_eq!(query(&mut tool)["dirty"], false);
+
+        let first = add(&mut tool, "float_constant");
+        let second = add(&mut tool, "float_constant");
+        let colour = add(&mut tool, "vec3_constant");
+        let output = add(&mut tool, "fragment_output");
+        assert_eq!(query(&mut tool)["dirty"], true);
+        let wire = |source: &Value| {
+            json!({
+                "source_node": source,
+                "source_pin": "result",
+                "target_node": output,
+                "target_pin": "roughness",
+            })
+        };
+
+        let made = tool("material_graph_add_connection", wire(&first)).unwrap();
+        assert_eq!(made["replaced"], json!([]), "{made}");
+        let refused = tool("material_graph_add_connection", wire(&colour)).unwrap_err();
+        assert!(refused.contains("does not connect"), "{refused}");
+        let replaced = tool("material_graph_add_connection", wire(&second)).unwrap();
+        assert_eq!(replaced["replaced"][0]["source_node"], first, "{replaced}");
+
+        // A reroute goes onto the wire, with the wire's type.
+        let mut on_wire = json!({
+            "definition_id": "reroute",
+            "x": 0.0,
+            "y": 0.0,
+            "connection_id": replaced["connection_id"],
+        });
+        let reroute = tool("material_graph_add_node", on_wire.clone()).unwrap();
+        assert_eq!(
+            reroute["node"]["inputs"][0]["data_type"], "f32",
+            "{reroute}"
+        );
+        let wires = tool("material_graph_list_connections", json!({})).unwrap();
+        assert_eq!(wires["total"], 2, "{wires}");
+        // The wire is gone, so its id names nothing.
+        on_wire["x"] = json!(40.0);
+        let gone = tool("material_graph_add_node", on_wire).unwrap_err();
+        assert!(gone.contains("not found"), "{gone}");
+        // One that is on no wire takes pins of any type.
+        let loose = add(&mut tool, "reroute");
+        let loose = tool("material_graph_get_node", json!({ "id": loose })).unwrap();
+        assert_eq!(loose["node"]["inputs"][0]["data_type"], "?", "{loose}");
+
+        let set =
+            |value: Value| json!({ "id": output, "properties_merge": { "double_sided": value } });
+        let on = tool("material_graph_update_node", set(json!(true))).unwrap();
+        assert_eq!(on["node"]["properties"]["double_sided"], true);
+        let off = tool("material_graph_update_node", set(Value::Null)).unwrap();
+        assert!(
+            off["node"]["properties"].get("double_sided").is_none(),
+            "{off}"
+        );
     }
 
     #[gpui::test]
@@ -1581,7 +2084,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let add = json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
-        call(cx, &material, "material_graph_add_node", add).unwrap();
+        let added = call(cx, &material, "material_graph_add_node", add).unwrap();
+        // What `editor_undo` is given: the history's number after the edit.
+        let revision = panel.read_with(cx, |panel, _| panel.revision());
+        assert_eq!(added["revision"], revision, "{added}");
+        let graph = call(cx, &material, "material_graph_query_graph", json!({})).unwrap();
+        assert_eq!(graph["revision"], revision, "{graph}");
 
         let answer = call(cx, &material, "material_graph_save", json!({})).unwrap();
         assert_eq!(answer["saved"], true, "{answer}");
