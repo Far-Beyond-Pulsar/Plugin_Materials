@@ -10,6 +10,7 @@ use ui::{
     scroll::Scrollbar,
     v_flex, v_virtual_list, ActiveTheme, Sizable as _,
 };
+use ui_common::tokens;
 
 use super::panel::ShaderEditorPanel;
 use super::toolbar::ToolbarRenderer;
@@ -243,7 +244,7 @@ impl ShaderEditorPanel {
                                                             div()
                                                                 .text_xs()
                                                                 .font_family(
-                                                                    "JetBrainsMono-Regular",
+                                                                    tokens::MONO,
                                                                 )
                                                                 .text_color(
                                                                     cx.theme()
@@ -446,7 +447,7 @@ impl ShaderEditorPanel {
                                                 .px_2()
                                                 .cursor_pointer()
                                                 .bg(if is_selected {
-                                                    cx.theme().accent.opacity(0.12)
+                                                    cx.theme().accent
                                                 } else {
                                                     gpui::transparent_black()
                                                 })
