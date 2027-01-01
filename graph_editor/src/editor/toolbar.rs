@@ -1,8 +1,7 @@
 //! Blueprint Editor Toolbar
 //!
-//! Top toolbar rendered above all workspace panels. Follows the exact same
-//! 48-px, separator-grouped, icon-button language used by the Level Editor
-//! toolbar so the two feel visually continuous.
+//! Top toolbar rendered above all workspace panels. It is the shared
+//! `chrome::toolbar`, so it lines up with the other panels.
 //!
 //! # Group layout (left → right)
 //!
@@ -21,8 +20,9 @@ use gpui::*;
 use rust_i18n::t;
 use ui::{
     button::{Button, ButtonVariants as _},
-    h_flex, ActiveTheme, Disableable, Icon, IconName,
+    h_flex, ActiveTheme, Disableable, Icon, IconName, Sizable as _,
 };
+use ui_common::{chrome, tokens};
 
 use crate::actions::{AddGraphComment, CompileShader, ReloadShaderFromDisk};
 use crate::editor::panel::{MeshType, ShaderEditorPanel};
@@ -102,23 +102,15 @@ impl ToolbarRenderer {
         menus = menus.action_context(panel.canvas.read(cx).focus_handle(cx));
 
         // ── Assemble toolbar ─────────────────────────────────────────────────
-        h_flex()
-            .w_full()
-            .h(px(48.0))
-            .px_4()
-            .gap_3()
-            .items_center()
-            // Same surface treatment as the level-editor toolbar
-            .bg(cx.theme().sidebar.opacity(0.98))
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(0.8))
-            .shadow_sm()
+        chrome::toolbar(cx)
             .child(menus)
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 1 · File ───────────────────────────────────────────────
             .child(
                 h_flex().gap_1p5().items_center().child(
                     Button::new("toolbar-save")
+                        .small()
+                        .ghost()
                         .icon(IconName::FloppyDisk)
                         // Unsaved-changes dot keeps the user informed without a modal
                         .tooltip(if is_dirty {
@@ -131,7 +123,7 @@ impl ToolbarRenderer {
                         })),
                 ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 2 · Compile ────────────────────────────────────────────
             .child(
                 h_flex()
@@ -141,6 +133,7 @@ impl ToolbarRenderer {
                     // single match so the type stays `Button` throughout.
                     .child({
                         let btn = Button::new("toolbar-compile")
+                            .small()
                             .icon(compile_icon)
                             .label(if is_compiling {
                                 t!("ShaderEditor.Toolbar.Compiling").to_string()
@@ -162,7 +155,7 @@ impl ToolbarRenderer {
                         }
                     }),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 3 · Blueprint Graph Editing ────────────────────────────
             .child(
                 h_flex()
@@ -171,6 +164,8 @@ impl ToolbarRenderer {
                     // Reload resets the graph to the last saved version
                     .child(
                         Button::new("toolbar-reload")
+                            .small()
+                            .ghost()
                             .icon(IconName::Refresh)
                             .tooltip(t!("ShaderEditor.Toolbar.Reload").to_string())
                             .on_click(cx.listener(|panel, _, window, cx| {
@@ -180,6 +175,8 @@ impl ToolbarRenderer {
                     // Add Comment box at the centre of the current viewport
                     .child(
                         Button::new("toolbar-add-comment")
+                            .small()
+                            .ghost()
                             .icon(IconName::Message)
                             .tooltip(t!("ShaderEditor.Toolbar.AddComment").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
@@ -187,11 +184,13 @@ impl ToolbarRenderer {
                             })),
                     ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 4 · Find & Navigate ────────────────────────────────────
             .child(
                 h_flex().gap_1p5().items_center().child(
                     Button::new("toolbar-find")
+                        .small()
+                        .ghost()
                         .icon(IconName::Search)
                         .tooltip(t!("ShaderEditor.Toolbar.Find").to_string())
                         .on_click(cx.listener(|panel, _, window, cx| {
@@ -199,7 +198,7 @@ impl ToolbarRenderer {
                         })),
                 ),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Group 5 · View Toggles ───────────────────────────────────────
             // Matches the level-editor toggle pattern:
             //   inactive → secondary (default), active → primary
@@ -209,6 +208,8 @@ impl ToolbarRenderer {
                 // every frame, so shaders only compile when the user
                 // presses Compile unless this is switched on.
                 let btn = Button::new("toolbar-debug-previews")
+                    .small()
+                    .ghost()
                     .icon(IconName::Bug)
                     .tooltip(t!("ShaderEditor.Toolbar.Debug").to_string())
                     .on_click(cx.listener(|panel, _, _, cx| {
@@ -240,6 +241,7 @@ impl ToolbarRenderer {
                             .map(|m| m.name.to_string())
                             .unwrap_or_else(|| t!("ShaderEditor.Toolbar.ShaderModel").to_string());
                         Button::new("toolbar-shader-model")
+                            .small()
                             .label(current_name)
                             .tooltip(t!("ShaderEditor.Toolbar.ShaderModelTooltip").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
@@ -266,6 +268,7 @@ impl ToolbarRenderer {
                             }
                         };
                         Button::new("toolbar-preview-mesh")
+                            .small()
                             .label(mesh_name)
                             .tooltip(t!("ShaderEditor.Toolbar.MeshTooltip").to_string())
                             .on_click(cx.listener(|panel, _, _window, cx| {
@@ -281,6 +284,7 @@ impl ToolbarRenderer {
                     })
                     .child({
                         let btn = Button::new("toolbar-auto-rotate")
+                            .small()
                             .label(t!("ShaderEditor.Toolbar.Auto").to_string())
                             .tooltip(t!("ShaderEditor.Toolbar.AutoRotate").to_string());
                         if preview_auto_rotate {
@@ -294,7 +298,7 @@ impl ToolbarRenderer {
                         }))
                     }),
             )
-            .child(toolbar_separator(cx))
+            .child(chrome::divider(cx))
             // ── Flex spacer pushes right-side content to the edge ────────────
             .child(div().flex_1())
             // ── Right side · Compile status + Blueprint name pill ────────────
@@ -319,12 +323,12 @@ impl ToolbarRenderer {
                             .gap_1p5()
                             .items_center()
                             .px_3()
-                            .h_8()
+                            .h_6()
                             .rounded(cx.theme().radius)
                             .bg(cx.theme().muted.opacity(0.3))
                             .border_1()
                             .border_color(cx.theme().border.opacity(0.5))
-                            .child(Icon::new(IconName::Component).size(px(14.0)))
+                            .child(Icon::new(IconName::Component).size(tokens::ICON_BUTTON))
                             .child(
                                 div()
                                     .text_sm()
@@ -346,17 +350,4 @@ impl ToolbarRenderer {
                     ),
             )
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Thin vertical separator – identical to the level-editor toolbar separator.
-fn toolbar_separator(cx: &mut Context<ShaderEditorPanel>) -> impl IntoElement {
-    div()
-        .h_6()
-        .w_px()
-        .bg(cx.theme().border.opacity(0.4))
-        .flex_shrink_0()
 }
