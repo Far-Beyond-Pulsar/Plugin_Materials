@@ -194,6 +194,76 @@ pub struct ShaderEditorPanel {
     _ai_editor: Option<crate::ai_tools::LiveEditor>,
 }
 
+/// The editor as the AI tools' requests reach it.
+struct EditorCanvas {
+    editor: WeakEntity<ShaderEditorPanel>,
+    cx: AsyncWindowContext,
+}
+
+impl EditorCanvas {
+    /// Reaches the panel without a window, so a panel whose window has closed
+    /// and that no other has drawn yet still answers.
+    fn with_editor<R>(
+        &mut self,
+        work: impl FnOnce(&mut ShaderEditorPanel, &mut Context<ShaderEditorPanel>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.editor
+            .update(&mut self.cx, work)
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    }
+}
+
+impl crate::ai_tools::LiveCanvas for EditorCanvas {
+    fn read(&mut self) -> Result<GraphDescription, String> {
+        self.with_editor(|panel, cx| Ok(panel.graph_snapshot(cx)))
+    }
+
+    fn apply(
+        &mut self,
+        before: &GraphDescription,
+        after: GraphDescription,
+    ) -> Result<GraphDescription, String> {
+        self.with_editor(|panel, cx| {
+            if panel.is_reading() {
+                return Err("the material is being reloaded".to_string());
+            }
+            panel.canvas.update(cx, |canvas, cx| {
+                // `after` is the whole graph: over a canvas edited since it was
+                // read, it would undo that edit.
+                if !graphy::diff_commands(canvas.graph(), before).is_empty() {
+                    return Err("the graph changed on the canvas while the tool was \
+                                editing it. Nothing was changed; retry the call."
+                        .to_string());
+                }
+                let commands = graphy::diff_commands(canvas.graph(), &after);
+                if !commands.is_empty() {
+                    canvas
+                        .apply("AI edit", &commands, cx)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(canvas.graph().clone())
+            })
+        })
+    }
+
+    fn set_sidedness(&mut self, state: usize) {
+        // A closed editor has nothing to take.
+        let _ = self.with_editor(|panel, cx| {
+            panel.set_sidedness(state, cx);
+            Ok(())
+        });
+    }
+
+    fn save(&mut self) -> Result<crate::ai_tools::SaveWait, String> {
+        self.editor
+            .update_in(&mut self.cx, |panel, window, cx| {
+                panel.save_and_report(window, cx)
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl ShaderEditorPanel {
     /// Create a new shader editor panel with the sample graph
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -252,48 +322,19 @@ impl ShaderEditorPanel {
         Ok(panel)
     }
 
-    /// Answer the AI tools' reads and edits of this material on its canvas.
+    /// Answer the AI tools' reads, edits and saves of this material.
     fn serve_tool_edits(&mut self, key: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let (editor, requests) = crate::ai_tools::register_live_editor(key);
         self._ai_editor = Some(editor);
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(request) = requests.recv().await {
-                let answered = this.update(cx, |panel, cx| match request {
-                    crate::ai_tools::LiveRequest::Read(reply) => {
-                        let _ = reply.try_send(panel.graph_snapshot(cx));
-                    }
-                    crate::ai_tools::LiveRequest::SetSidedness(state) => {
-                        panel.set_sidedness(state, cx);
-                    }
-                    crate::ai_tools::LiveRequest::Apply {
-                        before,
-                        after,
-                        reply,
-                    } => {
-                        if panel.is_reading() {
-                            let _ = reply.try_send(Err("the material is being reloaded".into()));
-                            return;
-                        }
-                        let result = panel.canvas.update(cx, |canvas, cx| {
-                            // `after` is the whole graph: over a canvas edited
-                            // since it was read, it would undo that edit.
-                            if !graphy::diff_commands(canvas.graph(), &before).is_empty() {
-                                return Err("the graph changed on the canvas while the tool \
-                                            was editing it. Nothing was changed; retry the call."
-                                    .to_string());
-                            }
-                            let commands = graphy::diff_commands(canvas.graph(), &after);
-                            if !commands.is_empty() {
-                                canvas
-                                    .apply("AI edit", &commands, cx)
-                                    .map_err(|error| error.to_string())?;
-                            }
-                            Ok(canvas.graph().clone())
-                        });
-                        let _ = reply.try_send(result);
-                    }
-                });
-                if answered.is_err() {
+            let mut canvas: Box<dyn crate::ai_tools::LiveCanvas> = Box::new(EditorCanvas {
+                editor: this.clone(),
+                cx: cx.clone(),
+            });
+            // A job whose caller gave up does nothing.
+            while let Ok(job) = requests.recv().await {
+                job(&mut canvas);
+                if this.upgrade().is_none() {
                     break;
                 }
             }

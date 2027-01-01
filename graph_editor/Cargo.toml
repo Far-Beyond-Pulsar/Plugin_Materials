@@ -51,6 +51,8 @@ image = { workspace = true, features = ["tiff"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+# The edit lock a tool waits for with a limit.
+parking_lot = { workspace = true }
 wgpu = { workspace = true }
 naga = { workspace = true, features = ["wgsl-in"] }
 bytemuck = { workspace = true }

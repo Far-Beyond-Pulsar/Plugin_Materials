@@ -7,6 +7,7 @@
 //! round trip unchanged.
 
 use super::formats::{self, ShaderAsset};
+use crate::ai_tools::{SaveOutcome, SaveWait, Saved};
 use crate::editor::panel::{DocMeta, ShaderEditorPanel};
 use crate::features::compilation::CompilationState;
 use gpui::*;
@@ -15,6 +16,7 @@ use graphy_blueprint::GraphViewState;
 use graphy_render::Vec2;
 use rust_i18n::t;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use ui::confirm::Confirmation;
 use ui_common::document_io;
 
@@ -52,6 +54,14 @@ fn document_of(asset: &ShaderAsset) -> Option<serde_json::Value> {
     serde_json::to_value((&asset.main_graph, &asset.shader_metadata)).ok()
 }
 
+/// Tell whoever waits for a save, if anyone does, how it ended.
+fn tell(report: Option<Sender<SaveOutcome>>, outcome: SaveOutcome) {
+    if let Some(report) = report {
+        // One who stopped waiting is not an error.
+        let _ = report.send(outcome);
+    }
+}
+
 /// Where the graph file of a material is: the material folder holds
 /// `shader_graph_save.json`.
 pub fn resolve_shader_path(path: &Path) -> PathBuf {
@@ -80,8 +90,29 @@ impl ShaderEditorPanel {
     /// Save the material to its file path, off the UI thread. It stays unsaved
     /// until the file has it.
     pub fn plugin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_then(window, cx, None);
+    }
+
+    /// [`Self::plugin_save`] for a caller that wants to know how it ends.
+    pub(crate) fn save_and_report(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SaveWait {
+        let (report, outcome) = std::sync::mpsc::channel();
+        self.save_then(window, cx, Some(report));
+        outcome
+    }
+
+    fn save_then(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        report: Option<Sender<SaveOutcome>>,
+    ) {
         // What the canvas holds now is not the file's.
         if self.is_reading() {
+            tell(report, Err("the material is still being read".to_string()));
             return;
         }
         let Some(path) = self.get_graph_file_path() else {
@@ -89,6 +120,7 @@ impl ShaderEditorPanel {
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message = t!("ShaderEditor.Save.NoPath").to_string();
             cx.notify();
+            tell(report, Err(self.compilation_status.message.clone()));
             return;
         };
         if let Some(error) = &self.load_error {
@@ -96,6 +128,7 @@ impl ShaderEditorPanel {
             self.compilation_status.message =
                 t!("ShaderEditor.Save.Blocked", error = error).to_string();
             cx.notify();
+            tell(report, Err(self.compilation_status.message.clone()));
             return;
         }
         let asset = self.to_shader_asset(cx);
@@ -103,6 +136,7 @@ impl ShaderEditorPanel {
         let content = match encode(&asset) {
             Ok(content) => content,
             Err(error) => {
+                tell(report, Err(error.clone()));
                 self.save_failed(error, cx);
                 return;
             }
@@ -125,8 +159,17 @@ impl ShaderEditorPanel {
                         panel.remote_dirty = true;
                     }
                     cx.notify();
+                    tell(
+                        report,
+                        Ok(Saved {
+                            unsaved_changes: panel.is_dirty(),
+                        }),
+                    );
                 }
-                Err(error) => panel.save_failed(error, cx),
+                Err(error) => {
+                    tell(report, Err(error.clone()));
+                    panel.save_failed(error, cx);
+                }
             },
         );
     }

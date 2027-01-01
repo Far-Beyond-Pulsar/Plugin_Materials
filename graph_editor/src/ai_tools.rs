@@ -5,14 +5,15 @@ use graphy::ConnectionType;
 use graphy::{Connection, GraphDescription, NodeInstance, PinInstance, Position};
 use plugin_editor_api::{AiToolDefinition, PluginError};
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tool_registry::{PluginToolRegistry, ToolContext, ToolRegistry};
 use tool_registry_macros::tool;
 use tracing::debug;
+use ui_common::ui_call::Job;
 
 use crate::definitions::NodeDefinitions;
 
@@ -50,22 +51,86 @@ impl Drop for RequestedFileScope {
     }
 }
 
-/// A request to the editor showing a material, answered on the UI thread.
-pub(crate) enum LiveRequest {
-    Read(smol::channel::Sender<GraphDescription>),
+/// What a finished save left: the file holds the material, and
+/// `unsaved_changes` says whether the editor holds changes that it does not.
+#[derive(Clone, Debug)]
+pub(crate) struct Saved {
+    pub unsaved_changes: bool,
+}
+
+/// How a save ended, or why it did not save.
+pub(crate) type SaveOutcome = Result<Saved, String>;
+
+/// Where the outcome of a save that has begun arrives.
+pub(crate) type SaveWait = mpsc::Receiver<SaveOutcome>;
+
+/// What is asked of the editor showing a material. Called on the UI thread.
+pub(crate) trait LiveCanvas {
+    /// The graph the canvas shows.
+    fn read(&mut self) -> Result<GraphDescription, String>;
     /// Make the canvas's graph `after`, as one undo step, if the canvas still
     /// shows `before`, the graph the edit was made on.
-    Apply {
-        before: Box<GraphDescription>,
+    fn apply(
+        &mut self,
+        before: &GraphDescription,
         after: GraphDescription,
-        reply: smol::channel::Sender<Result<GraphDescription, String>>,
-    },
+    ) -> Result<GraphDescription, String>;
     /// Take a sidedness saved outside the editor (`features::sidedness`).
-    SetSidedness(usize),
+    fn set_sidedness(&mut self, state: usize);
+    /// Start the editor's own Save.
+    fn save(&mut self) -> Result<SaveWait, String>;
+}
+
+/// A request in the editor's queue. A call that gives up takes it back, so
+/// that it does nothing later ([`ui_common::ui_call::request`]).
+pub(crate) type LiveJob = Job<Box<dyn LiveCanvas>>;
+
+/// How long a tool waits: for the editor to take and answer a request (or for
+/// the edit before it), and for a save to end.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub editor: Duration,
+    pub save: Duration,
+}
+
+thread_local! {
+    static LIMITS: Cell<Limits> = const {
+        Cell::new(Limits {
+            editor: Duration::from_secs(10),
+            save: Duration::from_secs(60),
+        })
+    };
+}
+
+fn limits() -> Limits {
+    LIMITS.with(Cell::get)
+}
+
+/// Shorter limits for the calls made on this thread.
+#[cfg(test)]
+pub(crate) fn set_limits(limits: Limits) {
+    LIMITS.with(|slot| slot.set(limits));
+}
+
+/// Have the editor behind `route` do `work`, within the editor limit.
+fn ask<R: Send + 'static>(
+    route: &smol::channel::Sender<LiveJob>,
+    work: impl FnOnce(&mut dyn LiveCanvas) -> Result<R, String> + Send + 'static,
+) -> Result<R> {
+    let (job, request) =
+        ui_common::ui_call::request(move |canvas: &mut Box<dyn LiveCanvas>| work(canvas.as_mut()));
+    // Unbounded, so this never waits.
+    route
+        .send_blocking(job)
+        .map_err(|_| anyhow!("The material editor is no longer available"))?;
+    request
+        .wait(limits().editor)
+        .map_err(|error| anyhow!("The material editor did not answer: {error}"))?
+        .map_err(|error| anyhow!("{error}"))
 }
 
 /// The editors showing each material, by registration; the last one answers.
-type LiveEditors = HashMap<PathBuf, Vec<(u64, smol::channel::Sender<LiveRequest>)>>;
+type LiveEditors = HashMap<PathBuf, Vec<(u64, smol::channel::Sender<LiveJob>)>>;
 
 fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
     static LIVE: OnceLock<Mutex<LiveEditors>> = OnceLock::new();
@@ -75,7 +140,7 @@ fn live_editors() -> std::sync::MutexGuard<'static, LiveEditors> {
 }
 
 /// The editor that answers for the material `key`, if it is still there.
-fn editor_of(key: &Path) -> Option<smol::channel::Sender<LiveRequest>> {
+fn editor_of(key: &Path) -> Option<smol::channel::Sender<LiveJob>> {
     let editors = live_editors();
     let (_, route) = editors.get(key)?.last()?;
     (!route.is_closed()).then(|| route.clone())
@@ -112,9 +177,7 @@ impl Drop for LiveEditor {
 
 /// Route the tools' reads and edits of the material `key` ([`session_key`]) to
 /// the editor showing it. Never touches the disk, so the UI thread may call it.
-pub(crate) fn register_live_editor(
-    key: PathBuf,
-) -> (LiveEditor, smol::channel::Receiver<LiveRequest>) {
+pub(crate) fn register_live_editor(key: PathBuf) -> (LiveEditor, smol::channel::Receiver<LiveJob>) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (sender, receiver) = smol::channel::unbounded();
@@ -129,9 +192,13 @@ pub(crate) fn register_live_editor(
 /// saved sidedness is now `state`.
 pub(crate) fn set_live_sidedness(folder: &Path, state: usize) {
     if let Some(editor) = editor_of(&session_key(folder)) {
+        // Nobody waits for this one, so it is never taken back.
+        let (job, _) = ui_common::ui_call::request(move |canvas: &mut Box<dyn LiveCanvas>| {
+            canvas.set_sidedness(state)
+        });
         // Unbounded, so this never waits for the UI thread; a closed editor
         // is not an error.
-        let _ = editor.try_send(LiveRequest::SetSidedness(state));
+        let _ = editor.try_send(job);
     }
 }
 
@@ -222,10 +289,8 @@ fn refuse_while_loading(requested: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy the canvas into the session, so a call sees what the editor shows.
-/// Neither lock is held while the UI thread answers. Returns the material the
-/// call is for, so it stays that one for the rest of the call.
-fn refresh_session() -> Result<PathBuf> {
+/// The material the call is for and the editor showing it.
+fn open_editor() -> Result<(PathBuf, smol::channel::Sender<LiveJob>)> {
     let requested = {
         let guard = state()
             .lock()
@@ -234,27 +299,26 @@ fn refresh_session() -> Result<PathBuf> {
     };
     refuse_while_loading(&requested)?;
     // Without an editor there is nothing to read, and an edit would be lost.
-    let (key, route) = {
-        let guard = state()
-            .lock()
-            .map_err(|_| anyhow!("AI session state lock poisoned"))?;
-        let key =
-            resolve_session_key(&guard, &requested).ok_or_else(|| not_open(&guard, &requested))?;
-        let route = editor_of(&key).ok_or_else(|| {
-            anyhow!(
-                "No material editor is showing {}. Open it with editor_open_file first.",
-                key.display()
-            )
-        })?;
-        (key, route)
-    };
-    let (response, answer) = smol::channel::bounded(1);
-    route
-        .send_blocking(LiveRequest::Read(response))
-        .map_err(|_| anyhow!("The material editor is no longer available"))?;
-    let graph = answer
-        .recv_blocking()
-        .map_err(|_| anyhow!("The material editor did not answer"))?;
+    let guard = state()
+        .lock()
+        .map_err(|_| anyhow!("AI session state lock poisoned"))?;
+    let key =
+        resolve_session_key(&guard, &requested).ok_or_else(|| not_open(&guard, &requested))?;
+    let route = editor_of(&key).ok_or_else(|| {
+        anyhow!(
+            "No material editor is showing {}. Open it with editor_open_file first.",
+            key.display()
+        )
+    })?;
+    Ok((key, route))
+}
+
+/// Copy the canvas into the session, so a call sees what the editor shows.
+/// Neither lock is held while the UI thread answers. Returns the material the
+/// call is for, so it stays that one for the rest of the call.
+fn refresh_session() -> Result<PathBuf> {
+    let (key, route) = open_editor()?;
+    let graph = ask(&route, |canvas| canvas.read())?;
     if let Some(session) = state()
         .lock()
         .map_err(|_| anyhow!("AI session state lock poisoned"))?
@@ -275,18 +339,11 @@ fn publish_session(key: &Path, before: GraphDescription, after: GraphDescription
             key.display()
         )
     })?;
-    let (response, answer) = smol::channel::bounded(1);
-    route
-        .send_blocking(LiveRequest::Apply {
-            before: Box::new(before),
-            after,
-            reply: response,
-        })
-        .map_err(|_| anyhow!("The material editor is no longer available"))?;
-    answer
-        .recv_blocking()
-        .map_err(|_| anyhow!("The material editor did not answer: the edit was not applied"))?
-        .map_err(|error| anyhow!("Could not apply the edit: {error}"))?;
+    ask(&route, move |canvas| {
+        canvas
+            .apply(&before, after)
+            .map_err(|error| format!("Could not apply the edit: {error}"))
+    })?;
     Ok(())
 }
 
@@ -418,12 +475,12 @@ fn with_session<R>(f: impl FnOnce(&AiSession) -> Result<R>) -> Result<R> {
 /// One editing call at a time, from its read of the canvas to the editor's
 /// answer: two at once would start from the same graph. The UI thread never
 /// takes this, so waiting for it under this lock cannot stop both.
-static EDITS: Mutex<()> = Mutex::new(());
+static EDITS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 fn with_session_mut<R>(f: impl FnOnce(&mut AiSession) -> Result<R>) -> Result<R> {
-    let _edit = EDITS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _edit = EDITS.try_lock_for(limits().editor).ok_or_else(|| {
+        anyhow!("Another edit of a material is still running. Nothing was changed; retry the call.")
+    })?;
     let key = refresh_session()?;
     let mut guard = state()
         .lock()
@@ -576,6 +633,47 @@ fn counts(graph: &GraphDescription) -> Value {
         "connections": graph.connections.len(),
         "comments": graph.comments.len(),
     })
+}
+
+/// Save the open material to its folder, like the editor's Save button, and
+/// wait for the result. `saved` is true only if the file holds what the editor
+/// holds; otherwise `message` says why, or the call fails with the reason.
+#[tool(category = "material_graph")]
+pub fn material_graph_save() -> Result<Value> {
+    let (key, route) = open_editor()?;
+    let saving = ask(&route, |canvas| canvas.save())?;
+    let file = key.display().to_string();
+    match saving.recv_timeout(limits().save) {
+        Ok(Ok(Saved {
+            unsaved_changes: false,
+        })) => Ok(json!({ "ok": true, "saved": true, "file": file })),
+        Ok(Ok(Saved {
+            unsaved_changes: true,
+        })) => Ok(json!({
+            "ok": false,
+            "saved": false,
+            "unsaved_changes": true,
+            "file": file,
+            "message": "The file was written with what the material held when the save began. \
+                        Changes made since are not in it: call material_graph_save again.",
+        })),
+        Ok(Err(error)) => Err(anyhow!("Save failed: {error}")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(json!({
+            "ok": false,
+            "saved": false,
+            "still_saving": true,
+            "file": file,
+            "message": format!(
+                "The save had not ended after {:?}. It may still finish: follow it with \
+                 tasks_list and logs_query, then call material_graph_save again to confirm.",
+                limits().save
+            ),
+        })),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "The material editor closed before the save reported its result. It may still \
+             finish: check the file."
+        )),
+    }
 }
 
 /// Summarize graph-wide structure and counts.
@@ -1073,6 +1171,8 @@ pub fn execute_compiled_tool(
 mod tests {
     use super::*;
     use editor_task_queue::threads::{register_current_thread, ThreadRole, ThreadSpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn opening_an_editor_asks_nothing_of_the_disk_on_the_ui_thread() {
@@ -1292,5 +1392,181 @@ mod tests {
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.nodes[&id].position.x, 320.0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A canvas that only counts what is asked of it. Its save answers with
+    /// what `saving` receives.
+    #[derive(Default)]
+    struct FakeCanvas {
+        asked: Arc<AtomicUsize>,
+        saving: Option<SaveWait>,
+    }
+
+    impl LiveCanvas for FakeCanvas {
+        fn read(&mut self) -> Result<GraphDescription, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(GraphDescription::new("ShaderGraph"))
+        }
+
+        fn apply(
+            &mut self,
+            _before: &GraphDescription,
+            after: GraphDescription,
+        ) -> Result<GraphDescription, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(after)
+        }
+
+        fn set_sidedness(&mut self, _state: usize) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn save(&mut self) -> Result<SaveWait, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.saving
+                .take()
+                .ok_or_else(|| "nothing to save".to_string())
+        }
+    }
+
+    const SHORT: Limits = Limits {
+        editor: Duration::from_millis(100),
+        save: Duration::from_millis(100),
+    };
+
+    #[test]
+    fn a_busy_editor_ends_the_call_and_nothing_happens_later() {
+        set_limits(SHORT);
+        let key = PathBuf::from("materials/busy.material");
+        upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
+        // Registered, and nobody serves its queue.
+        let (_editor, requests) = register_live_editor(key.clone());
+
+        for tool in ["material_graph_query_graph", "material_graph_save"] {
+            let error = execute_compiled_tool(&key, tool, json!({}))
+                .expect_err("answered by an editor that took nothing")
+                .to_string();
+            assert!(error.contains("did not begin"), "{error}");
+            assert!(error.contains("will not run"), "{error}");
+        }
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut canvas: Box<dyn LiveCanvas> = Box::new(FakeCanvas {
+            asked: asked.clone(),
+            saving: None,
+        });
+        let mut late = 0;
+        while let Ok(job) = requests.try_recv() {
+            job(&mut canvas);
+            late += 1;
+        }
+        assert_eq!(late, 2);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "a call that gave up still ran"
+        );
+    }
+
+    #[test]
+    fn a_save_that_has_not_ended_is_reported_as_still_saving() {
+        set_limits(SHORT);
+        let key = PathBuf::from("materials/slow.material");
+        upsert_session(key.clone(), GraphDescription::new("ShaderGraph"));
+        let (_editor, requests) = register_live_editor(key.clone());
+        let (report, saving) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut canvas: Box<dyn LiveCanvas> = Box::new(FakeCanvas {
+                asked: Arc::default(),
+                saving: Some(saving),
+            });
+            while let Ok(job) = requests.recv_blocking() {
+                job(&mut canvas);
+            }
+        });
+
+        let answer = execute_compiled_tool(&key, "material_graph_save", json!({})).unwrap();
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["still_saving"], true, "{answer}");
+        drop(report);
+    }
+
+    #[gpui::test]
+    fn a_save_says_whether_it_saved(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        cx.executor().allow_parking();
+        cx.update(ui::init);
+        let root = tempfile::tempdir().unwrap();
+        let material = root.path().join("Saved.material");
+        let graph_file = material.join("shader_graph_save.json");
+        std::fs::create_dir_all(&material).unwrap();
+        std::fs::write(
+            &graph_file,
+            crate::file_types()[0].default_content.to_string(),
+        )
+        .unwrap();
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let panel = window
+            .update(cx, |_, window, cx| {
+                cx.new(|cx| {
+                    crate::ShaderEditorPanel::new_with_path(material.clone(), window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if !panel.read_with(cx, |panel, _| panel.file_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let add = json!({ "definition_id": "time", "x": 0.0, "y": 0.0 });
+        call(cx, &material, "material_graph_add_node", add).unwrap();
+
+        let answer = call(cx, &material, "material_graph_save", json!({})).unwrap();
+        assert_eq!(answer["saved"], true, "{answer}");
+        assert!(!panel.read_with(cx, |panel, _| panel.is_dirty()));
+        assert!(std::fs::read_to_string(&graph_file)
+            .unwrap()
+            .contains("time"));
+
+        // An edit made while the file is being written is not in it.
+        let saving = window
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    let saving = panel.save_and_report(window, cx);
+                    panel.canvas.update(cx, |canvas, cx| {
+                        let mut after = canvas.graph().clone();
+                        for node in after.nodes.values_mut() {
+                            node.position.x += 40.0;
+                        }
+                        let commands = graphy::diff_commands(canvas.graph(), &after);
+                        canvas.apply("Move", &commands, cx).unwrap();
+                    });
+                    saving
+                })
+            })
+            .unwrap();
+        let outcome = loop {
+            cx.run_until_parked();
+            match saving.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+                outcome => break outcome,
+            }
+        };
+        let saved = outcome
+            .expect("the save never reported")
+            .expect("the save failed");
+        assert!(saved.unsaved_changes);
+
+        // A directory where the graph file goes cannot be written over.
+        std::fs::remove_file(&graph_file).unwrap();
+        std::fs::create_dir(&graph_file).unwrap();
+        let error = call(cx, &material, "material_graph_save", json!({}))
+            .expect_err("saved over a directory");
+        assert!(error.contains("Save failed"), "{error}");
+        assert!(panel.read_with(cx, |panel, _| panel.is_dirty()));
     }
 }
