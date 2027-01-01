@@ -192,6 +192,9 @@ pub struct ShaderEditorPanel {
     ai_loading: Option<crate::ai_tools::PendingLoad>,
     /// The AI tools reach this material while the editor lives.
     _ai_editor: Option<crate::ai_tools::LiveEditor>,
+    /// What the graph file held when it was last read or written here.
+    pub(crate) seen: ui_common::document_io::Seen,
+    pub(crate) me: WeakEntity<Self>,
 }
 
 impl ShaderEditorPanel {
@@ -215,6 +218,7 @@ impl ShaderEditorPanel {
         panel.ai_loading = Some(crate::ai_tools::PendingLoad::begin(file_path.clone()));
         let graph_file = file_path.join(crate::io::save_load::GRAPH_SAVE_FILE_NAME);
         let folder = file_path;
+        let seen = panel.seen.clone();
         ui_common::document_io::read_in(
             window,
             cx,
@@ -222,6 +226,7 @@ impl ShaderEditorPanel {
             move |graph_file: &std::path::Path| {
                 // The AI tools' key asks the disk, so it is found here.
                 let key = crate::ai_tools::session_key(&folder);
+                seen.note_file(graph_file);
                 (key, Self::parse_asset_from_path(graph_file))
             },
             move |panel, (key, parsed), window, cx| {
@@ -457,6 +462,8 @@ impl ShaderEditorPanel {
             subscriptions,
             remote_dirty: false,
             share,
+            seen: Default::default(),
+            me: cx.weak_entity(),
         }
     }
 

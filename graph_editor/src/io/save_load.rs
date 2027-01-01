@@ -79,43 +79,59 @@ impl ShaderEditorPanel {
 
     /// Save the material to its file path, off the UI thread. It stays unsaved
     /// until the file has it.
-    pub fn plugin_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn plugin_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // How it went is in the compiler's status line.
+        drop(self.save_then(false, cx));
+    }
+
+    /// With `keep_theirs`, a file someone else wrote since it was read is not
+    /// replaced.
+    pub(crate) fn save_then(
+        &mut self,
+        keep_theirs: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
         // What the canvas holds now is not the file's.
         if self.is_reading() {
-            return;
+            return Task::ready(Err("the material is still being read".to_owned()));
         }
         let Some(path) = self.get_graph_file_path() else {
             tracing::warn!("plugin_save: no save path set - cannot save shader");
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message = t!("ShaderEditor.Save.NoPath").to_string();
             cx.notify();
-            return;
+            return Task::ready(Err(self.compilation_status.message.clone()));
         };
         if let Some(error) = &self.load_error {
             self.compilation_status.state = CompilationState::Error;
             self.compilation_status.message =
                 t!("ShaderEditor.Save.Blocked", error = error).to_string();
             cx.notify();
-            return;
+            return Task::ready(Err(self.compilation_status.message.clone()));
         }
         let asset = self.to_shader_asset(cx);
         let written = document_of(&asset);
         let content = match encode(&asset) {
             Ok(content) => content,
             Err(error) => {
-                self.save_failed(error, cx);
-                return;
+                self.save_failed(error.clone(), cx);
+                return Task::ready(Err(error));
             }
         };
-        document_io::write_in(
-            window,
+        let seen = self.seen.clone();
+        document_io::write_then(
             cx,
             resolve_shader_path(&path),
             move |path| {
+                if keep_theirs {
+                    seen.check(path, content.as_bytes())?;
+                }
                 engine_fs::virtual_fs::save_file(path, content.as_bytes())
-                    .map_err(|error| format!("Failed to write file: {error}"))
+                    .map_err(|error| format!("Failed to write file: {error}"))?;
+                seen.note(content.as_bytes());
+                Ok(())
             },
-            move |panel, result, _window, cx| match result {
+            move |panel, result, cx| match result {
                 Ok(()) => {
                     // An edit or undo made meanwhile is not in the file.
                     if document_of(&panel.to_shader_asset(cx)) == written {
@@ -126,9 +142,9 @@ impl ShaderEditorPanel {
                     }
                     cx.notify();
                 }
-                Err(error) => panel.save_failed(error, cx),
+                Err(error) => panel.save_failed(error.clone(), cx),
             },
-        );
+        )
     }
 
     fn save_failed(&mut self, error: String, cx: &mut Context<Self>) {
@@ -166,11 +182,15 @@ impl ShaderEditorPanel {
         if self.is_reading() {
             return;
         }
+        let seen = self.seen.clone();
         self.reloading = Some(document_io::read_in(
             window,
             cx,
             &path,
-            Self::parse_asset_from_path,
+            move |path| {
+                seen.note_file(path);
+                Self::parse_asset_from_path(path)
+            },
             |panel, parsed, window, cx| {
                 panel.reloading = None;
                 let applied = parsed

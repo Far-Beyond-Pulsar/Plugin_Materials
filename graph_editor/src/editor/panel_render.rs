@@ -30,6 +30,16 @@ impl Panel for ShaderEditorPanel {
         self.is_dirty()
     }
 
+    fn can_save_tab(&self, _cx: &App) -> bool {
+        !self.is_reading() && self.load_error.is_none() && self.current_material_path.is_some()
+    }
+
+    fn save_tab(&mut self, _: &mut Window, cx: &mut App) -> ui::dock::SaveTab {
+        ui_common::document_io::save_later(self.me.clone(), cx, |panel, cx| {
+            panel.save_then(true, cx)
+        })
+    }
+
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
         h_flex()
             .gap_2()
