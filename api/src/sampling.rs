@@ -350,7 +350,7 @@ mod tests {
         // and nearly parallel, the minor axis is still 1.
         let h = std::f32::consts::FRAC_1_SQRT_2;
         let tx = [16.0 * h, 1.0 * h];
-        let ty = [16.0 * h, -1.0 * h];
+        let ty = [16.0 * h, -h];
         let longest = (tx[0] * tx[0] + tx[1] * tx[1]).sqrt();
         close(demand_rho(tx, ty, 1), longest);
         close(demand_rho(tx, ty, 16), 1.0);

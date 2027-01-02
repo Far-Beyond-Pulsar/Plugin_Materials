@@ -1,3 +1,5 @@
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use anyhow::{anyhow, Result};
 
 use graphy::core::GraphComment;

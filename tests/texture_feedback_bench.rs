@@ -851,7 +851,7 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
     let period = f64::from(queue.get_timestamp_period());
 
     let start = |index: Option<u32>, end: Option<u32>| {
-        (index.is_some() || end.is_some()).then(|| wgpu::RenderPassTimestampWrites {
+        (index.is_some() || end.is_some()).then_some(wgpu::RenderPassTimestampWrites {
             query_set: &queries,
             beginning_of_pass_write_index: index,
             end_of_pass_write_index: end,
@@ -934,7 +934,7 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
             };
             let mut attachments = vec![color_attachment(&color)];
             if candidate == Candidate::RecordsInGBuffer {
-                attachments.extend(full_records.iter().map(|view| color_attachment(view)));
+                attachments.extend(full_records.iter().map(&color_attachment));
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shading"),
@@ -1007,10 +1007,7 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
                     pass.draw(0..3, 0..1);
                 }
                 {
-                    let attachments: Vec<_> = low_records
-                        .iter()
-                        .map(|view| color_attachment(view))
-                        .collect();
+                    let attachments: Vec<_> = low_records.iter().map(&color_attachment).collect();
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("low records"),
                         color_attachments: &attachments,

@@ -1,5 +1,7 @@
 //! Headless thumbnail rendering for saved material assets.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use super::{mesh, renderer::PreviewRenderer};
 use crate::io::formats::deserialize_shader;
 use image::RgbaImage;

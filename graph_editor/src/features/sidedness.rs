@@ -5,6 +5,8 @@
 //! it at once; an editor showing the material takes the same choice on its
 //! canvas, so its next save keeps it.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 
 use materials_component::graph::{double_sided_set, DOUBLE_SIDED};
