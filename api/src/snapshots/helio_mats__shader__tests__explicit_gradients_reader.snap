@@ -1,0 +1,9 @@
+---
+source: plugins/vendor/materials/api/src/shader.rs
+expression: reader
+---
+fn aa(n: vec3<f32>) -> f32 { return length(material_dn_dx) + length(material_dn_dy); }
+fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {
+    let a = textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy);
+    return a.x + ((uv.x) - (uv.x)) + ((uv.y) - (uv.y)) + material_graph_sample(material.tex_base_color, uv).x;
+}

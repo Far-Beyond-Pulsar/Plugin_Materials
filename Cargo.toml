@@ -1,5 +1,8 @@
 [package]
 name = "materials_plugin"
+license = "MPL-2.0"
+authors = ["Far Beyond Pulsar"]
+repository = "https://github.com/Far-Beyond-Pulsar/Plugin_Materials"
 version = "0.1.1"
 edition = "2024"
 publish = false
@@ -77,3 +80,11 @@ workspace = true
 # Also the plugin as a library of its own (feature `dll`, loaded by the editor).
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[[bench]]
+name = "texture_table_read_bench"
+harness = false
+
+[[bench]]
+name = "texture_feedback_bench"
+harness = false

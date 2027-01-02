@@ -1,0 +1,41 @@
+---
+source: plugins/vendor/materials/api/src/scene_table.rs
+expression: "switches.join(\"\\n\")"
+---
+fn scene_texture_slot_extent(slot: u32) -> vec2<u32> {
+    switch slot {
+        case 0u: { return textureDimensions(scene_texture_0); }
+        case 1u: { return textureDimensions(scene_texture_1); }
+        default: { return vec2<u32>(0u); }
+    }
+}
+fn scene_texture_slot_read(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    switch slot {
+        case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }
+        case 1u: { return textureSampleGrad(scene_texture_1, scene_sampler, uv, dx, dy); }
+        default: { return vec4<f32>(1.0); }
+    }
+}
+fn scene_texture_slot_read_level(slot: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    switch slot {
+        case 0u: { return textureSampleLevel(scene_texture_0, scene_sampler, uv, level); }
+        case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }
+        default: { return vec4<f32>(1.0); }
+    }
+}
+fn scene_texture_slot_read_grad(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    switch slot {
+        case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }
+        case 1u: { return textureSampleGrad(scene_texture_1, scene_sampler, uv, dx, dy); }
+        default: { return vec4<f32>(1.0); }
+    }
+}
+fn scene_texture_slot_load(slot: u32, coord: vec2<i32>) -> vec4<f32> {
+    switch slot {
+        case 0u: { return textureLoad(scene_texture_0, coord, 0); }
+        case 1u: { return textureLoad(scene_texture_1, coord, 0); }
+        default: { return vec4<f32>(0.0); }
+    }
+}

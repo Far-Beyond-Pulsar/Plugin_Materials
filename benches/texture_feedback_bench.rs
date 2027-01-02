@@ -8,8 +8,8 @@
 //! Candidates run interleaved, round after round, and each is the mean of the
 //! rounds' medians.
 //!
-//! A measurement, not a gate: `cargo test --release -p materials_plugin --test
-//! texture_feedback_bench -- --ignored --nocapture`.
+//! A measurement, not a gate: `cargo bench -p materials_plugin --bench
+//! texture_feedback_bench`.
 //!
 //! The candidates (the shader text is local to this file, so the numbers do
 //! not move with the snippet):
@@ -1173,8 +1173,6 @@ fn main_run(scene: SceneKind) -> Vec<(Candidate, f64, f64)> {
         .collect()
 }
 
-#[test]
-#[ignore = "a measurement; run by hand"]
 fn demand_feedback_candidates() {
     for scene in [
         SceneKind::Layers(12),
@@ -1199,4 +1197,12 @@ fn demand_feedback_candidates() {
             );
         }
     }
+}
+
+fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
+    demand_feedback_candidates();
 }

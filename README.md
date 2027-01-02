@@ -1,4 +1,27 @@
-# Plugin_Materials
+# Materials
+
+Decide how surfaces look: their colour, roughness, shine and glow. You build a material as a graph of nodes and see the result in a preview.
+
+## Get started
+
+1. Import a model. The import can make a material for each of its surfaces.
+2. In Files, double-click a `.material` file to open its graph.
+3. Change the nodes, click **Compile** (F7) to update the preview, then save.
+
+The guide [Materials](https://github.com/Far-Beyond-Pulsar/docs/blob/main/public/docs/guides/game-dev/materials.md) walks through one example.
+
+The plugin comes with Pulsar and is on by default, so there is nothing to add to your project. To turn it off for a project, add this to the project's `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.materials" = false
+```
+
+## What you need
+
+- The Pulsar editor.
+
+## For developers
 
 Materials: the material row and texture table every kind draws with, the PBR evaluation and the Radiant material templates.
 
@@ -7,7 +30,7 @@ Materials: the material row and texture table every kind draws with, the PBR eva
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/materials`.
 
-## What it owns
+### What it owns
 
 Every object kind is a plugin. A plugin owns its SceneDB components (their
 data and scriptable methods; the editor calls the same methods scripts do),
@@ -42,7 +65,7 @@ root without `editor`; the editor links it with.
 - **Its standalone hosts also compose**: none (demos and GPU tests
   draw a whole scene; the plugin itself does not depend on these).
 
-## Materials outside a fragment stage
+### Materials outside a fragment stage
 
 A material is one evaluator (`material_surface`, the templates, the graphs)
 for every drawer and every ray hit. A compute stage, which has no implicit
@@ -58,7 +81,7 @@ and a hit's share. A reader that must not resolve an instance (a ray-traced
 scene's projection) reads its mirrored row and key with
 `instance::resolved_row` / `resolved_key`.
 
-### Evaluating materials at points
+#### Evaluating materials at points
 
 `helio_mats::compute` is the one way anything outside the raster drawers
 evaluates a material class or graph. A user writes a kernel
@@ -72,7 +95,7 @@ program each point names. The module owns the rest: the program list
 one unless the user waits for it (`MaterialKernels::outstanding`). Its users are
 the meshes' ray hits, their virtual geometry and their impostor bake.
 
-## Texture slots and their UV transforms
+### Texture slots and their UV transforms
 
 A material row (`MaterialRow`, `"materials"`) names its textures by table
 slot (`tex_*`). A material that needs more (a UV transform per slot, the
@@ -99,14 +122,14 @@ test (`vg_alpha.wgsl`, spliced into modules that do not resolve
 `material_row`) keeps its own `vga_uv`; `tests/texture_transform.rs` holds
 both WGSL forms to `TextureTransform::apply` on the GPU.
 
-### Cut-outs off the GPU
+#### Cut-outs off the GPU
 
 `cut_out_opacity` says which parts of a triangle are solid, a hole or neither
 for the alpha test, from the base colour's alpha (`CutOutAlpha`) and the
 material's row (`CutOutTest`, the CPU form of `vg_alpha.wgsl`'s). The meshes
 build the opacity micromaps of their ray-tracing structures from it.
 
-### In material graphs
+#### In material graphs
 
 A material graph applies the same transform with the `texture_transform`
 node (`materials_component::graph_nodes`, which the materials add to PSGC's
@@ -139,7 +162,7 @@ a slot on another set is read from set 0, with a warning at import.
 template and both bindings against `TextureTransform::apply`, and checks the
 chained gradients of the lowering.
 
-### Light through a leaf
+#### Light through a leaf
 
 The output's `transmission` lets a share of the light behind a thin surface
 through, by default in its base colour. Two things refine it:
@@ -162,7 +185,7 @@ colour and light through are bounded to 1 by colour, and with a directional
 share under every sky (`helio-frame-api/tests/through_furnace.rs`). A reader that
 cannot run the graph takes the base colour times `transmission`.
 
-### Fading where a surface meets the scene
+#### Fading where a surface meets the scene
 
 `depth_behind` (no inputs) is the distance from the surface to the opaque
 scene behind it, in metres along the view's axis
@@ -179,7 +202,7 @@ fades over, clamps to 0..1 and multiplies its opacity with it.
   function only to a graph that calls it, so no other material's program
   changes.
 
-### Parallax occlusion
+#### Parallax occlusion
 
 `parallax_occlusion_uv` (inputs `texture`, a height map, white high; `uv`;
 `depth`, the relief's depth in UV units, default 0.02) and
@@ -209,7 +232,7 @@ changes.
   `128`, the cap on steps; written into the helper as a constant, so a
   change rebuilds the programs as the other keys of `texture_sampling` do.
 
-## Building and testing
+### Building and testing
 
 Like [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics), this plugin's crates are members
 of Pulsar-Native's workspace: their dependencies are `workspace = true`, and
@@ -233,7 +256,7 @@ dependency-first: merge here, re-pin `plugins/vendor/materials` in Pulsar-Native
 this repository's `main`, then merge the Pulsar-Native PR (Pulsar-Native's
 `.agents/CRATES.md`, "Submodule pins").
 
-## Architecture
+### Architecture
 
 - [Every object kind is a plugin](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/plugin-migration.md): the
   rule, what Helio is, the plugin table and the "As built" notes of each
@@ -249,6 +272,6 @@ History before 2026-11-02 (when the plugin moved into Pulsar-Native) is in
 Helio's repository; this repository's history starts with that move
 (`git subtree split` of `plugins/vendor/materials`).
 
-## License
+### License
 
 MPL-2.0, as the rest of Pulsar (`LICENSE`).

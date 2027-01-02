@@ -37,8 +37,8 @@
 //! scene whose materials name few textures a draw reads them), not from an
 //! otherwise empty one.
 //!
-//! A measurement, not a gate: `cargo test --release -p materials_plugin --test
-//! texture_table_read_bench -- --ignored --nocapture`. The design's gate: candidate 3
+//! A measurement, not a gate: `cargo bench -p materials_plugin --bench
+//! texture_table_read_bench`. The design's gate: candidate 3
 //! over candidate 1 is at most 5 percent of the shading pass on the 12 layer scene.
 //!
 //! `default_path` runs only what a project's own read costs, after the tiled
@@ -46,8 +46,8 @@
 //! with every group whole, checked to hold no tiled code) and candidate 14, the
 //! same whole textures read by a program with the tiled path compiled in (what a
 //! project pays on its other textures once it holds one group tiled):
-//! `cargo test --release -p materials_plugin --test texture_table_read_bench --
-//! --ignored --nocapture default_path`.
+//! `cargo bench -p materials_plugin --bench texture_table_read_bench --
+//! default_path`.
 
 use std::sync::Mutex;
 
@@ -855,8 +855,6 @@ fn measure(candidates: &[Candidate], layers: u32, shade_all: bool) -> Vec<(Candi
         .collect()
 }
 
-#[test]
-#[ignore = "a measurement; run by hand"]
 fn table_read_candidates() {
     for (layers, shade_all) in [(12, false), (12, true), (1, false)] {
         let results = measure(&Candidate::ALL, layers, shade_all);
@@ -917,8 +915,6 @@ fn table_read_candidates() {
     }
 }
 
-#[test]
-#[ignore = "a measurement; run by hand"]
 fn default_path() {
     const CANDIDATES: [Candidate; 4] = [
         Candidate::Today,
@@ -948,4 +944,16 @@ fn default_path() {
             );
         }
     }
+}
+
+fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
+    // `-- default_path` runs that one alone.
+    if !std::env::args().any(|arg| arg == "default_path") {
+        table_read_candidates();
+    }
+    default_path();
 }

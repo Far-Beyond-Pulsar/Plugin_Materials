@@ -462,44 +462,29 @@ mod tests {
         MaterialBindingConfig { mode, max_textures }
     }
 
+    /// The lines of `source` that declare what the table binds and its limits.
+    fn declarations(source: &str) -> String {
+        let keywords = ["enable ", "@group", "const SCENE_TEXTURE_", "const TEXTURE_"];
+        source
+            .lines()
+            .filter(|line| keywords.iter().any(|keyword| line.starts_with(keyword)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The table is declared where the layout puts it, in both modes: the
     /// sampler, the textures, the entries, the graph materials' texture lists,
     /// and the demand buffer past them.
     #[test]
     fn declarations_are_where_the_layout_puts_them() {
         let array = config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(READER);
-        assert!(
-            array.contains("@group(1) @binding(2) var scene_sampler: sampler;"),
-            "{array}"
-        );
-        assert!(array.contains(
-            "@group(1) @binding(3) var scene_textures: binding_array<texture_2d<f32>, 8>;"
-        ));
-        assert!(array.contains("const SCENE_TEXTURE_CAPACITY: u32 = 8u;"));
-        assert!(array.contains(
-            "@group(1) @binding(4) var<storage, read> scene_texture_entries: array<vec2<u32>>;"
-        ));
-        assert!(array.contains("const TEXTURE_HANDLE_ID_MASK: u32 = 16777215u;"));
-        assert!(array.contains("@group(1) @binding(5) var<storage, read> material_graph_textures:"));
-        assert!(array.contains("@group(1) @binding(6) var<storage, read_write> texture_demand:"));
-        assert!(array.contains("enable wgpu_binding_array;"));
+        insta::assert_snapshot!("array_declarations", declarations(&array));
         assert_eq!(crate::declared_demand_binding(&array), Some((1, 6)));
 
         let expanded = config(MaterialBindingMode::Expanded, 3).lower_scene_texture_table(READER);
-        assert!(
-            expanded.contains("@group(1) @binding(2) var scene_sampler: sampler;"),
-            "{expanded}"
-        );
-        assert!(expanded.contains("@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;"));
-        assert!(expanded.contains("@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;"));
-        // Sampler at 2, textures at 3 to 5, the entries at 6, the graph texture lists at 7:
-        // the demand buffer at 8.
-        assert!(
-            expanded.contains("@group(1) @binding(6) var<storage, read> scene_texture_entries:")
-        );
-        assert!(
-            expanded.contains("@group(1) @binding(7) var<storage, read> material_graph_textures:")
-        );
+        // The demand buffer is past the sampler, the textures, the entries and
+        // the graph texture lists.
+        insta::assert_snapshot!("expanded_declarations", declarations(&expanded));
         assert_eq!(crate::declared_demand_binding(&expanded), Some((1, 8)));
         assert_eq!(
             config(MaterialBindingMode::Expanded, 3).demand_binding(2),
@@ -516,16 +501,16 @@ mod tests {
     fn expanded_reads_are_switches_over_the_bindings() {
         let lowered = config(MaterialBindingMode::Expanded, 2).lower_scene_texture_table(READER);
         assert!(!lowered.contains("scene_textures["), "{lowered}");
-        assert!(lowered.contains("case 1u: { return textureDimensions(scene_texture_1); }"));
-        assert!(lowered.contains(
-            "case 0u: { return textureSampleGrad(scene_texture_0, scene_sampler, uv, dx, dy); }"
-        ));
-        assert!(lowered.contains(
-            "case 1u: { return textureSampleLevel(scene_texture_1, scene_sampler, uv, level); }"
-        ));
-        // The implicit read takes its derivatives before the switch.
-        assert!(lowered.contains("let dx = dpdx(uv);"));
-        assert!(lowered.contains("default: { return vec4<f32>(1.0); }"));
+        // The functions that switch; the implicit read takes its derivatives
+        // before its switch.
+        let switches: Vec<String> = lowered
+            .split("\nfn ")
+            .skip(1)
+            .filter_map(|function| function.split_once("\n}").map(|(body, _)| body))
+            .filter(|body| body.contains("switch "))
+            .map(|body| format!("fn {body}\n}}"))
+            .collect();
+        insta::assert_snapshot!(switches.join("\n"));
         // The native table keeps the snippet as it is.
         let native = config(MaterialBindingMode::BindingArray, 2).lower_scene_texture_table(READER);
         assert!(native.contains("textureSample(scene_textures[slot], scene_sampler, uv)"));
@@ -713,22 +698,10 @@ mod tests {
             //!declare texture_feedback(1, 0)\n";
         let lowered =
             config(MaterialBindingMode::BindingArray, 8).lower_scene_texture_table(source);
-        assert!(
-            lowered.contains("@group(3) @binding(1) var<storage, read_write> texture_demand:"),
-            "{lowered}"
-        );
-        assert!(lowered.contains(
-            "@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;"
-        ));
         assert!(lowered.contains("struct TextureFeedbackParams {"));
-        // The table's bindings: sampler 0, textures 1, entries 2, graph texture lists 3,
-        // demand 4, then the guard's depth 5 and params 6.
-        assert!(lowered.contains(
-            "@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;"
-        ));
-        assert!(
-            lowered.contains("@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;")
-        );
+        // The reader's group, and the table's own past the graph texture lists:
+        // demand, then the guard's depth and parameters.
+        insta::assert_snapshot!(declarations(&lowered));
         // A shading pass drops every one of them.
         let program = format!("//!use texture_demand\n{source}");
         let shading = crate::without_texture_demand(&program);

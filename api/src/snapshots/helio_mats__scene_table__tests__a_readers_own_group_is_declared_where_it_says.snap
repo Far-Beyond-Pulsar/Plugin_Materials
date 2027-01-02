@@ -1,0 +1,8 @@
+---
+source: plugins/vendor/materials/api/src/scene_table.rs
+expression: declarations(&lowered)
+---
+@group(3) @binding(1) var<storage, read_write> texture_demand: array<atomic<u32>>;
+@group(3) @binding(2) var<storage, read> texture_feedback: TextureFeedbackParams;
+@group(1) @binding(6) var<storage, read> texture_feedback: TextureFeedbackParams;
+@group(1) @binding(5) var texture_feedback_depth: texture_depth_2d;
