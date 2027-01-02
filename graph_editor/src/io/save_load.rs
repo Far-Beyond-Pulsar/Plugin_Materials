@@ -7,6 +7,7 @@
 //! round trip unchanged.
 
 use super::formats::{self, ShaderAsset};
+use crate::ai_tools::{SaveOutcome, SaveWait, Saved};
 use crate::editor::panel::{DocMeta, ShaderEditorPanel};
 use crate::features::compilation::CompilationState;
 use gpui::*;
@@ -82,6 +83,27 @@ impl ShaderEditorPanel {
     pub fn plugin_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // How it went is in the compiler's status line.
         drop(self.save_then(false, cx));
+    }
+
+    /// [`Self::plugin_save`] for a caller outside the UI thread that wants to
+    /// know how it ends.
+    pub(crate) fn save_and_report(&mut self, cx: &mut Context<Self>) -> SaveWait {
+        let (report, outcome) = std::sync::mpsc::channel();
+        let saving = self.save_then(false, cx);
+        cx.spawn(async move |panel, cx| {
+            let ended: SaveOutcome = match saving.await {
+                Ok(()) => panel
+                    .read_with(cx, |panel, _| Saved {
+                        unsaved_changes: panel.is_dirty(),
+                    })
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            // One who stopped waiting is not an error.
+            let _ = report.send(ended);
+        })
+        .detach();
+        outcome
     }
 
     /// With `keep_theirs`, a file someone else wrote since it was read is not

@@ -164,7 +164,8 @@ fn findings_source(project_root: &Path, source: &Path) -> String {
     format!("{SOURCE_PREFIX}{}", relative(project_root, source))
 }
 
-fn relative(project_root: &Path, path: &Path) -> String {
+/// `path` as the Problems panel names it: relative to the project, with `/`.
+pub(crate) fn relative(project_root: &Path, path: &Path) -> String {
     path.strip_prefix(project_root)
         .unwrap_or(path)
         .to_string_lossy()

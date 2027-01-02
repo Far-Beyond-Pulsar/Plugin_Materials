@@ -2,8 +2,13 @@
 
 use super::{CompilationState, CompilationStatus};
 use crate::editor::panel::{CompilationHistoryEntry, ShaderEditorPanel};
+use crate::features::unstated_sidedness::relative;
+use editor_task_queue::{TaskDescription, TaskDuration};
 use gpui::*;
+use pulsar_findings::{Category, Finding, Location, Severity};
 use rust_i18n::t;
+use std::path::Path;
+use ui_common::in_task::InTask as _;
 
 // ── ShaderEditorPanel helpers ──────────────────────────────────────────────
 
@@ -78,136 +83,198 @@ impl ShaderEditorPanel {
         Ok(preview)
     }
 
-    /// Start compilation (called from toolbar)
+    /// Compile the graph on the canvas, as the Compile button and F7 do: the
+    /// compiler runs in an editor task, and its result fills Compiler Output,
+    /// updates the preview and the material's finding. While a compile runs,
+    /// this starts no other.
     pub fn start_compilation(&mut self, cx: &mut Context<Self>) {
-        let panel_entity = cx.weak_entity();
-        cx.spawn(async move |_entity, cx| {
-            Self::compile_async(panel_entity, cx).await;
-        })
+        // A canvas that is still being read is not the material yet.
+        if self.compiling || self.is_reading() {
+            return;
+        }
+        self.compiling = true;
+        self.compilation_status = CompilationStatus {
+            state: CompilationState::Compiling,
+            message: t!("ShaderEditor.Compile.Running").to_string(),
+            progress: 0.0,
+            is_compiling: true,
+        };
+        self.push_compilation_history(
+            CompilationState::Compiling,
+            "prepare",
+            t!("ShaderEditor.Compile.Started").to_string(),
+            Some(t!("ShaderEditor.Compile.StartedDetail").to_string()),
+        );
+        cx.notify();
+
+        let started_at = std::time::Instant::now();
+        let graph = self.graph_snapshot(cx);
+        let name = self
+            .current_material_path
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .map_or_else(
+                || t!("ShaderEditor.Untitled").to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+        let description = TaskDescription::new(
+            t!("ShaderEditor.Compile.Task", name = name).to_string(),
+            "Materials",
+            TaskDuration::Short,
+        );
+        cx.try_in_task(
+            description,
+            move |_| Self::compile_document(graph),
+            move |panel, result, cx| {
+                let result = result
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+                panel.finish_compilation(result, started_at, cx);
+            },
+        )
         .detach();
     }
 
-    /// Compile in background with status updates
-    pub async fn compile_async(panel_entity: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
-        let started_at = std::time::Instant::now();
+    /// [`Self::start_compilation`] for a caller outside the UI thread that
+    /// wants to know how it ends. While a compile runs, it hears of that one.
+    pub(crate) fn compile_and_report(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<CompileWait, String> {
+        if self.is_reading() {
+            return Err("the material is still being read".to_owned());
+        }
+        let (report, wait) = std::sync::mpsc::channel();
+        self.compile_waiters.push(report);
+        self.start_compilation(cx);
+        Ok(wait)
+    }
 
-        let result = panel_entity.update(cx, |panel, cx| {
-            panel.compilation_status = CompilationStatus {
-                state: CompilationState::Compiling,
-                message: t!("ShaderEditor.Compile.Running").to_string(),
-                progress: 0.0,
-                is_compiling: true,
-            };
-
-            panel.push_compilation_history(
-                CompilationState::Compiling,
-                "prepare",
-                t!("ShaderEditor.Compile.Started").to_string(),
-                Some(t!("ShaderEditor.Compile.StartedDetail").to_string()),
-            );
-
-            panel.document_snapshot(cx)
-        });
-
-        // The compile itself runs on the background executor; the editor
-        // keeps handling input while it works.
-        let result = match result {
-            Ok(Ok(graph)) => Ok(cx
-                .background_executor()
-                .spawn(async move { Self::compile_document(graph) })
-                .await),
-            Ok(Err(error)) => Ok(Err(error)),
-            Err(error) => Err(error),
-        };
-
-        match result {
-            Ok(Ok(preview)) => {
-                let _ = panel_entity.update(cx, |panel, cx| {
-                    let elapsed_ms = started_at.elapsed().as_millis();
-                    let wgsl_code = preview.snippet.clone();
-
-                    panel.last_compiled = Some(preview);
-
-                    panel.compilation_status = CompilationStatus {
-                        state: CompilationState::Success,
-                        message: t!("ShaderEditor.Compile.SuccessStatus").to_string(),
-                        progress: 1.0,
-                        is_compiling: false,
-                    };
-
-                    panel.push_compilation_history(
-                        CompilationState::Success,
-                        "complete",
-                        t!("ShaderEditor.Compile.Success").to_string(),
-                        Some(
-                            t!(
-                                "ShaderEditor.Compile.SuccessDetail",
-                                ms = elapsed_ms,
-                                bytes = wgsl_code.len()
-                            )
-                            .to_string(),
-                        ),
-                    );
-
-                    cx.notify();
-                });
-            }
-            Ok(Err(e)) => {
-                let _ = panel_entity.update(cx, |panel, cx| {
-                    let elapsed_ms = started_at.elapsed().as_millis();
-
-                    // The status badge is one line: the headline only. The whole
-                    // text (naga quotes the shader around its error) is in the
-                    // history entry, which the Compiler Output panel clips and
-                    // copies in full.
-                    panel.compilation_status = CompilationStatus {
-                        state: CompilationState::Error,
-                        message: t!(
-                            "ShaderEditor.Compile.FailedStatus",
-                            error = error_headline(&e)
+    fn finish_compilation(
+        &mut self,
+        result: Result<materials_component::graph_preview::GraphPreview, String>,
+        started_at: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) {
+        self.compiling = false;
+        let elapsed_ms = started_at.elapsed().as_millis();
+        let error = match result {
+            Ok(preview) => {
+                let bytes = preview.snippet.len();
+                self.last_compiled = Some(preview);
+                self.compilation_status = CompilationStatus {
+                    state: CompilationState::Success,
+                    message: t!("ShaderEditor.Compile.SuccessStatus").to_string(),
+                    progress: 1.0,
+                    is_compiling: false,
+                };
+                self.push_compilation_history(
+                    CompilationState::Success,
+                    "complete",
+                    t!("ShaderEditor.Compile.Success").to_string(),
+                    Some(
+                        t!(
+                            "ShaderEditor.Compile.SuccessDetail",
+                            ms = elapsed_ms,
+                            bytes = bytes
                         )
                         .to_string(),
-                        progress: 0.0,
-                        is_compiling: false,
-                    };
-
-                    panel.push_compilation_history(
-                        CompilationState::Error,
-                        "error",
-                        t!("ShaderEditor.Compile.Failed").to_string(),
-                        Some(format!("Duration: {} ms | Reason: {}", elapsed_ms, e)),
-                    );
-
-                    cx.notify();
-                });
+                    ),
+                );
+                None
             }
-            Err(_) => {
-                let _ = panel_entity.update(cx, |panel, cx| {
-                    panel.compilation_status = CompilationStatus {
-                        state: CompilationState::Error,
-                        message: t!("ShaderEditor.Compile.PanelClosedStatus").to_string(),
-                        progress: 0.0,
-                        is_compiling: false,
-                    };
-                    panel.push_compilation_history(
-                        CompilationState::Error,
-                        "error",
-                        t!("ShaderEditor.Compile.Aborted").to_string(),
-                        Some(t!("ShaderEditor.Compile.AbortedDetail").to_string()),
-                    );
-                    cx.notify();
-                });
+            Err(error) => {
+                // The status badge is one line: the headline only. The whole
+                // text (naga quotes the shader around its error) is in the
+                // history entry, which the Compiler Output panel clips and
+                // copies in full.
+                self.compilation_status = CompilationStatus {
+                    state: CompilationState::Error,
+                    message: t!(
+                        "ShaderEditor.Compile.FailedStatus",
+                        error = error_headline(&error)
+                    )
+                    .to_string(),
+                    progress: 0.0,
+                    is_compiling: false,
+                };
+                self.push_compilation_history(
+                    CompilationState::Error,
+                    "error",
+                    t!("ShaderEditor.Compile.Failed").to_string(),
+                    Some(format!("Duration: {elapsed_ms} ms | Reason: {error}")),
+                );
+                Some(error)
             }
+        };
+        if let Some(material) = &self.current_material_path {
+            publish_compile_finding(material, error.as_deref());
         }
+        let outcome = Compiled {
+            error,
+            preview_error: self.material_preview_error.clone(),
+        };
+        for waiter in self.compile_waiters.drain(..) {
+            // One who stopped waiting is not an error.
+            let _ = waiter.send(outcome.clone());
+        }
+        cx.notify();
 
-        smol::Timer::after(std::time::Duration::from_secs(3)).await;
-        let _ = panel_entity.update(cx, |panel, cx| {
-            if panel.compilation_status.state != CompilationState::Compiling {
-                panel.compilation_status = CompilationStatus::default();
-                cx.notify();
-            }
-        });
+        cx.spawn(async move |panel, cx| {
+            smol::Timer::after(std::time::Duration::from_secs(3)).await;
+            let _ = panel.update(cx, |panel, cx| {
+                if !panel.compiling {
+                    panel.compilation_status = CompilationStatus::default();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
+}
+
+/// How a compile ended.
+#[derive(Clone, Debug)]
+pub(crate) struct Compiled {
+    /// The compiler's whole error text; `None` when it compiled.
+    pub error: Option<String>,
+    /// Why the material preview's last shader build failed, as it stood when
+    /// the compile ended: the preview is built after that.
+    pub preview_error: Option<String>,
+}
+
+/// Where the outcome of a compile arrives.
+pub(crate) type CompileWait = std::sync::mpsc::Receiver<Compiled>;
+
+/// List in the Problems panel why the material in `folder` does not compile,
+/// or, with no `error`, take the entry off.
+fn publish_compile_finding(folder: &Path, error: Option<&str>) {
+    let root = engine_state::get_project_path()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let material = relative(&root, folder);
+    let findings = error
+        .map(|error| {
+            Finding::new(
+                material.clone(),
+                Category::Project,
+                Severity::Error,
+                t!(
+                    "ShaderEditor.Compile.Finding.Title",
+                    asset = &material,
+                    error = error_headline(error)
+                )
+                .to_string(),
+            )
+            .detail(format!(
+                "{error}\n\n{}",
+                t!("ShaderEditor.Compile.Finding.Detail")
+            ))
+            .location(Location::Asset(folder.to_path_buf()))
+        })
+        .into_iter()
+        .collect();
+    pulsar_findings::publish(&format!("Material compile#{material}"), findings);
 }
 
 /// Longest a one-line summary of an error runs, in characters.

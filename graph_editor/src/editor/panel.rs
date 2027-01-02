@@ -16,7 +16,7 @@ use graphy_gpui::canvas::{system_fonts, CanvasEvent, GraphCanvas};
 use graphy_gpui::{Action, GraphProfile as _};
 use graphy_render::Vec2;
 use materials_component::graph::DOUBLE_SIDED;
-use plugin_editor_api::{DocumentId, History, SharedHistory, UndoEntry, UndoService};
+use plugin_editor_api::{DocumentId, EditorUndo, History, SharedHistory, UndoEntry, UndoService};
 use serde_json::Value;
 use ui::confirm::ConfirmHost;
 use ui::input::{InputEvent, InputState};
@@ -29,6 +29,7 @@ use ui_common::reflected_properties_panel::PropertyStateManager;
 use uuid::Uuid;
 
 use crate::actions::{CompileShader, FindInGraph};
+use crate::features::compilation::compiler::CompileWait;
 use crate::features::compilation::{CompilationState, CompilationStatus};
 use crate::io::formats::{ShaderEditorState, ShaderMetadata};
 use crate::previews::PinPreviews;
@@ -148,6 +149,11 @@ pub struct ShaderEditorPanel {
     pub(crate) comment_input: Entity<InputState>,
 
     // Compilation
+    /// A compile is running ([`Self::start_compilation`]).
+    pub(crate) compiling: bool,
+    /// Who waits to hear how the running compile ends.
+    pub(crate) compile_waiters:
+        Vec<std::sync::mpsc::Sender<crate::features::compilation::compiler::Compiled>>,
     pub compilation_status: CompilationStatus,
     pub compilation_history: Vec<CompilationHistoryEntry>,
     /// Why the material preview's last shader build failed, if it did.
@@ -160,6 +166,10 @@ pub struct ShaderEditorPanel {
 
     /// The host's undo histories (Pulsar-Native#931), once given them.
     pub undo_service: Option<UndoService>,
+    /// This editor's Undo and Redo as the host holds them.
+    undo_hand_over: Option<Arc<dyn EditorUndo>>,
+    /// How many times others in a session changed the material.
+    pub(super) peer_changes: u64,
 
     // Details panel state
     pub(crate) pin_property_state: PropertyStateManager,
@@ -195,6 +205,81 @@ pub struct ShaderEditorPanel {
     /// What the graph file held when it was last read or written here.
     pub(crate) seen: ui_common::document_io::Seen,
     pub(crate) me: WeakEntity<Self>,
+}
+
+/// The editor as the AI tools' requests reach it.
+struct EditorCanvas {
+    editor: WeakEntity<ShaderEditorPanel>,
+    cx: AsyncWindowContext,
+}
+
+impl EditorCanvas {
+    /// Reaches the panel without a window, so a panel whose window has closed
+    /// and that no other has drawn yet still answers.
+    fn with_editor<R>(
+        &mut self,
+        work: impl FnOnce(&mut ShaderEditorPanel, &mut Context<ShaderEditorPanel>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.editor
+            .update(&mut self.cx, work)
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    }
+}
+
+impl crate::ai_tools::LiveCanvas for EditorCanvas {
+    fn read(&mut self) -> Result<(GraphDescription, bool, u64), String> {
+        self.with_editor(|panel, cx| {
+            Ok((panel.graph_snapshot(cx), panel.is_dirty(), panel.revision()))
+        })
+    }
+
+    fn apply(
+        &mut self,
+        before: &GraphDescription,
+        after: GraphDescription,
+    ) -> Result<Option<u64>, String> {
+        self.with_editor(|panel, cx| {
+            if panel.is_reading() {
+                return Err("the material is being reloaded".to_string());
+            }
+            panel.canvas.update(cx, |canvas, cx| {
+                // `after` is the whole graph: over a canvas edited since it was
+                // read, it would undo that edit.
+                if !graphy::diff_commands(canvas.graph(), before).is_empty() {
+                    return Err("the graph changed on the canvas while the tool was \
+                                editing it. Nothing was changed; retry the call."
+                        .to_string());
+                }
+                let commands = graphy::diff_commands(canvas.graph(), &after);
+                if !commands.is_empty() {
+                    canvas
+                        .apply("AI edit", &commands, cx)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+        })?;
+        // The canvas tells the history of the edit when the update above ends,
+        // so the number is read after it. The edit is made either way.
+        Ok(self.with_editor(|panel, _| Ok(panel.revision())).ok())
+    }
+
+    fn set_sidedness(&mut self, state: usize) {
+        // A closed editor has nothing to take.
+        let _ = self.with_editor(|panel, cx| {
+            panel.set_sidedness(state, cx);
+            Ok(())
+        });
+    }
+
+    fn save(&mut self) -> Result<crate::ai_tools::SaveWait, String> {
+        self.with_editor(|panel, cx| Ok(panel.save_and_report(cx)))
+    }
+
+    fn compile(&mut self) -> Result<CompileWait, String> {
+        self.with_editor(|panel, cx| panel.compile_and_report(cx))
+    }
 }
 
 impl ShaderEditorPanel {
@@ -257,48 +342,19 @@ impl ShaderEditorPanel {
         Ok(panel)
     }
 
-    /// Answer the AI tools' reads and edits of this material on its canvas.
+    /// Answer the AI tools' reads, edits and saves of this material.
     fn serve_tool_edits(&mut self, key: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let (editor, requests) = crate::ai_tools::register_live_editor(key);
         self._ai_editor = Some(editor);
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(request) = requests.recv().await {
-                let answered = this.update(cx, |panel, cx| match request {
-                    crate::ai_tools::LiveRequest::Read(reply) => {
-                        let _ = reply.try_send(panel.graph_snapshot(cx));
-                    }
-                    crate::ai_tools::LiveRequest::SetSidedness(state) => {
-                        panel.set_sidedness(state, cx);
-                    }
-                    crate::ai_tools::LiveRequest::Apply {
-                        before,
-                        after,
-                        reply,
-                    } => {
-                        if panel.is_reading() {
-                            let _ = reply.try_send(Err("the material is being reloaded".into()));
-                            return;
-                        }
-                        let result = panel.canvas.update(cx, |canvas, cx| {
-                            // `after` is the whole graph: over a canvas edited
-                            // since it was read, it would undo that edit.
-                            if !graphy::diff_commands(canvas.graph(), &before).is_empty() {
-                                return Err("the graph changed on the canvas while the tool \
-                                            was editing it. Nothing was changed; retry the call."
-                                    .to_string());
-                            }
-                            let commands = graphy::diff_commands(canvas.graph(), &after);
-                            if !commands.is_empty() {
-                                canvas
-                                    .apply("AI edit", &commands, cx)
-                                    .map_err(|error| error.to_string())?;
-                            }
-                            Ok(canvas.graph().clone())
-                        });
-                        let _ = reply.try_send(result);
-                    }
-                });
-                if answered.is_err() {
+            let mut canvas: Box<dyn crate::ai_tools::LiveCanvas> = Box::new(EditorCanvas {
+                editor: this.clone(),
+                cx: cx.clone(),
+            });
+            // A job whose caller gave up does nothing.
+            while let Ok(job) = requests.recv().await {
+                job(&mut canvas);
+                if this.upgrade().is_none() {
                     break;
                 }
             }
@@ -441,6 +497,8 @@ impl ShaderEditorPanel {
             _ai_editor: None,
             editing_comment: None,
             comment_input,
+            compiling: false,
+            compile_waiters: Vec::new(),
             compilation_status: CompilationStatus::default(),
             compilation_history: Vec::new(),
             material_preview_error: None,
@@ -449,6 +507,8 @@ impl ShaderEditorPanel {
             find_output_scroll_handle: VirtualListScrollHandle::new(),
             find_output_scrollbar_state: ScrollbarState::default(),
             undo_service: None,
+            undo_hand_over: None,
+            peer_changes: 0,
             pin_property_state: PropertyStateManager::new(),
             inline_pin: None,
             inline_pin_state: ui_common::PropertyStateManager::new(),
@@ -509,11 +569,20 @@ impl ShaderEditorPanel {
 
     // ── Undo ───────────────────────────────────────────────────────────────
 
+    /// The number that `editor_undo` and `editor_redo` are given to show that
+    /// their caller saw this state. It moves with every edit made here, with
+    /// a save, and with others' changes, which reach no history.
+    pub(crate) fn revision(&self) -> u64 {
+        plugin_editor_api::undo::lock(&self.history).revision() + self.peer_changes
+    }
+
     /// Use the host's undo history (Pulsar-Native#931), registered under this
     /// material.
-    pub fn set_undo_service(&mut self, service: UndoService, cx: &mut App) {
-        let _ = cx;
+    /// The editor's own Undo and Redo go there too, for the `editor_undo` and
+    /// `editor_redo` tools.
+    pub fn set_undo_service(&mut self, service: UndoService, cx: &mut Context<Self>) {
         self.adopt_history(&service);
+        self.undo_hand_over = Some(super::undo_ops::hand_over(&service, cx));
         self.undo_service = Some(service);
     }
 
@@ -524,40 +593,76 @@ impl ShaderEditorPanel {
         }
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
+    /// Take the last edit back. `Err` says that the step, or a part of it,
+    /// changed nothing, for a caller that cannot see the graph.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let (history, canvas) = (self.history.clone(), self.canvas.clone());
-        let undone = plugin_editor_api::undo::lock(&history)
-            .undo(|command| {
-                canvas.update(cx, |canvas, cx| {
-                    // In a session others edit this graph: take back only what is
-                    // still as this edit left it.
-                    if ui::collab::Shared::get(cx).is_some() {
-                        let own = command.changes.still_mine(canvas.graph());
-                        canvas.undo_changes(&own, cx)
-                    } else {
-                        canvas.undo_changes(&command.changes, cx)
-                    }
-                });
-                true
-            })
-            .is_some();
-        if undone {
-            self.after_edit(cx);
+        let mut taken_back = None;
+        let undone = plugin_editor_api::undo::lock(&history).undo(|command| {
+            canvas.update(cx, |canvas, cx| {
+                // In a session others edit this graph: take back only what is
+                // still as this edit left it.
+                if ui::collab::Shared::get(cx).is_some() {
+                    let own = command.changes.still_mine(canvas.graph());
+                    taken_back = Some((own.changes.len(), command.changes.changes.len()));
+                    canvas.undo_changes(&own, cx);
+                    // Redo makes again only what was taken back.
+                    command.commands = own.commands();
+                    command.changes = own;
+                } else {
+                    canvas.undo_changes(&command.changes, cx)
+                }
+            });
+            true
+        });
+        let Some(label) = undone else {
+            return Err("there is nothing to undo; nothing was changed".to_owned());
+        };
+        // A step of which nothing was taken back has nothing to make again.
+        if matches!(taken_back, Some((0, _))) {
+            plugin_editor_api::undo::lock(&history).retain_mut(|entry| !entry.commands.is_empty());
+        }
+        self.after_edit(cx);
+        match taken_back {
+            Some((0, _)) => Err(format!(
+                "\"{label}\" changed nothing: what it changed was changed by others since. The \
+                 material is as it was, and that step is gone from the history."
+            )),
+            Some((own, all)) if own < all => Err(format!(
+                "\"{label}\" was taken back only in part: the rest was changed by others since, \
+                 and stays. Redo makes again only what was taken back. Read the material again \
+                 before the next step."
+            )),
+            _ => Ok(()),
         }
     }
 
-    pub fn redo(&mut self, cx: &mut Context<Self>) {
+    /// Make the last edit taken back again. `Err` says why it could not be.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let (history, canvas) = (self.history.clone(), self.canvas.clone());
-        let redone = plugin_editor_api::undo::lock(&history)
-            .redo(|command| {
+        let mut refused = None;
+        let mut label = None;
+        let redone = plugin_editor_api::undo::lock(&history).redo(|command| {
+            label = Some(UndoEntry::label(command));
+            canvas.update(cx, |canvas, cx| {
                 canvas
-                    .update(cx, |canvas, cx| canvas.redo_commands(&command.commands, cx))
+                    .redo_commands(&command.commands, cx)
+                    .map_err(|error| refused = Some(error.to_string()))
                     .is_ok()
             })
-            .is_some();
-        if redone {
-            self.after_edit(cx);
+        });
+        // A refused step changes the history too.
+        self.after_edit(cx);
+        if redone.is_some() {
+            return Ok(());
         }
+        Err(match (label, refused) {
+            (Some(label), Some(why)) => format!(
+                "\"{label}\" could not be made again ({why}). Nothing was changed; that step and \
+                 whatever else could be redone are gone from the history."
+            ),
+            _ => "there is nothing to redo; nothing was changed".to_owned(),
+        })
     }
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
@@ -827,6 +932,15 @@ impl ShaderEditorPanel {
         let text = self.comment_input.read(cx).text().to_string();
         self.set_comment_text(index, text, cx);
         cx.notify();
+    }
+
+    /// Closes the value editor on a pin, which would hold the value it opened
+    /// with.
+    pub(super) fn close_inline_pin(&mut self, cx: &mut Context<Self>) {
+        if self.inline_pin.take().is_some() {
+            self.inline_pin_state.clear();
+            cx.notify();
+        }
     }
 
     // ── Selection helpers ──────────────────────────────────────────────────

@@ -506,6 +506,138 @@ pub const SHEEN_ROUGHNESS: &str = "sheen_roughness";
 /// The cutoff of a texture-masked graph that authors none.
 pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
 
+/// What a value of an output setting ([`OUTPUT_SETTINGS`]) may be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutputSettingKind {
+    /// `true` or `false`.
+    Bool,
+    /// A number from `min`, to `max` where there is one.
+    Number { min: f32, max: Option<f32> },
+    /// Three numbers `[r, g, b]`, or the text `"r g b"`, each from 0, to
+    /// `max` where there is one.
+    Color { max: Option<f32> },
+    /// A texture asset.
+    Texture,
+}
+
+/// A setting of the `fragment_output` node that is a property and no pin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutputSetting {
+    pub name: &'static str,
+    pub kind: OutputSettingKind,
+    /// What the material does while the output does not have the property.
+    pub unset: &'static str,
+}
+
+const fn setting(
+    name: &'static str,
+    kind: OutputSettingKind,
+    unset: &'static str,
+) -> OutputSetting {
+    OutputSetting { name, kind, unset }
+}
+
+const SHARE: OutputSettingKind = OutputSettingKind::Number {
+    min: 0.0,
+    max: Some(1.0),
+};
+
+/// Every output property this module reads that is no shader pin, for the
+/// tools that tell which settings a material's output has.
+pub const OUTPUT_SETTINGS: &[OutputSetting] = &[
+    setting(
+        BLEND,
+        OutputSettingKind::Bool,
+        "opaque, unless the opacity pin holds a number below 1",
+    ),
+    setting(
+        ALPHA_CUTOFF,
+        SHARE,
+        "0.5, where a texture's alpha masks the surface",
+    ),
+    setting(
+        DOUBLE_SIDED,
+        OutputSettingKind::Bool,
+        "as the mesh's source material says, else one-sided",
+    ),
+    setting(UNLIT, OutputSettingKind::Bool, "lit"),
+    setting(
+        EMISSIVE_LIGHTS_SCENE,
+        OutputSettingKind::Bool,
+        "as the mesh's source material says, else the emission lights the scene",
+    ),
+    setting(
+        TRANSMISSION,
+        OutputSettingKind::Number {
+            min: 0.0,
+            max: Some(helio_mats::TRANSMISSION_MAX),
+        },
+        "no light comes through, or 1 with a light_through node on the way to base_color",
+    ),
+    setting(
+        TRANSMISSION_DIRECTIONAL,
+        SHARE,
+        "0, an even glow on the far side; read only where light comes through and the material is not glass",
+    ),
+    setting(
+        SHEEN_COLOR,
+        OutputSettingKind::Color { max: Some(1.0) },
+        "no sheen",
+    ),
+    setting(
+        SHEEN_ROUGHNESS,
+        SHARE,
+        "0.5, read only with a sheen_color that is not black",
+    ),
+    setting(CLEARCOAT, SHARE, "no clear coat"),
+    setting(
+        CLEARCOAT_ROUGHNESS,
+        SHARE,
+        "0, read only with clearcoat above 0",
+    ),
+    setting(
+        SPECULAR_COLOR,
+        OutputSettingKind::Color { max: None },
+        "the plain white 4% reflection",
+    ),
+    setting(SPECULAR_WEIGHT, SHARE, "1, read only with specular_color"),
+    setting(SPECULAR_TRANSMISSION, SHARE, "not glass"),
+    setting(
+        IOR,
+        OutputSettingKind::Number {
+            min: helio_mats::MaterialGlass::MIN_IOR,
+            max: Some(helio_mats::MaterialGlass::MAX_IOR),
+        },
+        "1.5, read only for glass",
+    ),
+    setting(
+        THICKNESS,
+        OutputSettingKind::Number {
+            min: 0.0,
+            max: Some(helio_mats::MaterialGlass::MAX_THICKNESS),
+        },
+        "0 metres, a thin wall; read only for glass",
+    ),
+    setting(
+        ATTENUATION_COLOR,
+        OutputSettingKind::Color { max: Some(1.0) },
+        "clear glass; read only for glass, with attenuation_distance above 0",
+    ),
+    setting(
+        ATTENUATION_DISTANCE,
+        OutputSettingKind::Number {
+            min: 0.0,
+            max: None,
+        },
+        "clear glass; metres, read only for glass, with attenuation_color",
+    ),
+    setting(
+        SPECULAR_TRANSMISSION_TEXTURE,
+        OutputSettingKind::Texture,
+        "the whole surface transmits alike; read only for glass",
+    ),
+];
+
 fn output_property<'a>(
     graph: &'a psgc::GraphDescription,
     name: &str,
@@ -2307,5 +2439,29 @@ mod transmission_tests {
                 share > 0.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod output_setting_tests {
+    use super::OUTPUT_SETTINGS;
+
+    /// A property constant added to this module is listed, so that the tools
+    /// tell of it.
+    #[test]
+    fn every_output_property_of_this_module_is_listed() {
+        let declared: std::collections::BTreeSet<&str> = include_str!("graph.rs")
+            .lines()
+            .filter(|line| line.starts_with("pub const "))
+            .filter_map(|line| line.split_once(": &str = \"")?.1.split('"').next())
+            .collect();
+        let listed: std::collections::BTreeSet<&str> =
+            OUTPUT_SETTINGS.iter().map(|setting| setting.name).collect();
+        assert_eq!(listed, declared);
+        assert_eq!(
+            listed.len(),
+            OUTPUT_SETTINGS.len(),
+            "a setting is listed twice"
+        );
     }
 }

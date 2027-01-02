@@ -29,8 +29,14 @@ impl ShaderEditorPanel {
         div()
             .relative()
             .size_full()
-            .on_action(cx.listener(|editor, _: &plugin_editor_api::Undo, _, cx| editor.undo(cx)))
-            .on_action(cx.listener(|editor, _: &plugin_editor_api::Redo, _, cx| editor.redo(cx)))
+            .on_action(cx.listener(|editor, _: &plugin_editor_api::Undo, _, cx| {
+                // What it could not do shows on the canvas.
+                let _ = editor.undo(cx);
+            }))
+            .on_action(cx.listener(|editor, _: &plugin_editor_api::Redo, _, cx| {
+                // What it could not do shows on the canvas.
+                let _ = editor.redo(cx);
+            }))
             .child(div().size_full().child(canvas))
             .child(self.render_comment_editor(cx))
             .children(self.render_inline_pin_editor(window, cx))
