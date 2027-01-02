@@ -646,16 +646,8 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
 }
 "#;
         let routed = route_graph_texture_samples(source);
-        assert!(
-            routed.contains("material_graph_sample(material.tex_base_color, uv)"),
-            "{routed}"
-        );
-        assert!(routed.contains("material_graph_sample_level(material.tex_normal, uv, 2.0)"));
-        assert!(routed.contains(
-            "material_graph_sample_grad(material.tex_roughness, uv, vec2<f32>(1.0), vec2<f32>(1.0))"
-        ));
         // A read of something that is not the table is left alone.
-        assert!(routed.contains("textureSample(other, scene_sampler, uv)"));
+        insta::assert_snapshot!(routed);
         assert!(!routed.contains("scene_textures[material."));
 
         // The helpers call the table's read API, whose own text is the only one that
@@ -707,15 +699,14 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
         for (binding, bindless) in [(native(4), true), (expanded(2), false)] {
             let lowered = explicit_gradients(&binding.lower_scene_texture_table(&source), bindless);
             assert!(lowered.contains("let texel = scene_texture_sample_grad(slot.texture_index, uv, material_slot_gradient(slot, material_duv_dx), material_slot_gradient(slot, material_duv_dy));"));
-            assert!(lowered.contains("length(material_dn_dx) + length(material_dn_dy)"));
-            assert!(lowered.contains("textureSampleGrad(other, scene_sampler, uv * 2.0, material_duv_dx, material_duv_dy)"));
+            // The reader's own functions, the same in both binding modes.
+            let reader = &lowered[lowered.find("fn aa(").expect("the reader")..];
+            insta::assert_snapshot!("explicit_gradients_reader", reader);
             // The table's implicit functions take their derivatives first; the note and a tiled read use them.
             assert!(
                 lowered.contains("let dx = material_duv_dx;")
                     && lowered.contains("texture_demand_note(handle, entry, uv, dx, dy);")
             );
-            assert!(lowered.contains("((uv.x) - (uv.x))"));
-            assert!(lowered.contains("((uv.y) - (uv.y))"));
             for implicit in ["textureSample(", "dpdx", "dpdy", "fwidth"] {
                 assert!(
                     !lowered.contains(implicit),
@@ -789,22 +780,8 @@ fn graph(material: GpuMaterial, uv: vec2<f32>) -> f32 {{
     let z = textureSample(scene_textures[material.tex_roughness], scene_sampler, (w));
 ";
         let out = super::uv_transform_gradients(source, "uv", ["DX", "DY"]);
-        assert!(out.contains("let t_ddx = material_uv_transform_linear(vec4<f32>((vec2<f32>(0.0, 0.0)), (vec2<f32>(2.0, 2.0))), vec4<f32>(sin((0.0)), cos((0.0)), 0.0, 0.0), DX);"), "{out}");
-        assert!(out.contains("let s_ddy = material_uv_transform_linear(vec4<f32>((vec2<f32>(0.5, 0.0)), (vec2<f32>(1.0, 1.0))), vec4<f32>(sin((0.3)), cos((0.3)), 0.0, 0.0), t_ddy);"), "{out}");
-        assert!(out.contains(
-            "textureSampleGrad(scene_textures[material.tex_base_color], scene_sampler, s, s_ddx, s_ddy)"
-        ), "{out}");
-        assert!(
-            out.contains("textureSample(scene_textures[material.tex_normal], scene_sampler, (a))"),
-            "{out}"
-        );
+        insta::assert_snapshot!(out);
         assert!(!out.contains("w_ddx"), "{out}");
-        assert!(
-            out.contains(
-                "textureSample(scene_textures[material.tex_roughness], scene_sampler, (w))"
-            ),
-            "{out}"
-        );
 
         // Without a transform the source is untouched.
         let plain = "    let y = textureSample(t, s, (uv));\n";
