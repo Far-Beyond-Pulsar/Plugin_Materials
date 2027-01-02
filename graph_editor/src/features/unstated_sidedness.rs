@@ -13,6 +13,8 @@
 //! project's two-sided-named materials that state nothing are listed with the
 //! same fix. Re-importing a glTF also restores its mesh's sidedness.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

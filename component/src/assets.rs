@@ -20,6 +20,8 @@
 //! (a surface document, a graph save, or a texture a loaded graph samples),
 //! for the engine's asset reloads.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};

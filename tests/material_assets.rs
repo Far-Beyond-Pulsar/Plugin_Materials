@@ -17,6 +17,9 @@
 //! derives the draw, which the render acceptance tests cover.
 
 // The plugin as a game links it: its root, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use materials_plugin as _;
 // The meshes as a game links them: their root registers the mesh class a
 // level decodes.
