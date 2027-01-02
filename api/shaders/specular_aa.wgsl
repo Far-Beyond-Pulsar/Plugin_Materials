@@ -30,14 +30,21 @@ fn specular_aa_kernel(turn: f32) -> f32 {
     return min(2.0 * SPECULAR_AA_VARIANCE * turn, SPECULAR_AA_CLAMP);
 }
 
+// The squared turn that the pixel covers and the drawn triangle's own normal
+// does not show: a flat facet narrower than the pixel, whose neighbours face
+// elsewhere. The drawer sets it before it evaluates the material, where its
+// geometry knows (`helio_mesh_api::FACETS_SNIPPET`); 0: nothing known.
+var<private> specular_aa_facet_turn: f32 = 0.0;
+
 // Perceptual `roughness` widened by how far the geometric normal `n` turns
 // across a pixel (Kaplanyan et al. 2016, with Filament's variance and
-// clamp): curved and finely tessellated surfaces stop sparkling. Screen
+// clamp): curved and finely tessellated surfaces stop sparkling. The turn is
+// the triangle's or `specular_aa_facet_turn`, whichever is more. Screen
 // derivatives: fragment stage, uniform control flow.
 fn geometric_roughness(roughness: f32, n: vec3<f32>) -> f32 {
     let du = dpdx(n);
     let dv = dpdy(n);
-    let kernel = specular_aa_kernel(dot(du, du) + dot(dv, dv));
+    let kernel = specular_aa_kernel(max(dot(du, du) + dot(dv, dv), specular_aa_facet_turn));
     let a = roughness * roughness;
     return sqrt(sqrt(min(a * a + kernel, 1.0)));
 }

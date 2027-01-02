@@ -26,6 +26,9 @@ impl SurfaceValues {
         if self.double_sided {
             flags |= crate::FLAG_DOUBLE_SIDED;
         }
+        if self.vertex_colors {
+            flags |= crate::FLAG_VERTEX_COLOR;
+        }
         GpuMaterial {
             base_color: [
                 self.base_color[0],
@@ -229,6 +232,27 @@ mod tests {
         assert_eq!(
             leaf.row([GpuMaterial::NO_TEXTURE; 5]).flags,
             crate::FLAG_DOUBLE_SIDED
+        );
+    }
+
+    /// A mesh saved before the switch existed reads as untinted, and one that is
+    /// not tinted is saved as it was.
+    #[test]
+    fn a_surface_tinted_by_its_vertices_says_so_in_its_row() {
+        let plain = SurfaceValues::default();
+        let saved = serde_json::to_string(&plain).unwrap();
+        assert!(!saved.contains("vertex_colors"));
+        assert_eq!(
+            serde_json::from_str::<SurfaceValues>(&saved).unwrap(),
+            plain
+        );
+        let tinted = SurfaceValues {
+            vertex_colors: true,
+            ..plain
+        };
+        assert_eq!(
+            tinted.row([GpuMaterial::NO_TEXTURE; 5]).flags,
+            crate::FLAG_VERTEX_COLOR
         );
     }
 

@@ -165,6 +165,7 @@ fn read_document(
             SourceAlpha::Opaque
         },
         double_sided: false,
+        vertex_colors: false,
         ..*fallback
     };
     ReadSurface {
@@ -174,6 +175,7 @@ fn read_document(
             images: Vec::new(),
             factors: Some(factors),
             double_sided: false,
+            vertex_colors: false,
         },
         roughness_channel: 0,
         metallic_channel: 0,
@@ -191,6 +193,8 @@ struct Feed {
     channel: Option<usize>,
     green_down: bool,
     strength: f32,
+    /// Whether the mesh's vertex colours multiply it.
+    vertex_colors: bool,
     /// Whether the graph does more on the way than is carried.
     computed: bool,
 }
@@ -213,6 +217,18 @@ fn number(node: &psgc::NodeInstance, property: &str) -> Option<Vec<f32>> {
         .and_then(crate::graph_nodes::numbers)
 }
 
+/// The graph node that reads the mesh's vertex colour.
+const VERTEX_COLOR: &str = "vertex_color";
+
+/// Whether `node` is the vertex colour, its alpha replaced or not.
+fn is_vertex_color(graph: &psgc::GraphDescription, node: Option<&psgc::NodeInstance>) -> bool {
+    let node = match node {
+        Some(node) if node.node_type == "with_alpha" => source_of(graph, &node.id, "color"),
+        node => node,
+    };
+    node.is_some_and(|node| node.node_type == VERTEX_COLOR)
+}
+
 /// Follow what feeds `pin` of `output`; `None` when nothing is connected.
 fn follow(
     graph: &psgc::GraphDescription,
@@ -227,6 +243,7 @@ fn follow(
         channel: None,
         green_down: false,
         strength: 1.0,
+        vertex_colors: false,
         computed: false,
     };
     let mut seen = std::collections::HashSet::new();
@@ -255,6 +272,10 @@ fn follow(
             feed.texture = Some((texture.to_string(), transform, set));
             break;
         }
+        if node.node_type == VERTEX_COLOR {
+            feed.vertex_colors = true;
+            break;
+        }
         let next = |name: &str| source_of(graph, &node.id, name);
         let followed = match node.node_type.as_str() {
             "component_r" | "component_g" | "component_b" | "component_a" => {
@@ -268,6 +289,7 @@ fn follow(
             }
             crate::graph_nodes::COLOR_TINT => {
                 match number(node, "tint") {
+                    _ if is_vertex_color(graph, next("tint")) => feed.vertex_colors = true,
                     Some(tint) if next("tint").is_none() => {
                         for (factor, value) in feed.factor.iter_mut().zip(tint) {
                             *factor *= value;
@@ -341,7 +363,7 @@ fn follow(
         };
         node = followed;
     }
-    if feed.texture.is_none() {
+    if feed.texture.is_none() && !feed.vertex_colors {
         feed.computed = true;
     }
     if feed.computed {
@@ -397,10 +419,15 @@ fn read_graph(
         .filter(|c| c.len() >= 3)
         .map_or([1.0; 4], |c| [c[0], c[1], c[2], 1.0]);
     let mut base_texture = None;
+    let mut vertex_colors = false;
     if let Some(feed) = follow(&graph, &output_id, "base_color", &mut lost) {
         base_color = [1.0; 4];
-        if image_of(&feed, SourceImageRole::BaseColor, &mut lost) {
+        vertex_colors = feed.vertex_colors;
+        let textured = image_of(&feed, SourceImageRole::BaseColor, &mut lost);
+        if textured || vertex_colors {
             base_color = [feed.factor[0], feed.factor[1], feed.factor[2], 1.0];
+        }
+        if textured {
             base_texture = feed.texture.map(|t| t.0);
         }
     }
@@ -521,9 +548,11 @@ fn read_graph(
                 emissive,
                 alpha,
                 double_sided: graph::double_sided_set(&graph).unwrap_or(fallback.double_sided),
+                vertex_colors,
                 ..*fallback
             }),
             double_sided: false,
+            vertex_colors: false,
         },
         roughness_channel,
         metallic_channel,
