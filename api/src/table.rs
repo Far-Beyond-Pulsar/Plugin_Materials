@@ -459,6 +459,18 @@ impl MaterialTextureTable {
         Ok(changed)
     }
 
+    /// [`Self::set_view`] inside a batch: a refusal must not leave `view_refs`
+    /// on slots that the batch has already emptied.
+    fn set_view_in_batch(
+        &mut self,
+        device_features: wgpu::Features,
+        slot: usize,
+        texture: Option<&wgpu::Texture>,
+    ) -> Result<bool, String> {
+        self.set_view(device_features, slot, texture)
+            .inspect_err(|_| self.refresh_refs())
+    }
+
     /// [`Self::set`] without pointing the bindings at the new view yet: a sync that
     /// changes many slots refreshes once ([`Self::refresh_refs`]), not once each.
     fn set_view(
@@ -612,7 +624,8 @@ impl MaterialTextureTable {
             rewrite_entries = true;
             self.stats.resyncs += 1;
             for slot in 0..store.physical_extent() as usize {
-                views_changed |= self.set_view(features, slot, store.texture_at(slot as u32))?;
+                views_changed |=
+                    self.set_view_in_batch(features, slot, store.texture_at(slot as u32))?;
                 report.physical += 1;
             }
         } else {
@@ -626,7 +639,7 @@ impl MaterialTextureTable {
                     }
                     TextureChange::Physical { slot, texture } => {
                         views_changed |=
-                            self.set_view(features, *slot as usize, texture.as_ref())?;
+                            self.set_view_in_batch(features, *slot as usize, texture.as_ref())?;
                         report.physical += 1;
                     }
                     _ => {}
@@ -822,6 +835,7 @@ impl MaterialTextureTable {
         self.shared_views = None;
         for entry in &self.slots {
             self.view_refs.push(match entry {
+                // SAFETY: as for `fallback`.
                 Some((_, view)) => unsafe { &*(view as *const wgpu::TextureView) },
                 None => fallback,
             });
