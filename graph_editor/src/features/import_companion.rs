@@ -8,6 +8,8 @@
 //! where the source states them, and offers each as the default material of
 //! the mesh slots that draw it.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::path::Path;
 
 use materials_component::graph::{
@@ -15,7 +17,7 @@ use materials_component::graph::{
     SPECULAR_TRANSMISSION, SPECULAR_TRANSMISSION_TEXTURE, THICKNESS, TRANSMISSION,
 };
 use materials_component::graph_nodes::{
-    COLOR_TINT, TEXTURE_TRANSFORM, texture_transform_properties,
+    texture_transform_properties, COLOR_TINT, TEXTURE_TRANSFORM,
 };
 use plugin_editor_api::{
     CompanionOutput, ImportCompanion, ImportCompanionContext, ImportOffer, ImportProbe,
@@ -27,7 +29,7 @@ use psgc::{
 
 use crate::definitions::NodeDefinitions;
 use crate::features::unstated_sidedness;
-use crate::io::formats::{ShaderAsset, serialize_shader_with_header};
+use crate::io::formats::{serialize_shader_with_header, ShaderAsset};
 
 /// The id stored with an import, so a re-import runs this companion again.
 pub const COMPANION_ID: &str = "pulsar.shader.material_from_images";
@@ -903,12 +905,10 @@ mod tests {
         };
         assert!(feeds("sample_2", "texel") && feeds("uv", "uv"));
         assert!(feeds("normal_in", "normal") && feeds("position_in", "position"));
-        assert!(
-            graph
-                .connections
-                .iter()
-                .all(|c| !(c.source_node == "sample_2" && c.target_node == "output"))
-        );
+        assert!(graph
+            .connections
+            .iter()
+            .all(|c| !(c.source_node == "sample_2" && c.target_node == "output")));
         assert_eq!(
             graph.nodes["sample_1"].properties["texture"],
             serde_json::json!("mr.png")
@@ -925,18 +925,14 @@ mod tests {
             |path| Ok(path.to_string_lossy().into_owned()),
         )
         .unwrap();
-        assert!(
-            graph
-                .connections
-                .iter()
-                .all(|c| c.target_pin != "ambient_occlusion")
-        );
-        assert!(
-            graph
-                .connections
-                .iter()
-                .any(|c| c.target_pin == "base_color")
-        );
+        assert!(graph
+            .connections
+            .iter()
+            .all(|c| c.target_pin != "ambient_occlusion"));
+        assert!(graph
+            .connections
+            .iter()
+            .any(|c| c.target_pin == "base_color"));
         let separate = build_graph(
             &surface(&[
                 (SourceImageRole::BaseColor, "a.png"),
@@ -945,12 +941,10 @@ mod tests {
             |path| Ok(path.to_string_lossy().into_owned()),
         )
         .unwrap();
-        assert!(
-            separate
-                .connections
-                .iter()
-                .any(|c| c.target_pin == "ambient_occlusion")
-        );
+        assert!(separate
+            .connections
+            .iter()
+            .any(|c| c.target_pin == "ambient_occlusion"));
     }
 
     /// An image the source reads from UV set 1 is sampled at a `frag_uv1` node; the others
@@ -1083,8 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn a_single_surface_model_gets_one_material_named_for_the_model_and_images_outside_the_project_are_copied_flat()
-     {
+    fn a_single_surface_model_gets_one_material_named_for_the_model_and_images_outside_the_project_are_copied_flat(
+    ) {
         let outside = TempDir::new();
         let project = TempDir::new();
         let root = project.path();
@@ -1450,7 +1444,7 @@ mod tests {
             );
         }
         // A two-sided source says so; a one-sided one writes nothing.
-        assert!(materials_component::graph::double_sided(&graph) == false);
+        assert!(!materials_component::graph::double_sided(&graph));
         surface.factors = Some(plugin_editor_api::SourceFactors {
             double_sided: true,
             ..factors(SourceAlpha::Opaque)

@@ -847,7 +847,7 @@ mod tests {
                             if *named == eye {
                                 if let Some(last) = last {
                                     assert!(
-                                        at - last <= 2 * eyes as usize - 1,
+                                        at - last < 2 * eyes as usize,
                                         "{layout:?} {eyes} eyes: eye {eye} waited {}",
                                         at - last
                                     );

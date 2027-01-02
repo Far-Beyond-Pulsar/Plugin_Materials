@@ -3,6 +3,9 @@
 //! them back.
 
 // The plugins as a game links them: their roots, with every registration.
+
+#![expect(clippy::disallowed_methods)]
+
 use materials_plugin as _;
 use meshes_plugin as _;
 

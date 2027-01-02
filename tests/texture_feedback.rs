@@ -492,7 +492,7 @@ impl Scene {
             mapped_at_creation: false,
         });
         let depth_view = feedback::eye_depth_view(&depth, layer);
-        let graph_textures = helio_mats::create_empty_graph_textures(&device);
+        let graph_textures = helio_mats::create_empty_graph_textures(device);
         let textures = helio_mats::MaterialTextureBindings {
             material_textures: &rows,
             texture_views: &view_refs,
@@ -566,7 +566,7 @@ impl Scene {
         gpu.queue
             .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         gpu.queue
-            .write_buffer(&self.demand, 0, &vec![0xFFu8; SLOTS * 4]);
+            .write_buffer(&self.demand, 0, &[0xFFu8; SLOTS * 4]);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         self.encode(&mut encoder, params.origin);
         gpu.queue.submit([encoder.finish()]);
@@ -1094,7 +1094,7 @@ fn run_eyes(scenes: &[Scene; 2], eyes: &[usize], origin: [u32; 2]) -> Vec<u32> {
     first
         .gpu
         .queue
-        .write_buffer(&first.demand, 0, &vec![0xFFu8; SLOTS * 4]);
+        .write_buffer(&first.demand, 0, &[0xFFu8; SLOTS * 4]);
     let mut encoder = first.gpu.device.create_command_encoder(&Default::default());
     for eye in eyes {
         scenes[*eye].encode(&mut encoder, origin);
@@ -1270,7 +1270,7 @@ mod frame_path {
         // (`tests/texture_tiled.rs`).
         let Some(gpu) = gpu(true) else { return };
         let (device, queue) = (Arc::new(gpu.device.clone()), Arc::new(gpu.queue.clone()));
-        let features = device.features();
+        let _features = device.features();
 
         // A scene's mirror on the device, with a texture store the table reads.
         let ctx = EngineGpuContext::new(Arc::clone(&device), Arc::clone(&queue));

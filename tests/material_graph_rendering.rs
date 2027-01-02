@@ -611,7 +611,7 @@ impl Gpu {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let view_refs = [&views[0], &views[1]];
         let mut entries = Vec::new();
-        let identity_entries = helio_mats::create_identity_entries(&device, view_refs.len().max(1));
+        let identity_entries = helio_mats::create_identity_entries(device, view_refs.len().max(1));
         if normals == Some(NormalForm::Bc5) {
             // What the owner writes when it binds a BC5 normal map: mode 1 in the entry of
             // id 1 (physical slot 1, generation 0: the handle is 1).
@@ -643,7 +643,7 @@ impl Gpu {
             &identity_entries,
             &graph_textures,
         );
-        let demand = helio_mats::create_demand_buffer(&device, 2);
+        let demand = helio_mats::create_demand_buffer(device, 2);
         binding_config.append_demand_bind_group_entry(&mut entries, 2, &demand);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
