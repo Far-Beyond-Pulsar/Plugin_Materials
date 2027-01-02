@@ -285,6 +285,7 @@ mod tests {
             )],
             factors: None,
             double_sided: false,
+            vertex_colors: false,
         }
     }
 

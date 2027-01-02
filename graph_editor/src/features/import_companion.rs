@@ -423,6 +423,44 @@ fn add_constants(graph: &mut GraphDescription, surface: &SourceSurface) {
     }
 }
 
+/// Multiply the base colour by the mesh's vertex colours where the source does
+/// (glTF's `COLOR_0`). Their alpha counts only in a blended surface; the
+/// others get it opaque, for a mask painted there is not a hole.
+fn add_vertex_colors(graph: &mut GraphDescription, surface: &SourceSurface) -> Result<(), String> {
+    let factors = surface.factors.unwrap_or_default();
+    if !(factors.vertex_colors || surface.vertex_colors) {
+        return Ok(());
+    }
+    graph.add_node(node("vertex_color", "vertex_color", 450.0, 500.0)?);
+    let mut paint = "vertex_color";
+    if factors.alpha != SourceAlpha::Blend {
+        let mut opaque = node("vertex_color_opaque", "with_alpha", 525.0, 500.0)?;
+        opaque.properties.insert("alpha".into(), 1.0.into());
+        graph.add_node(opaque);
+        connect(graph, paint, "vertex_color_opaque", "color");
+        paint = "vertex_color_opaque";
+    }
+    let mut tint = node("vertex_tint", COLOR_TINT, 750.0, 300.0)?;
+    let base = graph
+        .connections
+        .iter()
+        .position(|c| c.target_node == "output" && c.target_pin == "base_color")
+        .map(|at| graph.connections.remove(at).source_node);
+    if let Some(base) = base {
+        graph.add_node(tint);
+        connect(graph, &base, "vertex_tint", "color");
+        connect(graph, paint, "vertex_tint", "tint");
+    } else {
+        let [r, g, b, _] = factors.base_color;
+        tint.properties
+            .insert("tint".into(), serde_json::json!([r, g, b, 1.0]));
+        graph.add_node(tint);
+        connect(graph, paint, "vertex_tint", "color");
+    }
+    connect(graph, "vertex_tint", "output", "base_color");
+    Ok(())
+}
+
 /// The factor an image of `role` is multiplied by on its way to `pin`, where
 /// the source states one other than 1.
 fn factor_of(surface: &SourceSurface, role: SourceImageRole, pin: &str) -> Option<Factor> {
@@ -721,6 +759,7 @@ fn build_graph(
         }
     }
     add_constants(&mut graph, surface);
+    add_vertex_colors(&mut graph, surface)?;
     Ok(graph)
 }
 
@@ -872,6 +911,7 @@ mod tests {
                 .map(|(role, file)| SourceImage::new(*role, PathBuf::from(file)))
                 .collect(),
             double_sided: false,
+            vertex_colors: false,
         }
     }
 
@@ -1056,6 +1096,7 @@ mod tests {
                 images: vec![],
                 factors: None,
                 double_sided: false,
+                vertex_colors: false,
             },
         ];
         let context = ImportCompanionContext {
@@ -1100,6 +1141,7 @@ mod tests {
                 outside.path().join("a_BaseColor.jpg"),
             )],
             double_sided: false,
+            vertex_colors: false,
         }];
         let context = ImportCompanionContext {
             project_root: root,
@@ -1189,6 +1231,7 @@ mod tests {
             factors: None,
             images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
             double_sided: false,
+            vertex_colors: false,
         };
         let material = root.join("decal.material");
         write_material(&material, root, &surface, root).unwrap();
@@ -1224,6 +1267,7 @@ mod tests {
             specular_weight: 1.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.0,
+            vertex_colors: false,
         }
     }
 
@@ -1244,6 +1288,7 @@ mod tests {
             images: vec![SourceImage::new(SourceImageRole::BaseColor, holes)],
             factors: Some(factors(SourceAlpha::Blend)),
             double_sided: false,
+            vertex_colors: false,
         };
         let material = root.join("decal.material");
         write_material(&material, root, &surface, root).unwrap();
@@ -1292,6 +1337,62 @@ mod tests {
             materials_component::graph::opacity_mask(&graph),
             materials_component::graph::GraphMask::None
         );
+    }
+
+    /// A source that multiplies its colour by its mesh's vertex colours gets the
+    /// node that reads them, over its image or its constant, and an export of the
+    /// graph finds them again. Only a blended surface keeps their alpha.
+    #[test]
+    fn vertex_colours_multiply_the_base_colour() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let image = root.join("wall.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+            .save(&image)
+            .unwrap();
+        for (images, alpha) in [
+            (vec![image.clone()], SourceAlpha::Opaque),
+            (vec![image], SourceAlpha::Blend),
+            (Vec::new(), SourceAlpha::Opaque),
+        ] {
+            let textured = !images.is_empty();
+            let surface = SourceSurface {
+                slot: 0,
+                name: "wall".into(),
+                images: images
+                    .into_iter()
+                    .map(|image| SourceImage::new(SourceImageRole::BaseColor, image))
+                    .collect(),
+                factors: Some(plugin_editor_api::SourceFactors {
+                    vertex_colors: true,
+                    ..factors(alpha)
+                }),
+                double_sided: false,
+                vertex_colors: false,
+            };
+            let mut graph = build_graph(&surface, |_| Ok("wall.png".into())).unwrap();
+            add_coverage(&mut graph, &surface).unwrap();
+            assert_eq!(
+                graph.nodes.contains_key("vertex_color_opaque"),
+                alpha != SourceAlpha::Blend
+            );
+            let preview = materials_component::graph_preview::compile_graph(&graph, root).unwrap();
+            let program = materials_component::preview_program::program_source(&preview).unwrap();
+            assert!(program.contains("let vertex_color = material_vertex_color;"));
+            crate::features::compilation::compiler::validate_wgsl(&program).unwrap();
+
+            let saved = root.join("wall.material");
+            write_material(&saved, root, &surface, root).unwrap();
+            use asset_export::SurfaceReader;
+            let read = materials_component::export::MaterialSurfaceReader
+                .read(root, "wall.material", &Default::default())
+                .expect("a material")
+                .unwrap();
+            let found = read.surface.factors.unwrap();
+            assert!(found.vertex_colors);
+            assert_eq!(read.surface.images.len(), usize::from(textured));
+            std::fs::remove_dir_all(&saved).unwrap();
+        }
     }
 
     /// A foliage stencil gets a grazing gloss on its roughness and a per-instance
@@ -1553,6 +1654,7 @@ mod tests {
                 ),
             ],
             double_sided: false,
+            vertex_colors: false,
         }
     }
 

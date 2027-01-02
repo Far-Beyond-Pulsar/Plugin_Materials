@@ -92,6 +92,10 @@ const MATERIAL_FLAG_TRANSMISSIVE: u32 = 4096u;
 // `helio_mats::FLAG_SPECULAR_TRANSMISSION`: glass (`material_glass`).
 const MATERIAL_FLAG_SPECULAR_TRANSMISSION: u32 = 8192u;
 
+// `helio_mats::FLAG_VERTEX_COLOR`: the base colour is multiplied by the
+// mesh's vertex colour (`material_vertex_color`).
+const MATERIAL_FLAG_VERTEX_COLOR: u32 = 1u << 15u;
+
 // `helio_mats::MATERIAL_CLASS_*`.
 const MATERIAL_CLASS_DEFAULT: u32 = 0u;
 const MATERIAL_CLASS_CLEAR_COAT: u32 = 1u;

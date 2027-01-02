@@ -1,0 +1,27 @@
+---
+source: plugins/vendor/materials/api/src/scene_table.rs
+expression: declarations(&expanded)
+---
+@group(1) @binding(2) var scene_sampler: sampler;
+@group(1) @binding(3) var scene_texture_0: texture_2d<f32>;
+@group(1) @binding(4) var scene_texture_1: texture_2d<f32>;
+@group(1) @binding(5) var scene_texture_2: texture_2d<f32>;
+const SCENE_TEXTURE_CAPACITY: u32 = 3u;
+@group(1) @binding(6) var<storage, read> scene_texture_entries: array<vec2<u32>>;
+@group(1) @binding(7) var<storage, read> material_graph_textures: array<u32>;
+const TEXTURE_HANDLE_ID_MASK: u32 = 16777215u;
+const TEXTURE_HANDLE_GENERATION_SHIFT: u32 = 24u;
+const TEXTURE_NONE_HANDLE: u32 = 4294967295u;
+const TEXTURE_ENTRY_PHYSICAL_MASK: u32 = 65535u;
+const TEXTURE_ENTRY_GENERATION_SHIFT: u32 = 16u;
+const TEXTURE_ENTRY_SAMPLER_SHIFT: u32 = 24u;
+const TEXTURE_ENTRY_MODE_SHIFT: u32 = 27u;
+const TEXTURE_ENTRY_FIRST_LEVEL_MASK: u32 = 31u;
+const TEXTURE_ENTRY_PAYLOAD_SHIFT: u32 = 5u;
+const TEXTURE_MODE_PLAIN: u32 = 0u;
+const TEXTURE_MODE_NORMAL_RG: u32 = 1u;
+const TEXTURE_MODE_TILED: u32 = 2u;
+const TEXTURE_TILED_BASE_BITS: u32 = 20u;
+const TEXTURE_TILED_BASE_MASK: u32 = 1048575u;
+const TEXTURE_TILED_BASE_UNIT: u32 = 4u;
+@group(1) @binding(8) var<storage, read_write> texture_demand: array<atomic<u32>>;
