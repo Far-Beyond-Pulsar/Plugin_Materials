@@ -4,7 +4,7 @@
 //! A shader with a storage write has side effects, and the hardware then
 //! cannot reject a fragment by depth before it runs: every hidden fragment is
 //! shaded, and would record demand for a surface nobody sees. Measured on an
-//! RTX 4090 (`tests/texture_feedback_bench.rs`, 12 layers of 1080p over a depth
+//! RTX 4090 (`benches/texture_feedback_bench.rs`, 12 layers of 1080p over a depth
 //! prepass, four textures a pixel) noting from the shading shader cost 1.43 ms
 //! against 0.02 without. So a kind's shading pass never records
 //! ([`crate::without_texture_demand`]); the kind registers a **feedback pass**
@@ -61,7 +61,7 @@ pub const DIVISORS: [u32; 5] = [1, 2, 4, 8, 16];
 /// The default frames between two feedback runs (1: every frame). The pass
 /// re-draws the kind's geometry, so what it costs follows the geometry (the
 /// vertex work and the rasteriser of the shading pass it mirrors; measured in
-/// `tests/texture_feedback_bench.rs`), not the overdraw: running it on every
+/// `benches/texture_feedback_bench.rs`), not the overdraw: running it on every
 /// `period`th render divides that by `period`, and a texture's mip is held for
 /// seconds by the host (the demand delays), so a measurement every few frames
 /// loses nothing but the time a surface one pixel across takes to be sampled.
