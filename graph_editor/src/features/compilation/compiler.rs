@@ -17,9 +17,9 @@ impl ShaderEditorPanel {
     ) {
         const MAX_HISTORY_ENTRIES: usize = 2000;
 
-        let now = chrono::Local::now();
+        let now = jiff::ZonedDateTime::now();
         self.compilation_history.push(CompilationHistoryEntry {
-            timestamp: now.format("%H:%M:%S").to_string(),
+            timestamp: now.strftime("%H:%M:%S").to_string(),
             state,
             stage: stage.into(),
             message: message.into(),

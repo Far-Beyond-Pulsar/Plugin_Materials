@@ -46,7 +46,7 @@ helio-mats = { workspace = true }
 uuid = { workspace = true }
 smol = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 image = { workspace = true, features = ["tiff"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
