@@ -1,0 +1,12 @@
+---
+source: plugins/vendor/materials/api/src/shader.rs
+expression: routed
+---
+
+fn graph(material: GpuMaterial, uv: vec2<f32>) -> vec4<f32> {
+    let a = material_graph_sample(material.tex_base_color, uv);
+    let b = material_graph_sample_level(material.tex_normal, uv, 2.0);
+    let c = material_graph_sample_grad(material.tex_roughness, uv, vec2<f32>(1.0), vec2<f32>(1.0));
+    let d = textureSample(other, scene_sampler, uv);
+    return a + b + c + d;
+}
