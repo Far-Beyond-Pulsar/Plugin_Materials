@@ -644,6 +644,166 @@ fn parse_properties(value: Option<Value>) -> Result<serde_json::Map<String, Valu
     }
 }
 
+/// Refuses properties `node` does not take, and values its input pins, its
+/// constant or the output's settings cannot hold. A node takes its input pins,
+/// the properties its definition starts it with, the properties it already has,
+/// and `fragment_output` the [`OUTPUT_SETTINGS`]. A `null` takes a property
+/// away.
+fn check_properties(
+    node: &NodeInstance,
+    properties: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    let definitions = NodeDefinitions::load();
+    let definition = definitions.get_node_definition(&node.node_type);
+    let settings = if node.node_type == "fragment_output" {
+        OUTPUT_SETTINGS
+    } else {
+        &[]
+    };
+    let mut accepted = std::collections::BTreeSet::new();
+    accepted.extend(node.inputs.iter().map(|pin| pin.id.as_str()));
+    accepted.extend(node.properties.keys().map(String::as_str));
+    accepted.extend(settings.iter().map(|setting| setting.name));
+    if let Some(definition) = definition {
+        accepted.extend(definition.inputs.iter().map(|pin| pin.id.as_str()));
+        accepted.extend(definition.properties.keys().map(String::as_str));
+    }
+
+    for (key, value) in properties {
+        if !accepted.contains(key.as_str()) {
+            let names = accepted.iter().copied().collect::<Vec<_>>().join(", ");
+            return Err(anyhow!(
+                "`{key}` is not a property of {}, which takes {}. Nothing was changed.",
+                node.node_type,
+                if names.is_empty() { "none" } else { &names }
+            ));
+        }
+        if value.is_null() {
+            continue;
+        }
+        let refused =
+            |wanted: String| anyhow!("`{key}` takes {wanted}, not {value}. Nothing was changed.");
+        if let Some(setting) = settings.iter().find(|setting| setting.name == key) {
+            check_setting(setting.kind, value).map_err(refused)?;
+            continue;
+        }
+        let pin_type = node
+            .inputs
+            .iter()
+            .find(|pin| &pin.id == key)
+            .map(|pin| crate::types::type_name(pin.data_type()))
+            .or_else(|| {
+                let pin = definition?.inputs.iter().find(|pin| &pin.id == key)?;
+                Some(crate::types::type_name(&pin.data_type))
+            });
+        // A constant's value is of the type it puts out.
+        let constant_type = || {
+            (key == "value" && node.node_type.ends_with("_constant"))
+                .then(|| node.outputs.first())
+                .flatten()
+                .map(|pin| crate::types::type_name(pin.data_type()))
+        };
+        if let Some(name) = pin_type.or_else(constant_type) {
+            check_pin_value(name, value).map_err(refused)?;
+        }
+    }
+    Ok(())
+}
+
+/// A finite number, or one typed as text, as the graph editor's fields store it.
+fn number_of(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|number: &f64| number.is_finite())
+}
+
+fn is_bool(value: &Value) -> bool {
+    value.is_boolean() || matches!(value.as_str().map(str::trim), Some("true" | "false"))
+}
+
+/// Whether a setting of the output can hold `value`; the error says what it can.
+fn check_setting(kind: OutputSettingKind, value: &Value) -> Result<(), String> {
+    let within = |number: f64, min: f32, max: Option<f32>| {
+        number as f32 >= min && max.is_none_or(|max| number as f32 <= max)
+    };
+    let range = |min: f32, max: Option<f32>| match max {
+        Some(max) => format!("from {min} to {max}"),
+        None => format!("from {min}"),
+    };
+    match kind {
+        OutputSettingKind::Bool if is_bool(value) => Ok(()),
+        OutputSettingKind::Bool => Err("true or false".to_owned()),
+        OutputSettingKind::Number { min, max } => number_of(value)
+            .filter(|&number| within(number, min, max))
+            .map(|_| ())
+            .ok_or_else(|| format!("a number {}", range(min, max))),
+        OutputSettingKind::Color { max } => {
+            let channels: Option<Vec<f64>> = match value {
+                Value::Array(items) => items.iter().map(Value::as_f64).collect(),
+                Value::String(text) => text
+                    .split_whitespace()
+                    .map(|part| part.parse().ok())
+                    .collect(),
+                _ => None,
+            };
+            channels
+                .filter(|channels| {
+                    channels.len() == 3 && channels.iter().all(|&c| within(c, 0.0, max))
+                })
+                .map(|_| ())
+                .ok_or_else(|| format!("[r, g, b] or \"r g b\", each {}", range(0.0, max)))
+        }
+        OutputSettingKind::Texture if value.is_string() => Ok(()),
+        OutputSettingKind::Texture => Err("a texture's path or asset id".to_owned()),
+    }
+}
+
+/// Whether a pin of the WGSL type `name` can hold `value`, as a number, a
+/// boolean, an array, or any of them typed as text; blank text is the type's
+/// default. Types not listed here are not judged.
+fn check_pin_value(name: &str, value: &Value) -> Result<(), String> {
+    let text = value.as_str().map(str::trim);
+    if text == Some("") {
+        return Ok(());
+    }
+    let (fits, wanted) = match name {
+        "f32" => (number_of(value).is_some(), "a number".to_owned()),
+        "i32" | "int" => (
+            value.as_i64().or_else(|| text?.parse().ok()).is_some(),
+            "a whole number".to_owned(),
+        ),
+        "u32" | "uint" => (
+            value.as_u64().or_else(|| text?.parse().ok()).is_some(),
+            "a whole number from 0".to_owned(),
+        ),
+        "bool" => (is_bool(value), "true or false".to_owned()),
+        "vec2<f32>" | "vec3<f32>" | "vec4<f32>" => {
+            let width = match name {
+                "vec2<f32>" => 2,
+                "vec3<f32>" => 3,
+                _ => 4,
+            };
+            let array = match text {
+                Some(text) => serde_json::from_str::<Value>(text).ok(),
+                None => Some(value.clone()),
+            };
+            let fits = array
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.len() == width && items.iter().all(Value::is_number));
+            (fits, format!("an array of {width} numbers"))
+        }
+        "TextureSrc" => (value.is_string(), "a texture's path or asset id".to_owned()),
+        _ => return Ok(()),
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(wanted)
+    }
+}
+
 /// The editor's profile, for the rules the canvas judges and builds edits by.
 fn shader_profile() -> ShaderProfile {
     ShaderProfile::new(Arc::new(PinPreviews::new()))
@@ -955,7 +1115,7 @@ pub fn material_graph_search_node_definitions(
 /// * `definition_id` - Definition id of the node to add, from material_graph_search_node_definitions.
 /// * `x` - Horizontal position on the graph.
 /// * `y` - Vertical position on the graph.
-/// * `properties` - JSON object of property names and values to set on the new node.
+/// * `properties` - JSON object of property names and values to set on the new node: as for material_graph_update_node's `properties_merge`.
 /// * `connection_id` - Only for `reroute`: the wire to put it on, an id from material_graph_list_connections.
 #[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_add_node(
@@ -972,6 +1132,8 @@ pub fn material_graph_add_node(
         let node = profile
             .create_node(&definition_id, &id, position)
             .ok_or_else(|| anyhow!("Unknown node definition_id: {}", definition_id))?;
+        let properties = parse_properties(properties)?;
+        check_properties(&node, &properties)?;
         let commands = match connection_id {
             None => vec![GraphCommand::AddNode(node)],
             Some(wire_id) => {
@@ -994,7 +1156,6 @@ pub fn material_graph_add_node(
                 )?
             }
         };
-        let properties = parse_properties(properties)?;
         apply_transaction(&mut session.graph, &commands)
             .map_err(|error| anyhow!("{error}. Nothing was changed."))?;
         let node = session
@@ -1023,7 +1184,7 @@ pub fn material_graph_add_node(
 /// * `id` - Id of the node.
 /// * `x` - New horizontal position. Omit to keep it.
 /// * `y` - New vertical position. Omit to keep it.
-/// * `properties_merge` - JSON object of property names and values to set on the node. A `null` takes the property away.
+/// * `properties_merge` - JSON object of property names and values to set on the node: its input pin ids, a constant's `value`, properties it already has, and for fragment_output its settings (material_graph_search_node_definitions). A `null` takes the property away. Unknown names and values that do not fit are refused, and nothing changes.
 /// * `replace_properties` - True to drop the node's other properties when `properties_merge` is given (default false).
 #[tool(category = "material_graph", effect = "writes")]
 pub fn material_graph_update_node(
@@ -1040,6 +1201,13 @@ pub fn material_graph_update_node(
                 .nodes
                 .get_mut(&id)
                 .ok_or_else(|| anyhow!("Node not found: {}", id))?;
+            // Checked before anything moves, so that a refused call does nothing.
+            let merge = properties_merge
+                .map(|merge| parse_properties(Some(merge)))
+                .transpose()?;
+            if let Some(merge) = &merge {
+                check_properties(node, merge)?;
+            }
 
             if let Some(x) = x {
                 node.position.x = x;
@@ -1048,8 +1216,7 @@ pub fn material_graph_update_node(
                 node.position.y = y;
             }
 
-            if let Some(props) = properties_merge {
-                let parsed = parse_properties(Some(props))?;
+            if let Some(parsed) = merge {
                 if replace_properties.unwrap_or(false) {
                     node.properties.clear();
                 }
@@ -2050,6 +2217,70 @@ mod tests {
             off["node"]["properties"].get("double_sided").is_none(),
             "{off}"
         );
+
+        // Names and values the node does not take are refused, and the call
+        // changes nothing, its position included.
+        let before = tool("material_graph_get_node", json!({ "id": output })).unwrap();
+        for (merge, says) in [
+            (json!({ "two_sided": true }), "double_sided"),
+            (json!({ "two_sided": null }), "double_sided"),
+            (json!({ "double_sided": "banana" }), "true or false"),
+            (
+                json!({ "roughness": 0.5, "metallic": "banana" }),
+                "a number",
+            ),
+        ] {
+            let args = json!({ "id": output, "x": 99.0, "properties_merge": merge });
+            let error = tool("material_graph_update_node", args).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        let after = tool("material_graph_get_node", json!({ "id": output })).unwrap();
+        assert_eq!(after["node"], before["node"]);
+        let args = json!({
+            "definition_id": "float_constant",
+            "x": 0.0,
+            "y": 0.0,
+            "properties": { "colour": 1 },
+        });
+        let error = tool("material_graph_add_node", args).unwrap_err();
+        assert!(error.contains("value"), "{error}");
+    }
+
+    #[test]
+    fn a_node_takes_only_its_own_properties_and_values_that_fit() {
+        let node = |definition: &str| {
+            shader_profile()
+                .create_node(definition, "n", Position::new(0.0, 0.0))
+                .unwrap()
+        };
+        let check = |node: &NodeInstance, properties: Value| {
+            check_properties(node, &parse_properties(Some(properties)).unwrap())
+        };
+
+        let output = node("fragment_output");
+        for fits in [
+            json!({ "double_sided": true, "unlit": "false", "ior": 1.5 }),
+            json!({ "sheen_color": [1.0, 0.5, 0.0] }),
+            json!({ "sheen_color": "1 0.5 0" }),
+            json!({ "metallic": "0.5", "roughness": "", "double_sided": null }),
+        ] {
+            check(&output, fits.clone()).unwrap_or_else(|error| panic!("{fits}: {error}"));
+        }
+        for refused in [
+            json!({ "two_sided": true }),
+            json!({ "double_sided": "banana" }),
+            json!({ "alpha_cutoff": 2.0 }),
+            json!({ "sheen_color": [1.0, 0.5] }),
+            json!({ "metallic": true }),
+        ] {
+            assert!(check(&output, refused.clone()).is_err(), "{refused}");
+        }
+
+        check(&node("float_constant"), json!({ "value": 0.25 })).unwrap();
+        assert!(check(&node("float_constant"), json!({ "value": "banana" })).is_err());
+        check(&node("vec3_constant"), json!({ "value": "[1, 0, 0]" })).unwrap();
+        assert!(check(&node("vec3_constant"), json!({ "value": [1, 0] })).is_err());
+        assert!(check(&node("float_constant"), json!({ "double_sided": true })).is_err());
     }
 
     #[gpui::test]
