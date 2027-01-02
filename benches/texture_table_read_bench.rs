@@ -947,6 +947,10 @@ fn default_path() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     // `-- default_path` runs that one alone.
     if !std::env::args().any(|arg| arg == "default_path") {
         table_read_candidates();

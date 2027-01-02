@@ -1200,5 +1200,9 @@ fn demand_feedback_candidates() {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, without it.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     demand_feedback_candidates();
 }
