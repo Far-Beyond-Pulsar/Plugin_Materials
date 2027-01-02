@@ -310,8 +310,7 @@ impl ShaderEditorPanel {
                                                                     .text_xs()
                                                                     .text_color(cx.theme().muted_foreground)
                                                                     .child(line.to_string())
-                                                            })
-                                                            .collect::<Vec<_>>(),
+                                                            }),
                                                         ),
                                                 )
                                                 .into_any_element()
